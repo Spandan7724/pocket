@@ -192,7 +192,11 @@ fn a_vm_of_another_version_never_shares_its_disk_and_never_stays_behind() {
     let mut pids = vec![];
     for n in &vms {
         env.ok(&["new", n, "--preset", "test", "--no-repo", "--detach"]);
-        env.ok(&["exec", n, "--", "sh", "-c", "echo kept > /root/mark"]);
+        // The last writes are only in the VM's memory: nothing here waits for the disk, and
+        // the kernel does not get to it by itself.
+        let write = "echo 90000 > /proc/sys/vm/dirty_writeback_centisecs; \
+                     echo 90000 > /proc/sys/vm/dirty_expire_centisecs; echo kept > /root/mark";
+        env.ok(&["exec", n, "--", "sh", "-c", write]);
         let procs = std::fs::read_to_string(scope_dir(n).join("cgroup.procs")).unwrap();
         pids.push(procs.lines().next().unwrap().parse::<i32>().unwrap());
     }

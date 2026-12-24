@@ -15,7 +15,7 @@ use crate::frame::Validate;
 use crate::{ProtoError, invalid};
 
 /// Bump on every change to the types in this module.
-pub const PROTO_VERSION: u32 = 9;
+pub const PROTO_VERSION: u32 = 10;
 
 pub const CONTROL_PORT: u32 = 1024;
 pub const STREAM_PORT: u32 = 1025;
@@ -227,14 +227,15 @@ pub enum HostReq {
     Seal {
         account: Option<Account>,
     },
+    /// SIGTERM everything, SIGKILL after `timeout_ms`, unmount cleanly, reply, power off.
+    /// Everything up to here keeps its place: pocketd sends this to VMs of older versions, too.
+    Shutdown {
+        timeout_ms: u32,
+    },
     /// The opened host port answers on the guest's 127.0.0.1 under the same number;
     /// `None` closes it.
     HostPort {
         port: Option<u16>,
-    },
-    /// SIGTERM everything, SIGKILL after `timeout_ms`, unmount cleanly, reply, power off.
-    Shutdown {
-        timeout_ms: u32,
     },
 }
 
@@ -1085,6 +1086,20 @@ mod tests {
         for (i, req) in reqs.into_iter().enumerate() {
             roundtrip(HostMsg::Request { id: i as u64, req });
         }
+    }
+
+    /// What pocket-init of protocol 6 (the last one before v2) understands, byte for byte. A VM
+    /// that an update of pocket leaves behind saves its files only if it can read this.
+    #[test]
+    fn shutdown_is_understood_by_older_guests() {
+        let hello = crate::frame::encode(&HostMsg::Hello { proto_version: 6 }).unwrap();
+        assert_eq!(hello, [0, 0, 0, 2, 0, 6]);
+        let ask = HostMsg::Request {
+            id: 1,
+            req: HostReq::Shutdown { timeout_ms: 3000 },
+        };
+        let ask = crate::frame::encode(&ask).unwrap();
+        assert_eq!(ask, [0, 0, 0, 5, 1, 1, 10, 184, 23]);
     }
 
     #[test]

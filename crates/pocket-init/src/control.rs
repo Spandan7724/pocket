@@ -61,9 +61,6 @@ pub fn serve_control(conn: File, ready: &ReadyInfo) {
         Ok(Some(HostMsg::Hello { proto_version })) if proto_version == PROTO_VERSION => {}
         Ok(Some(HostMsg::Hello { proto_version })) => {
             log!("host speaks protocol {proto_version}, we speak {PROTO_VERSION}; closing");
-            // It cannot ask for a shutdown and will end this VM from outside.
-            // SAFETY: sync has no arguments and cannot fail.
-            unsafe { libc::sync() };
             return;
         }
         other => {

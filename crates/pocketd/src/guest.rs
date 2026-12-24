@@ -102,13 +102,6 @@ impl GuestConn {
                     (init_version, boot)
                 }
                 Some(GuestMsg::Hello { proto_version, .. }) => {
-                    // The guest saves its files and hangs up: all that is left for this VM is
-                    // to be ended.
-                    let hello = HostMsg::Hello {
-                        proto_version: version(),
-                    };
-                    w.write_all(&encode(&hello)?).await?;
-                    while let Ok(Some(_)) = read_msg(&mut r).await {}
                     return Err(GuestConnError::Version(proto_version));
                 }
                 other => return Err(GuestConnError::Handshake(format!("{other:?}"))),
@@ -154,6 +147,42 @@ impl GuestConn {
             init_version,
             boot_ns,
         }))
+    }
+
+    /// Asks a VM of any pocket version to save its files and power off, in its own protocol.
+    /// Returns when it has saved them; it may still be on its way out.
+    pub async fn shut_down_any(vsock_uds: &Path) -> Result<(), GuestConnError> {
+        let ask = async {
+            let wait = Duration::from_secs(5);
+            let s: UnixStream = vsock::connect_retry_async(vsock_uds, CONTROL_PORT, wait).await?;
+            let (mut r, mut w) = s.into_split();
+            let proto_version = match read_msg(&mut r).await? {
+                Some(GuestMsg::Hello { proto_version, .. }) => proto_version,
+                other => return Err(GuestConnError::Handshake(format!("{other:?}"))),
+            };
+            w.write_all(&encode(&HostMsg::Hello { proto_version })?)
+                .await?;
+            let ask = HostMsg::Request {
+                id: 1,
+                req: HostReq::Shutdown { timeout_ms: 3000 },
+            };
+            w.write_all(&encode(&ask)?).await?;
+            loop {
+                match read_msg(&mut r).await {
+                    Ok(Some(GuestMsg::Reply { id: 1, result })) => {
+                        return result.map(drop).map_err(GuestConnError::Guest);
+                    }
+                    Ok(None) => return Err(GuestConnError::Closed),
+                    Err(e @ GuestConnError::Io(_)) => return Err(e),
+                    // Events, some of which this version may not know.
+                    Ok(Some(_)) | Err(_) => {}
+                }
+            }
+        };
+        let most = Duration::from_secs(12);
+        tokio::time::timeout(most, ask)
+            .await
+            .map_err(|_| GuestConnError::Timeout(most))?
     }
 
     /// Sends `req`; returns its id (the exec id for `Exec`) and the reply.

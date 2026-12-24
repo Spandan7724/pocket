@@ -1335,13 +1335,25 @@ impl Daemon {
         }
     }
 
-    /// Ends the VM process of a pocket this daemon could not connect to. Two VMs on one disk
-    /// would destroy it.
+    /// Ends the VM of a pocket this daemon could not connect to, mostly one that an older pocket
+    /// started. Two VMs on one disk would destroy it. It saves its files first if it still can.
     async fn end_leftover(&self, rec: &PocketRecord) -> R<()> {
         let vm = rec.vm_json.as_deref();
         if let Some(vm) = vm.and_then(|j| serde_json::from_str::<VmHandle>(j).ok()) {
+            let mut mode = StopMode::Kill;
+            if self.backend.adopt(&vm).await.is_ok() {
+                // It may be paused, and answers only when it runs.
+                let _ = self.backend.resume(&vm).await;
+                match GuestConn::shut_down_any(&vm.vsock_uds).await {
+                    Ok(()) => mode = StopMode::Graceful { timeout_ms: 5000 },
+                    Err(e) => tracing::warn!(
+                        "{}: its VM could not save its last writes: {e}",
+                        rec.info.name
+                    ),
+                }
+            }
             self.backend
-                .stop(&vm, StopMode::Kill)
+                .stop(&vm, mode)
                 .await
                 .map_err(|e| err(ErrorCode::Vmm, format!("end the old VM process: {e}")))?;
         }
