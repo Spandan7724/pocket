@@ -24,6 +24,8 @@ const ALL: [Of; 4] = [Of::Git, Of::Plain, Of::Worktree, Of::Empty];
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let o = Command::new("git")
+        // A commit leaves maintenance running, which would change the folder during the test.
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(["-c", "user.name=T", "-c", "user.email=t@example.com", "-C"])
         .arg(dir)
         .args(args)
