@@ -4,6 +4,12 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+pub mod files;
+pub mod merge;
+pub mod rules;
+pub mod store;
+pub mod write;
+
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
     #[error("{path} is not inside a git work tree")]
@@ -12,6 +18,27 @@ pub enum GitError {
     Failed { args: String, msg: String },
     #[error("could not run git: {0}")]
     Spawn(#[from] std::io::Error),
+}
+
+pub(crate) fn hex(b: &[u8]) -> String {
+    use std::fmt::Write;
+    b.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    if !b.len().is_multiple_of(2) {
+        return None;
+    }
+    b.chunks(2)
+        .map(|c| {
+            let d = |x: u8| (x as char).to_digit(16);
+            Some((d(c[0])? * 16 + d(c[1])?) as u8)
+        })
+        .collect()
 }
 
 /// Config forced on every host git invocation: no fsmonitor daemons, no hooks, no
