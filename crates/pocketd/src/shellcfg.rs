@@ -55,12 +55,15 @@ fn skipped(rel: &str) -> bool {
 fn history(rel: &str) -> bool {
     const SCRIPTS: [&str; 6] = [".zsh", ".sh", ".bash", ".fish", ".zsh-theme", ".plugin"];
     let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
-    let typed = |n: &str| n.contains("history") || n.contains("histfile");
-    let kept = |d: &str| ["history", "histories"].contains(&d.trim_start_matches('.'));
+    let typed = |n: &str| {
+        ["history", "histories", "histfile"]
+            .iter()
+            .any(|h| n.contains(h))
+    };
     let script = SCRIPTS
         .iter()
         .any(|s| name.len() > s.len() && name.ends_with(s));
-    !script && (typed(name) || dir.split('/').any(|d| kept(d) || d.ends_with("_history")))
+    !script && (typed(name) || dir.split('/').any(typed))
 }
 
 /// Other people's code, kept in the settings folder. Only the shape of a value counts there:
@@ -609,6 +612,8 @@ set -g fish_key_bindings fish_vi_key_bindings
             ".config/zsh/history",
             ".config/zsh/history/2026-12",
             ".config/zsh/.history",
+            ".config/zsh/zsh-history/2026-12",
+            ".config/zsh/.zhistory/host",
         ] {
             assert!(history(typed), "{typed}");
         }
