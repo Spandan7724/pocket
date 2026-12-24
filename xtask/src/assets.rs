@@ -14,10 +14,12 @@ const INIT_MAX_BYTES: u64 = 5 * 1024 * 1024;
 // D3: copyonwrite restore is on main but not in v53.0; re-pin to v54.0 once released.
 const CH_REPO: &str = "https://github.com/cloud-hypervisor/cloud-hypervisor.git";
 const CH_COMMIT: &str = "1c7088c0bc4d2a41b9b5d308ed9e8fdf6524f695";
+const CH_BUILD: &[&str] = &["build", "--release", "--bin", "cloud-hypervisor"];
 /// passt for `--net full` (D28): vhost-user support needs a 2024-11 or newer release, which
 /// distributions such as Ubuntu 24.04 do not ship.
 const PASST_REPO: &str = "https://passt.top/passt";
 const PASST_TAG: &str = "2026_10_02.cba3570";
+const PASST_BUILD: &[&str] = &["-j8", "passt"];
 
 const ALPINE_URL: &str = "https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/alpine-minirootfs-3.24.2-x86_64.tar.gz";
 const ALPINE_SHA256: &str = "c5ca053cfe1d85c5b96dff8b9bc57045f7f184a30ffb6b65776409ca90388677";
@@ -166,7 +168,8 @@ pub fn vmm() -> Result<PathBuf> {
     step(&format!("cloud-hypervisor @ {}", &CH_COMMIT[..7]));
     let dest = vmm_binary();
     let stamp = dest.with_extension("commit");
-    if dest.exists() && fs::read_to_string(&stamp).is_ok_and(|s| s.trim() == CH_COMMIT) {
+    let recipe = format!("{CH_COMMIT} {}", CH_BUILD.join(" "));
+    if dest.exists() && fs::read_to_string(&stamp).is_ok_and(|s| s.trim() == recipe) {
         eprintln!("up to date: {}", dest.display());
         return Ok(dest);
     }
@@ -183,10 +186,10 @@ pub fn vmm() -> Result<PathBuf> {
     run(Command::new(env!("CARGO"))
         .current_dir(&src)
         .env("CARGO_TARGET_DIR", src.join("target"))
-        .args(["build", "--release", "--bin", "cloud-hypervisor"]))?;
+        .args(CH_BUILD))?;
     fs::create_dir_all(dest.parent().unwrap())?;
     fs::copy(src.join("target/release/cloud-hypervisor"), &dest)?;
-    fs::write(&stamp, CH_COMMIT)?;
+    fs::write(&stamp, recipe)?;
     eprintln!("{}", output(Command::new(&dest).arg("--version"))?.trim());
     Ok(dest)
 }
@@ -195,7 +198,8 @@ pub fn passt() -> Result<PathBuf> {
     step(&format!("passt {PASST_TAG}"));
     let dest = out().join("bin").join("passt");
     let stamp = dest.with_extension("tag");
-    if dest.exists() && fs::read_to_string(&stamp).is_ok_and(|s| s.trim() == PASST_TAG) {
+    let recipe = format!("{PASST_TAG} {}", PASST_BUILD.join(" "));
+    if dest.exists() && fs::read_to_string(&stamp).is_ok_and(|s| s.trim() == recipe) {
         eprintln!("up to date: {}", dest.display());
         return Ok(dest);
     }
@@ -216,11 +220,11 @@ pub fn passt() -> Result<PathBuf> {
     }
     run(Command::new("make")
         .current_dir(&src)
-        .args(["-j8", "passt"])
+        .args(PASST_BUILD)
         .env("VERSION", PASST_TAG))?;
     fs::create_dir_all(dest.parent().unwrap())?;
     fs::copy(src.join("passt"), &dest)?;
-    fs::write(&stamp, PASST_TAG)?;
+    fs::write(&stamp, recipe)?;
     eprintln!(
         "{}",
         output(Command::new(&dest).arg("--version"))?

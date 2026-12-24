@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::util::{Result, fetch, have, out, output, root, run, status, step};
-use crate::{assets, bail, kernel, lint};
+use crate::{assets, bail, kernel, lint, vmtests};
 
 const ACTIONLINT_VERSION: &str = "1.7.12";
 const ACTIONLINT_SHA256: &str = "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8";
@@ -91,11 +91,10 @@ fn inner() -> Result {
     assets::system()?;
     assets::test_base()?;
     presets()?;
-    step("integration tests (KVM)");
-    run(cargo()
-        .env("POCKET_ASSETS_DIR", out())
-        .env("POCKET_PRESET_CACHE", out().join("presets"))
-        .args(["test", "--package", "pocket-tests", "--locked"]))?;
+    vmtests::run(&[
+        ("POCKET_ASSETS_DIR", &out()),
+        ("POCKET_PRESET_CACHE", &out().join("presets")),
+    ])?;
     bench_gate()?;
     actionlint()?;
     fuzz_smoke(30)?;
@@ -423,7 +422,8 @@ pub fn selftest() -> Result {
 }
 
 /// `pocket bench` against `bench/baseline.json` (PERFORMANCE.md §4): fails on a p50 more
-/// than 10% (and more than a noise floor) slower than the baseline from the same CPU.
+/// than 10% (and more than a noise floor) slower than the baseline from the same CPU. On
+/// another CPU there is nothing to compare with: a few runs show that everything works.
 fn bench_gate() -> Result {
     step("bench gate");
     if !Path::new("/dev/kvm").exists() {
@@ -432,6 +432,11 @@ fn bench_gate() -> Result {
     }
     let bin = root().join("target/debug");
     let report = out().join("bench-latest.json");
+    let baseline = root().join("bench/baseline.json");
+    let base: serde_json::Value = serde_json::from_slice(&fs::read(&baseline)?)?;
+    let comparable = base["host"]["cpu_model"].as_str() == cpu_model().as_deref();
+    let runs = if comparable { "20" } else { "3" };
+    eprintln!("{runs} runs; the baseline is from this CPU model: {comparable}");
     let bench = || {
         Command::new(bin.join("pocket"))
             .env("POCKET_ASSETS_DIR", out())
@@ -443,14 +448,14 @@ fn bench_gate() -> Result {
                 "--preset",
                 "test",
                 "--runs",
-                "20",
+                runs,
                 "--density",
                 "0",
                 "--mem",
                 "512M",
             ])
             .arg("--baseline")
-            .arg(root().join("bench/baseline.json"))
+            .arg(&baseline)
             .arg("--out")
             .arg(&report)
             .status()
@@ -471,6 +476,12 @@ fn bench_gate() -> Result {
         .args(["daemon", "stop"])
         .status();
     Ok(())
+}
+
+fn cpu_model() -> Option<String> {
+    let info = fs::read_to_string("/proc/cpuinfo").ok()?;
+    let line = info.lines().find(|l| l.starts_with("model name"))?;
+    Some(line.split_once(':')?.1.trim().to_string())
 }
 
 fn actionlint() -> Result {

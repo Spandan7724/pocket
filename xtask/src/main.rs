@@ -4,6 +4,7 @@ mod kernel;
 mod lint;
 mod release;
 mod util;
+mod vmtests;
 
 use std::process::ExitCode;
 
