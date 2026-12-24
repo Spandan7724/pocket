@@ -26,9 +26,10 @@ struct Test {
     id: String,
 }
 
-/// A VM test keeps about four threads busy and may hold a few GB in VMs and a tmpfs `/tmp`.
-fn default_jobs(cpus: usize, memory_gib: usize) -> usize {
-    (cpus / 4).min(memory_gib / 3).clamp(2, 8)
+/// Eight at a time took 11 GB, in VMs and in a tmpfs `/tmp`. Free memory counts, not all of it:
+/// a developer's machine has more to do.
+fn default_jobs(cpus: usize, free_gib: usize) -> usize {
+    (cpus / 4).min(free_gib / 2).clamp(2, 8)
 }
 
 fn jobs() -> Result<usize> {
@@ -41,7 +42,7 @@ fn jobs() -> Result<usize> {
     let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
     let kib = fs::read_to_string("/proc/meminfo")?
         .lines()
-        .find_map(|l| l.strip_prefix("MemTotal:")?.split_whitespace().next())
+        .find_map(|l| l.strip_prefix("MemAvailable:")?.split_whitespace().next())
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
     Ok(default_jobs(cpus, kib >> 20))
@@ -173,10 +174,10 @@ mod tests {
 
     #[test]
     fn as_many_at_a_time_as_the_machine_takes() {
-        assert_eq!(default_jobs(32, 31), 8);
-        assert_eq!(default_jobs(4, 15), 2);
-        assert_eq!(default_jobs(32, 15), 5);
-        assert_eq!(default_jobs(2, 2), 2);
+        assert_eq!(default_jobs(32, 18), 8);
+        assert_eq!(default_jobs(32, 12), 6);
+        assert_eq!(default_jobs(4, 14), 2);
+        assert_eq!(default_jobs(2, 1), 2);
         assert_eq!(default_jobs(128, 512), 8);
     }
 
