@@ -135,6 +135,7 @@ pub struct Daemon {
     pub events: broadcast::Sender<(u64, Event)>,
     seq: AtomicU64,
     pub vault: secrets::Vault,
+    pub logins: Arc<crate::logins::Logins>,
     pub approvals: Mutex<Vec<crate::host::Pending>>,
     approval_seq: AtomicU64,
     ca: Mutex<Option<Arc<pocket_net::ca::Ca>>>,
@@ -155,6 +156,11 @@ pub struct Meta {
     pub allow: Vec<String>,
     #[serde(default)]
     pub secrets: Vec<InjectedSecret>,
+    /// Whether this VM gets the agent logins chosen in `setup` (V9).
+    #[serde(default)]
+    pub agent_logins: bool,
+    #[serde(default)]
+    pub logins: Vec<crate::logins::Given>,
     /// Copy host agent config in on first boot.
     #[serde(default)]
     pub sync_config: bool,
@@ -207,6 +213,14 @@ pub struct Meta {
     pub idle_hibernate_ms: Option<u64>,
     #[serde(default)]
     pub net_mode: Option<String>,
+    /// Size asked for at creation or with `pocket config --vm`.
+    #[serde(default)]
+    pub own_cpus: Option<u8>,
+    #[serde(default)]
+    pub own_memory_mib: Option<u32>,
+    /// Otherwise its size is that of the settings, at each full start.
+    #[serde(default)]
+    pub follows_settings: bool,
 }
 
 pub type EventRx = tokio::sync::mpsc::UnboundedReceiver<GuestEvent>;
@@ -248,6 +262,8 @@ fn yes() -> bool {
 pub struct Activity {
     pub open: std::sync::atomic::AtomicUsize,
     pub last_ms: AtomicU64,
+    /// Bytes from the network into the VM.
+    pub received: AtomicU64,
 }
 
 impl Activity {
@@ -279,6 +295,7 @@ impl Daemon {
             events: broadcast::channel(4096).0,
             seq: AtomicU64::new(1),
             vault: secrets::Vault::new(secrets::choose_backend(&paths_data)),
+            logins: Arc::new(crate::logins::Logins::new()),
             approvals: Mutex::new(vec![]),
             approval_seq: AtomicU64::new(1),
             ca: Mutex::new(None),
@@ -372,6 +389,18 @@ impl Daemon {
         }
     }
 
+    pub fn update_logins(&self, pocket_id: &str, logins: Vec<crate::logins::Given>) {
+        let rec = self
+            .db(|st| st.pockets())
+            .ok()
+            .and_then(|v| v.into_iter().find(|r| r.info.id == pocket_id));
+        if let Some(rec) = rec {
+            let mut meta = Self::meta(&rec);
+            meta.logins = logins;
+            let _ = self.save_meta(pocket_id, &meta);
+        }
+    }
+
     pub fn emit(&self, event: Event) {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let _ = self.events.send((seq, event));
@@ -453,6 +482,7 @@ impl Daemon {
             &self.paths.pocket_dir(&r.info.id).join("disk.raw"),
         );
         let m = Self::meta(&r);
+        r.info.after_restart = crate::setup::after_restart(&r, &m);
         r.info.started_from = m.started_from;
         r.info.template = m.snapshot_template;
         r.info.dir = m.project_path.unwrap_or_else(|| "/work".into());
@@ -601,17 +631,14 @@ impl Daemon {
         }
         let injected = self.select_secrets(&req)?;
         let name = self.pick_name(&req, folder.as_ref().map(|f| f.path.as_path()))?;
+        let size = crate::config::vm_size();
         let shape = crate::templates::Shape {
-            vcpus: req.cpus.unwrap_or(DEFAULT_CPUS).clamp(1, 64),
+            vcpus: req.cpus.unwrap_or(size.cpus).clamp(1, 64),
             memory_mib: req
                 .memory_mib
-                .unwrap_or(DEFAULT_MEMORY_MIB)
+                .unwrap_or(size.memory_mib)
                 .clamp(256, 1 << 20),
-            disk_bytes: req
-                .disk_mib
-                .unwrap_or(DEFAULT_DISK_MIB)
-                .clamp(1024, 1 << 24)
-                << 20,
+            disk_bytes: req.disk_mib.unwrap_or(size.disk_mib).clamp(1024, 1 << 24) << 20,
         };
         let shape = match &saved {
             Some(t) => t.meta.shape,
@@ -686,6 +713,7 @@ impl Daemon {
                 started_from: None,
                 template: None,
                 net_mode: None,
+                after_restart: vec![],
             },
             vsock_cid: cid,
             vm_json: None,
@@ -694,6 +722,7 @@ impl Daemon {
                 project_path: project_path.clone(),
                 allow: req.allow.clone(),
                 secrets: injected,
+                agent_logins: req.secrets.is_none() && req.kind.is_kept(),
                 sync_config: req.sync_config,
                 ssh_agent: req.ssh_agent,
                 auto_forward: req.auto_forward,
@@ -706,6 +735,10 @@ impl Daemon {
                 idle_pause_ms: req.idle_pause_ms,
                 idle_hibernate_ms: req.idle_hibernate_ms,
                 net_mode: Some(net_mode.clone()),
+                own_cpus: req.cpus.map(|_| shape.vcpus),
+                own_memory_mib: req.memory_mib.map(|_| shape.memory_mib),
+                // A saved template came with a size of its own.
+                follows_settings: req.kind.is_kept() && saved.is_none(),
                 base_branch: repo.as_ref().and_then(|r| r.branch.clone()),
                 origin_host: repo
                     .as_ref()
@@ -959,7 +992,9 @@ impl Daemon {
         let meta = Self::meta(rec);
         let mut fs_tasks = vec![];
         for (i, sh) in meta.shares.iter().enumerate() {
-            let (sock, task) = crate::share::start_virtiofsd(&self.paths, &rt, i, sh).await?;
+            let host_ids = meta.account.is_some();
+            let (sock, task) =
+                crate::share::start_virtiofsd(&self.paths, &rt, i, sh, host_ids).await?;
             spec.shared_fs.push((format!("pocketfs{i}"), sock));
             fs_tasks.push(task);
         }
@@ -1200,6 +1235,8 @@ impl Daemon {
             paused: AtomicBool::new(false),
             tasks: Mutex::new(std::mem::take(tasks)),
         });
+        // Also after a restore: the snapshot may be from before the port was opened or closed.
+        self.send_host_port(&live).await;
         let d = self.clone();
         let pname = rec.info.name.clone();
         let weak = Arc::downgrade(&live);
@@ -1259,6 +1296,19 @@ impl Daemon {
         }
     }
 
+    /// Ends the VM process of a pocket this daemon could not connect to. Two VMs on one disk
+    /// would destroy it.
+    async fn end_leftover(&self, rec: &PocketRecord) -> R<()> {
+        let vm = rec.vm_json.as_deref();
+        if let Some(vm) = vm.and_then(|j| serde_json::from_str::<VmHandle>(j).ok()) {
+            self.backend
+                .stop(&vm, StopMode::Kill)
+                .await
+                .map_err(|e| err(ErrorCode::Vmm, format!("end the old VM process: {e}")))?;
+        }
+        self.db(|s| s.set_vm(&rec.info.id, None))
+    }
+
     /// After a daemon restart: re-adopt VMs that still run, mark the rest broken.
     pub async fn readopt(self: &Arc<Self>) {
         let recs = match self.db(|s| s.pockets()) {
@@ -1271,6 +1321,8 @@ impl Daemon {
         for rec in recs {
             match rec.info.state {
                 PocketState::Running | PocketState::Paused => {}
+                // Its process was still there when an earlier try failed.
+                PocketState::Broken { .. } if rec.vm_json.is_some() => {}
                 PocketState::Creating => {
                     let _ = self.set_state(
                         &rec,
@@ -1320,19 +1372,19 @@ impl Daemon {
             .await;
             match result {
                 Ok(_) => {
-                    if rec.info.state == PocketState::Paused {
+                    if rec.info.state != PocketState::Running {
                         let _ = self.set_state(&rec, PocketState::Running);
                     }
                     tracing::info!("{}: re-adopted running VM", rec.info.name)
                 }
                 Err(e) => {
-                    let _ = self.db(|s| s.set_vm(&rec.info.id, None));
                     let _ = self.set_state(
                         &rec,
                         PocketState::Broken {
                             reason: format!(
-                                "could not re-adopt the VM after a daemon restart: {}",
-                                e.message
+                                "could not re-adopt the VM after a daemon restart: {}. Its files \
+                                 are kept: `pocket start {}`",
+                                e.message, rec.info.name
                             ),
                         },
                     );
@@ -1415,7 +1467,8 @@ impl Daemon {
     fn select_secrets(&self, req: &NewPocket) -> R<Vec<InjectedSecret>> {
         let all = self.db(|s| s.secrets())?;
         let names: Vec<String> = match &req.secrets {
-            None => all.iter().map(|r| r.name.clone()).collect(),
+            None if req.kind.is_kept() => all.iter().map(|r| r.name.clone()).collect(),
+            None => vec![],
             Some(v) => v.clone(),
         };
         let mut out: Vec<InjectedSecret> = vec![];
@@ -1525,6 +1578,8 @@ impl Daemon {
         let hooks = Arc::new(PocketHooks::new(
             rec.info.id.clone(),
             items,
+            meta.logins.clone(),
+            self.logins.clone(),
             inject::Net {
                 resolver,
                 connector,
@@ -1556,12 +1611,101 @@ impl Daemon {
             return self.resume(&rec.info.name).await;
         }
         let layers = presets::layers_of(self, &rec.info)?;
+        // The state may have changed while this waited for the lock.
+        let rec = self.find(&rec.info.name)?;
+        self.end_leftover(&rec).await?;
+        let rec = self.with_wanted(rec)?;
         let live = self.boot(&rec, &layers, Launch::Cold).await?;
         self.db(|s| s.set_image_digest(&rec.info.id, &layers.base.digest))?;
         self.create_session(&live, Some("shell"), None, 24, 80, None)
             .await?;
         self.set_state(&rec, PocketState::Running)?;
         Ok(self.info(self.find(&rec.info.name)?))
+    }
+
+    /// The record with the size and shell it should have now, for a full start.
+    fn with_wanted(&self, mut rec: PocketRecord) -> R<PocketRecord> {
+        let mut meta = Self::meta(&rec);
+        let w = crate::setup::wanted(&rec, &meta);
+        if (w.cpus, w.memory_mib) != (rec.info.vcpus, rec.info.memory_mib) {
+            self.db(|s| s.set_size(&rec.info.id, w.cpus, w.memory_mib))?;
+            rec.info.vcpus = w.cpus;
+            rec.info.memory_mib = w.memory_mib;
+        }
+        if let (Some(a), Some(shell)) = (&mut meta.account, w.shell)
+            && a.shell != shell
+        {
+            a.shell = shell;
+            self.save_meta(&rec.info.id, &meta)?;
+            rec.meta_json = serde_json::to_string(&meta).unwrap();
+        }
+        Ok(rec)
+    }
+
+    pub async fn resize(
+        &self,
+        name: &str,
+        cpus: Option<u8>,
+        memory_mib: Option<u32>,
+        reset: bool,
+    ) -> R<PocketInfo> {
+        crate::setup::check_size(cpus, memory_mib)?;
+        let lock = self.op_lock(&self.find(name)?.info.id);
+        let _g = lock.lock().await;
+        let rec = self.find(name)?;
+        let mut meta = Self::meta(&rec);
+        if reset {
+            (meta.own_cpus, meta.own_memory_mib) = (None, None);
+            meta.follows_settings = true;
+        }
+        meta.own_cpus = cpus.or(meta.own_cpus);
+        meta.own_memory_mib = memory_mib.or(meta.own_memory_mib);
+        self.save_meta(&rec.info.id, &meta)?;
+        Ok(self.info(self.find(&rec.info.name)?))
+    }
+
+    /// Tells a VM which host port answers inside (V34). Whether it does is decided on the
+    /// host, for each connection.
+    pub async fn send_host_port(&self, live: &Live) {
+        if live.paused.load(Ordering::SeqCst) {
+            return;
+        }
+        let offline = self
+            .db(|s| s.pocket(&live.name))
+            .ok()
+            .flatten()
+            .is_none_or(|r| r.info.net_profile == "offline");
+        let port = crate::config::model_port().unwrap_or_else(|e| {
+            tracing::warn!("{}: {e}", live.name);
+            None
+        });
+        let req = HostReq::HostPort {
+            port: port.filter(|_| !offline),
+        };
+        if let Err(e) = live.guest.request(req).await {
+            tracing::warn!("{}: {e}", live.name);
+        }
+    }
+
+    /// Real logins and stored secrets, to keep them out of files that go into a VM.
+    pub fn known_secrets(&self) -> Vec<String> {
+        let mut out = vec![];
+        for r in self.db(|s| s.secrets()).unwrap_or_default() {
+            out.extend(self.vault.get(&r.name).ok().flatten());
+        }
+        for a in crate::logins::AGENTS {
+            for l in &self.logins.of(a).logins {
+                match &l.secret {
+                    crate::logins::Secret::Key(k) => out.push(k.clone()),
+                    crate::logins::Secret::Account(x) => {
+                        out.extend([x.access.clone(), x.refresh.clone()]);
+                        out.extend(x.id_token.clone());
+                    }
+                }
+            }
+        }
+        out.retain(|k| k.len() >= 8);
+        out
     }
 
     async fn shutdown_live(&self, live: &Live) -> R<()> {
@@ -1593,7 +1737,9 @@ impl Daemon {
         let lock = self.op_lock(&rec.info.id);
         let _g = lock.lock().await;
         let rec = self.find(&rec.info.name)?;
-        if rec.info.state != PocketState::Hibernated {
+        if matches!(rec.info.state, PocketState::Broken { .. }) {
+            self.end_leftover(&rec).await?;
+        } else if rec.info.state != PocketState::Hibernated {
             let live = self.running(&rec)?;
             self.shutdown_live(&live).await?;
             self.live.lock().unwrap().remove(&rec.info.id);
@@ -1617,12 +1763,9 @@ impl Daemon {
                 let _ = self.backend.stop(&live.vm, StopMode::Kill).await;
             }
             self.live.lock().unwrap().remove(&rec.info.id);
-        } else if let Some(vm) = rec
-            .vm_json
-            .as_deref()
-            .and_then(|j| serde_json::from_str::<VmHandle>(j).ok())
-        {
-            let _ = self.backend.stop(&vm, StopMode::Kill).await;
+        } else {
+            // Before its files go: what still runs could not be found any more.
+            self.end_leftover(&rec).await?;
         }
         let _ = std::fs::remove_dir_all(self.paths.pocket_runtime(&rec.info.id));
         let dir = self.paths.pocket_dir(&rec.info.id);

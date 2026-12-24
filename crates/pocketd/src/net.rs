@@ -3,13 +3,16 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
+use std::task::{Context, Poll};
 
 use pocket_net::mitm::Mitm;
 use pocket_net::policy::{Policy, Rule};
 use pocket_net::proxy::{Connector, ProxyCtx, Resolver, SystemResolver, TcpConnector};
 use pocket_proto::frame::{MAX_FRAME, decode};
-use pocket_proto::guest::{GIT_PORT, GitOpen, PROXY_PORT, ProxyOpen};
+use pocket_proto::guest::{GIT_PORT, GitOpen, HOST_PORT, PROXY_PORT, ProxyOpen};
 use pocket_proto::rpc::{ErrorCode, Event};
 use pocket_store::PocketRecord;
 use pocket_vmm::vsock::host_listener_path;
@@ -225,8 +228,43 @@ fn bind(path: &Path) -> R<UnixListener> {
     })
 }
 
+/// Counts what a VM receives, so that an installation can show how far its downloads are.
+struct Counted(UnixStream, Arc<crate::daemon::Activity>);
+
+impl tokio::io::AsyncRead for Counted {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for Counted {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let r = Pin::new(&mut self.0).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = r {
+            self.1.received.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        r
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
 async fn first_frame<T: serde::de::DeserializeOwned + pocket_proto::frame::Validate>(
-    s: &mut UnixStream,
+    s: &mut (impl tokio::io::AsyncRead + Unpin),
 ) -> Option<T> {
     let read = async {
         let len = s.read_u32().await.ok()? as usize;
@@ -253,7 +291,8 @@ pub fn listen(
     let l = bind(&host_listener_path(vsock_uds, PROXY_PORT))?;
     let activity = d.activity(&rec.info.id);
     tasks.push(tokio::spawn(async move {
-        while let Ok((mut s, _)) = l.accept().await {
+        while let Ok((s, _)) = l.accept().await {
+            let mut s = Counted(s, activity.clone());
             let ctx = proxy.clone();
             let busy = activity.begin();
             tokio::spawn(async move {
@@ -275,6 +314,18 @@ pub fn listen(
                     }
                     None => tracing::warn!("{}: rejected proxy stream", ctx.pocket),
                 }
+            });
+        }
+    }));
+    let l = bind(&host_listener_path(vsock_uds, HOST_PORT))?;
+    let activity = d.activity(&rec.info.id);
+    let (name, offline) = (rec.info.name.clone(), rec.info.net_profile == "offline");
+    tasks.push(tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            let (name, busy) = (name.clone(), activity.begin());
+            tokio::spawn(async move {
+                let _busy = busy;
+                host_port(&name, offline, s).await;
             });
         }
     }));
@@ -301,6 +352,30 @@ pub fn listen(
         }));
     }
     Ok(tasks)
+}
+
+/// One connection from a VM to the host port the user opened (V34). Everything is looked up
+/// anew, so closing the port holds at once.
+async fn host_port(name: &str, offline: bool, mut s: UnixStream) {
+    let port = match crate::config::model_port() {
+        Ok(Some(p)) if !offline => p,
+        Ok(_) => {
+            tracing::warn!("{name}: refused a connection to the host: no port is open to it");
+            return;
+        }
+        Err(e) => {
+            tracing::warn!("{name}: refused a connection to the host: {e}");
+            return;
+        }
+    };
+    match tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await {
+        Ok(mut t) => {
+            tracing::info!("{name}: connected to port {port} on this machine");
+            let _ = t.set_nodelay(true);
+            let _ = tokio::io::copy_bidirectional(&mut s, &mut t).await;
+        }
+        Err(e) => tracing::info!("{name}: port {port} on this machine: {e}"),
+    }
 }
 
 /// Read-only `git upload-pack` on the pocket's own repository; the guest picks no path.

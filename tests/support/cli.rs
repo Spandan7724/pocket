@@ -11,6 +11,9 @@ pub fn bin_dir() -> PathBuf {
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/debug"))
 }
 
+/// Setup counts as done: otherwise the first `pocket` in a terminal begins with its questions.
+const SET_UP: &str = "[vm]\ncpus = 2\nmemory = \"2G\"\n";
+
 pub struct Env {
     pub root: PathBuf,
     pub assets: PathBuf,
@@ -26,9 +29,10 @@ impl Env {
             N.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&root);
-        for d in ["config", "data", "state", "cache", "run", "home"] {
+        for d in ["config/pocket", "data", "state", "cache", "run", "home"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
+        std::fs::write(root.join("config/pocket/config.toml"), SET_UP).unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(root.join("run"), std::fs::Permissions::from_mode(0o700)).unwrap();
         for b in ["pocket", "pocketd"] {
@@ -90,13 +94,21 @@ impl Env {
 
     /// The agents `pocket setup` would have written down.
     pub fn with_agents(self, agents: &[&str]) -> Env {
-        let dir = self.root.join("config/pocket");
-        std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
-            dir.join("config.toml"),
-            format!("[tools]\nagents = {agents:?}\n"),
+            self.config(),
+            format!("{SET_UP}[tools]\nagents = {agents:?}\n"),
         )
         .unwrap();
+        self
+    }
+
+    pub fn config(&self) -> PathBuf {
+        self.root.join("config/pocket/config.toml")
+    }
+
+    /// An account where `pocket` never ran.
+    pub fn untouched(self) -> Env {
+        std::fs::remove_dir_all(self.root.join("config/pocket")).unwrap();
         self
     }
 

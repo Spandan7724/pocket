@@ -12,6 +12,7 @@ mod notice;
 mod project;
 mod review;
 mod secrets;
+mod setup;
 mod ssh;
 mod term;
 mod vsock;
@@ -383,10 +384,16 @@ enum Cmd {
         #[arg(long)]
         from_gh: bool,
     },
-    /// Agent config sync: `pocket config pull POCKET` reviews and copies changes back.
+    /// Choose agents, logins, shell and size for new VMs. Asks in a terminal; a flag for each
+    /// answer otherwise.
+    Setup(setup::SettingsArgs),
+    /// Change the answers of `pocket setup`, or the size of one VM (`--vm`).
+    #[command(args_conflicts_with_subcommands = true)]
     Config {
         #[command(subcommand)]
-        cmd: ConfigCmd,
+        cmd: Option<ConfigCmd>,
+        #[command(flatten)]
+        args: setup::ConfigArgs,
     },
     /// Manage stored secrets and their destination bindings.
     Secrets {
@@ -697,6 +704,9 @@ fn print_pockets(list: &[PocketInfo]) {
             human_bytes(p.disk_used_bytes),
             ago(p.created_at)
         );
+        if let Some(t) = setup::restart_note(p) {
+            println!("    {t}");
+        }
         if let pocket_proto::rpc::PocketState::Broken { reason } = &p.state {
             println!("    ⚠ {reason}");
         }
@@ -781,8 +791,14 @@ fn local_checks() -> Vec<Check> {
 
 fn progress_printer(json: bool) -> impl FnMut(&str) {
     let tty = term::is_tty(2);
+    let mut last = String::new();
     move |stage: &str| {
         if json {
+            return;
+        }
+        // The count behind the dot changes every second: for a log, the step alone will do.
+        let step = stage.split(" · ").next().unwrap_or(stage);
+        if !tty && std::mem::replace(&mut last, step.into()) == step {
             return;
         }
         // Not a stage that passes: something to read.
@@ -819,6 +835,9 @@ fn confirm(question: &str) -> bool {
 fn run(cli: Cli) -> Result<u8> {
     let j = cli.json;
     let Some(cmd) = cli.cmd else {
+        if term::is_tty(0) && term::is_tty(1) && !setup::first_time(&mut Client::connect()?)? {
+            return Ok(0);
+        }
         return dashboard::run();
     };
     match cmd {
@@ -1997,11 +2016,15 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
         } => secrets::login(c, &provider, name, from_codex, from_gh, j),
         Cmd::Secrets { cmd } => secrets::secrets(c, cmd, j),
         Cmd::Config {
-            cmd: ConfigCmd::Include { path, remove },
+            cmd: Some(ConfigCmd::Include { path, remove }),
+            ..
         } => include(c, path, remove, j),
         Cmd::Config {
-            cmd: ConfigCmd::Pull { pocket, yes },
+            cmd: Some(ConfigCmd::Pull { pocket, yes }),
+            ..
         } => config_pull(c, &pocket, yes, j),
+        Cmd::Config { cmd: None, args } => setup::config(c, &args, j),
+        Cmd::Setup(args) => setup::setup(c, &args, j).map(|_| 0),
         Cmd::Doctor | Cmd::Daemon { .. } | Cmd::Init { .. } => unreachable!(),
     }
 }

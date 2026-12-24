@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use pocket_image::oci::{ImageStore, build_erofs_from_tar, hex};
@@ -514,6 +515,13 @@ pub async fn build_into_store(
     Ok(image)
 }
 
+fn megabytes(n: u64) -> String {
+    match n {
+        0..10_000_000 => format!("{:.1} MB", n as f64 / 1e6),
+        _ => format!("{:.0} MB", n as f64 / 1e6),
+    }
+}
+
 async fn build(
     d: &Arc<Daemon>,
     name: &str,
@@ -545,6 +553,7 @@ async fn build(
             started_from: None,
             template: None,
             net_mode: None,
+            after_restart: vec![],
         },
         vsock_cid: 3,
         vm_json: None,
@@ -567,22 +576,38 @@ async fn build(
         .map_err(|e| err(ErrorCode::HostSetup, e.to_string()))?;
         progress("starting a builder VM");
         let live = d.boot_builder(&rec, recipe.layers).await?;
-        for step in &recipe.steps {
-            progress(step.what);
-            let r = live
-                .guest
-                .exec(
-                    ExecReq {
-                        argv: &["/bin/bash", "-c", step.script],
-                        env: step.env.clone(),
-                        cwd: "/",
-                        user: live.user.as_deref().filter(|_| step.as_user),
-                        stdin: None,
-                    },
-                    1 << 20,
-                )
-                .await
-                .map_err(|e| err(ErrorCode::Image, format!("{}: {e}", step.what)))?;
+        let received = d.activity(&id);
+        let count = recipe.steps.len();
+        for (n, step) in recipe.steps.iter().enumerate() {
+            let what = format!("{} ({} of {count})", step.what, n + 1);
+            progress(&what);
+            let before = received.received.load(Ordering::Relaxed);
+            let argv = ["/bin/bash", "-c", step.script];
+            let r = live.guest.exec(
+                ExecReq {
+                    argv: &argv,
+                    env: step.env.clone(),
+                    cwd: "/",
+                    user: live.user.as_deref().filter(|_| step.as_user),
+                    stdin: None,
+                },
+                1 << 20,
+            );
+            // Installers say nothing for minutes on a slow connection.
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tokio::pin!(r);
+            let r = loop {
+                tokio::select! {
+                    r = &mut r => break r,
+                    _ = tick.tick() => {
+                        let got = received.received.load(Ordering::Relaxed) - before;
+                        if got >= 100_000 {
+                            progress(&format!("{what} · {} downloaded", megabytes(got)));
+                        }
+                    }
+                }
+            }
+            .map_err(|e| err(ErrorCode::Image, format!("{}: {e}", step.what)))?;
             if r.status != ExitStatus::Code(0) {
                 let text = String::from_utf8_lossy(&r.stderr);
                 let lines: Vec<&str> = text.lines().collect();

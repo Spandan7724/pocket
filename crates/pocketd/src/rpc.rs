@@ -232,6 +232,21 @@ async fn handle(
     Ok(match req {
         Request::NewPocket(n) => Response::Pocket(d.new_pocket(n, progress).await?),
         Request::List => Response::Pockets(d.list()?),
+        Request::Setup => Response::Setup(Box::new(crate::setup::info(d)?)),
+        Request::SaveSettings(s) => {
+            crate::setup::save(d, s).await?;
+            Response::Done
+        }
+        Request::Prepare => {
+            crate::setup::prepare(d, progress).await?;
+            Response::Done
+        }
+        Request::Resize {
+            pocket,
+            cpus,
+            memory_mib,
+            reset,
+        } => Response::Pocket(d.resize(&pocket, cpus, memory_mib, reset).await?),
         Request::Stop { pocket } => Response::Pocket(d.stop(&pocket).await?),
         Request::Start { pocket } => Response::Pocket(d.start(&pocket).await?),
         Request::Remove { pocket } => {

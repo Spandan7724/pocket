@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::guest::{ExitStatus, SessionInfo};
 
 /// Bump on every incompatible change to the types in this module.
-pub const RPC_VERSION: u32 = 8;
+pub const RPC_VERSION: u32 = 9;
 pub const MAX_RPC_FRAME: usize = 16 << 20;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -68,6 +68,11 @@ pub enum PocketKind {
 }
 
 impl PocketKind {
+    /// Kept after its command ends, and given the user's agent logins (V9).
+    pub fn is_kept(self) -> bool {
+        matches!(self, PocketKind::Folder | PocketKind::Named)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             PocketKind::Legacy => "legacy",
@@ -252,6 +257,19 @@ pub struct SecretAdd {
 pub enum Request {
     NewPocket(NewPocket),
     List,
+    /// What `pocket setup` asks about, with an answer filled in for everything.
+    Setup,
+    SaveSettings(Settings),
+    /// Builds what new VMs start from, reporting progress.
+    Prepare,
+    /// Size of one VM from its next full start on. `None` changes nothing; `reset` first goes
+    /// back to the size in the settings.
+    Resize {
+        pocket: String,
+        cpus: Option<u8>,
+        memory_mib: Option<u32>,
+        reset: bool,
+    },
     Stop {
         pocket: String,
     },
@@ -469,6 +487,7 @@ pub enum Request {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Response {
     Done,
+    Setup(Box<SetupInfo>),
     Pocket(PocketInfo),
     Pockets(Vec<PocketInfo>),
     ExecStarted {
@@ -833,6 +852,82 @@ fn work() -> String {
     "/work".into()
 }
 
+/// The answers of `pocket setup` (V13, V29, V31-V34), kept in `config.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    /// `name` or `name@version`.
+    pub agents: Vec<String>,
+    pub languages: Vec<String>,
+    /// Agents whose login on the host VMs may use. The login itself stays outside.
+    pub logins: Vec<String>,
+    /// `agent/provider`: real logins copied into VMs, each after a yes.
+    pub copy_logins: Vec<String>,
+    pub git_name: Option<String>,
+    pub git_email: Option<String>,
+    pub shell: String,
+    pub shell_settings: bool,
+    pub cpus: u8,
+    pub memory_mib: u32,
+    pub disk_mib: u64,
+    pub model_port: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupInfo {
+    /// `false` until settings were saved once.
+    pub configured: bool,
+    /// The saved answers, or suggestions for this machine.
+    pub settings: Settings,
+    pub agents: Vec<AgentChoice>,
+    pub languages: Vec<LanguageChoice>,
+    pub shells: Vec<ShellChoice>,
+    pub logins: Vec<HostLogin>,
+    /// Providers with a credential in pocket's own store, such as `github`.
+    pub stored: Vec<String>,
+    pub host_cpus: u16,
+    pub host_memory_mib: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentChoice {
+    pub name: String,
+    pub label: String,
+    /// Used on the host already.
+    pub found: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanguageChoice {
+    pub name: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellChoice {
+    pub name: String,
+    pub files: Vec<ShellFileInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellFileInfo {
+    pub path: String,
+    /// `NAME (line 3)`: lines that hold keys and stay on the host.
+    pub left_out: Vec<String>,
+}
+
+/// A login an agent has on the host. Never carries the login itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostLogin {
+    pub agent: String,
+    pub provider: String,
+    /// `ChatGPT login`, `API key` or `token`.
+    pub kind: String,
+    /// Why pocket cannot keep it outside a VM.
+    pub problem: Option<String>,
+    /// Whether it would work in a VM as a copy.
+    pub copyable: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PocketInfo {
     pub id: String,
@@ -869,6 +964,9 @@ pub struct PocketInfo {
     /// `proxy` (env proxy), `transparent` or `full` (passt NIC, unfiltered).
     #[serde(default)]
     pub net_mode: Option<String>,
+    /// What changes at its next full start, such as `4 CPUs` or `zsh`.
+    #[serde(default)]
+    pub after_restart: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -124,6 +124,13 @@ fn git_script(github: bool, rewrite_ssh: bool) -> String {
             ));
         }
     }
+    // The user's own, for everything outside a repository; `$1` and `$2` may be empty.
+    s.push_str(
+        "for p in \"user.name=$1\" \"user.email=$2\"; do\n\
+           if [ -n \"${p#*=}\" ]; then git config --system --replace-all \"${p%%=*}\" \"${p#*=}\"\n\
+           else git config --system --unset-all \"${p%%=*}\" || true; fi\n\
+         done\n",
+    );
     s
 }
 
@@ -267,14 +274,17 @@ pub async fn provision(
                 }),
         )
     };
-    sh(
+    let (name, email) = crate::config::git_identity();
+    sh_args(
         guest,
         None,
         &git_script(github, !meta.ssh_agent),
+        &[&name.unwrap_or_default(), &email.unwrap_or_default()],
         vec![],
         "configure git",
     )
     .await?;
+    crate::logins::deliver(d, guest, &rec.info.name, meta, hooks).await?;
     if let Some(auth) = chat {
         write_home_file(
             guest,
@@ -288,8 +298,65 @@ pub async fn provision(
     if !meta.provisioned {
         if meta.sync_config {
             crate::agentcfg::copy_in(d, guest, rec, meta, hooks).await?;
+            shell_settings(d, guest, rec, meta).await?;
         }
         meta.provisioned = true;
     }
+    Ok(())
+}
+
+/// The settings of the chosen shell (V29), once, when the VM is made.
+async fn shell_settings(
+    d: &Arc<Daemon>,
+    guest: &GuestConn,
+    rec: &PocketRecord,
+    meta: &Meta,
+) -> R<()> {
+    let (_, copy) = crate::config::shell();
+    let Some(account) = meta.account.as_ref().filter(|_| copy) else {
+        return Ok(());
+    };
+    let (daemon, shell) = (d.clone(), account.shell.clone());
+    let files = tokio::task::spawn_blocking(move || {
+        crate::shellcfg::files(&home(), &shell, &daemon.known_secrets())
+    })
+    .await
+    .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+    if files.is_empty() {
+        return Ok(());
+    }
+    let mut tar = tar::Builder::new(Vec::new());
+    for f in &files {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(f.data.len() as u64);
+        h.set_mode(f.mode);
+        h.set_cksum();
+        tar.append_data(&mut h, &f.path, f.data.as_slice())
+            .map_err(|e| err(ErrorCode::Internal, format!("pack {}: {e}", f.path)))?;
+        if !f.left_out.is_empty() {
+            tracing::info!(
+                "{}: ~/{}: left out {}",
+                rec.info.name,
+                f.path,
+                f.left_out.join(", ")
+            );
+        }
+    }
+    let data = tar
+        .into_inner()
+        .map_err(|e| err(ErrorCode::Internal, format!("pack shell settings: {e}")))?;
+    sh(
+        guest,
+        meta.user.as_deref(),
+        "cd \"$HOME\" && tar -x -o -f -",
+        data,
+        "copy shell settings in",
+    )
+    .await?;
+    tracing::info!(
+        "{}: copied {} shell settings files in",
+        rec.info.name,
+        files.len()
+    );
     Ok(())
 }

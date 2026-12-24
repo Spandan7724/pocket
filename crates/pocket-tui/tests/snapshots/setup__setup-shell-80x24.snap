@@ -1,0 +1,28 @@
+---
+source: crates/pocket-tui/tests/setup.rs
+expression: "screen(&f, 80, 24)"
+---
+ pocket setup  change any of it later with `pocket config`
+
+ Logins          [x] mu                                ChatGPT login, anthro… ↑
+                 [x] Pi                                anthropic API key
+                 [ ] Give Claude Code a token          asked for next
+                 [ ] Copy amazon-bedrock for Pi        ⚠ readable in the VM
+
+ Git             [ ] GitHub as you                     push, pull requests
+                 Name    Sam Doe
+                 Email   sam@example.com
+
+ Shell           Shell   ‹ fish ›
+               ▸ [x] Copy its settings                 2 files, 1 line with …
+
+ Languages       [ ] Go
+                 [ ] Rust
+
+ Size of a VM    CPUs    ‹ 4 ›                         of 32                  ↓
+╭──────────────────────────────────────────────────────────────────────────────╮
+│Copied once, when a VM is made. Nothing is copied back.                       │
+│~/.config/fish/config.fish  left out: OPENAI_API_KEY (line 12)                │
+│~/.config/fish/conf.d/a.fish                                                  │
+╰──────────────────────────────────────────────────────────────────────────────╯
+ ↑↓ move  space choose  ←→ change  enter save and install  esc cancel

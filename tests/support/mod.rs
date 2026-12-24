@@ -8,6 +8,7 @@ pub mod cli;
 pub mod downloads;
 pub mod fake;
 pub mod guest;
+pub mod provider;
 pub mod pty;
 pub mod registry;
 pub mod tar;

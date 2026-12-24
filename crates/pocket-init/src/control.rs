@@ -61,6 +61,9 @@ pub fn serve_control(conn: File, ready: &ReadyInfo) {
         Ok(Some(HostMsg::Hello { proto_version })) if proto_version == PROTO_VERSION => {}
         Ok(Some(HostMsg::Hello { proto_version })) => {
             log!("host speaks protocol {proto_version}, we speak {PROTO_VERSION}; closing");
+            // It cannot ask for a shutdown and will end this VM from outside.
+            // SAFETY: sync has no arguments and cannot fail.
+            unsafe { libc::sync() };
             return;
         }
         other => {
@@ -309,6 +312,9 @@ fn handle(id: u64, req: HostReq) -> Result<Reply, GuestError> {
             log!("sealed for a snapshot; waiting for the restore hook");
             Ok(Reply::Done)
         }
+        HostReq::HostPort { port } => crate::hostport::set(port)
+            .map(|()| Reply::Done)
+            .map_err(io_err("host port")),
         HostReq::Shutdown { .. } => unreachable!("handled by the caller"),
     }
 }
