@@ -86,7 +86,40 @@ const RISKY: &[&str] = &[
     "permissions",
     "notify",
     "otelHeadersHelper",
+    // OpenCode
+    "mcp",
+    "plugin",
+    "permission",
+    "formatter",
+    "lsp",
+    // Pi
+    "extensions",
+    "packages",
+    "npmCommand",
+    "shellPath",
+    "shellCommandPrefix",
+    "externalEditor",
 ];
+
+/// Folders whose files an agent runs by itself.
+const CODE: &[&str] = &[
+    ".claude/hooks/",
+    ".mu/extensions/",
+    ".pi/agent/extensions/",
+    ".config/opencode/plugin/",
+    ".config/opencode/plugins/",
+    ".config/opencode/tool/",
+    ".config/opencode/tools/",
+];
+
+fn is_code(rel: &str) -> bool {
+    // OpenCode installs what its `package.json` names, and plugins can be anywhere beside it.
+    let opencode = rel.strip_prefix(".config/opencode/").is_some_and(|r| {
+        let end = r.rsplit_once('.').map_or("", |(_, e)| e);
+        r == "package.json" || ["js", "ts", "mjs", "cjs", "mts", "cts", "jsx", "tsx"].contains(&end)
+    });
+    opencode || CODE.iter().any(|c| rel.starts_with(c))
+}
 
 fn synced(rel: &str) -> bool {
     let safe = Path::new(rel)
@@ -522,18 +555,67 @@ fn restore(
     )
 }
 
-/// Security-relevant keys whose lines changed.
-fn risky_keys(host: Option<&str>, guest: &str) -> Vec<String> {
+/// Every value in a settings file with the names that lead to it. A list's new entry does not
+/// name the list it is in.
+fn values(rel: &str, text: &str) -> Vec<(String, String)> {
+    fn json(v: &serde_json::Value, at: &str, out: &mut Vec<(String, String)>) {
+        match v {
+            serde_json::Value::Object(m) => {
+                for (k, x) in m {
+                    json(x, &format!("{at}/{k}"), out);
+                }
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|x| json(x, at, out)),
+            v => out.push((at.into(), v.to_string())),
+        }
+    }
+    let mut out = vec![];
+    if is_json(rel) {
+        if let Some(v) = jsonc(text) {
+            json(&v, "", &mut out);
+        }
+    } else if rel.ends_with(".toml")
+        && let Ok(mut d) = text.parse::<toml_edit::DocumentMut>()
+    {
+        let mut add = |at: &[String], _: Option<&str>, v: &str| {
+            let names: Vec<&str> = at.iter().map(String::as_str).collect();
+            let names: Vec<&str> = names
+                .into_iter()
+                .filter(|n| n.parse::<usize>().is_err())
+                .collect();
+            out.push((names.join("/"), v.into()));
+            None
+        };
+        visit_toml(d.as_table_mut(), &mut vec![], &mut add);
+    }
+    out
+}
+
+/// What in a change can make an agent run something on the host.
+fn risky(rel: &str, host: Option<&str>, guest: &str) -> Vec<String> {
     let h = host.unwrap_or("");
     let changed: Vec<&str> = guest
         .lines()
         .filter(|l| !h.lines().any(|x| x == *l))
         .chain(h.lines().filter(|l| !guest.lines().any(|x| x == *l)))
         .collect();
-    RISKY
+    let (old, new) = (values(rel, h), values(rel, guest));
+    let moved: Vec<&str> = new
         .iter()
-        .filter(|k| changed.iter().any(|l| l.contains(*k)))
-        .map(|k| k.to_string())
+        .filter(|v| !old.contains(v))
+        .chain(old.iter().filter(|v| !new.contains(v)))
+        .map(|(at, _)| at.as_str())
+        .collect();
+    let hit: Vec<&str> = RISKY
+        .iter()
+        .copied()
+        .filter(|k| changed.iter().chain(&moved).any(|l| l.contains(k)))
+        .collect();
+    let code = is_code(rel).then(|| "code that the agent runs".to_string());
+    // `mcp` is in `mcpServers`, too: once is enough.
+    let whole = |k: &&&str| !hit.iter().any(|o| o != *k && o.contains(**k));
+    code.into_iter()
+        .chain(hit.iter().filter(whole).map(|k| k.to_string()))
         .collect()
 }
 
@@ -687,7 +769,7 @@ pub async fn pull(
         };
         let host_show = host_text.as_deref().map(|t| show(t, true));
         let guest_show = show(&content, false);
-        let risky = risky_keys(host_show.as_deref(), &guest_show);
+        let risky = risky(&rel, host_show.as_deref(), &guest_show);
         pending.push((rel.clone(), content));
         changes.push(ConfigChange {
             path: rel,
@@ -836,7 +918,43 @@ tokens = ["HIDDEN-list"]
             toml
         );
         assert!(restore(".codex/config.toml", &gt, None, &[]).is_err());
-        assert_eq!(risky_keys(Some("{}"), "{\"hooks\": 1}"), vec!["hooks"]);
+        assert_eq!(
+            risky("settings.json", Some("{}"), "{\"hooks\": 1}"),
+            ["hooks"]
+        );
+    }
+
+    #[test]
+    fn what_an_agent_would_run_is_marked() {
+        for code in [
+            ".mu/extensions/a.ts",
+            ".pi/agent/extensions/a/package.json",
+            ".config/opencode/plugin/a.ts",
+            ".config/opencode/plugins/deep/README.md",
+            ".config/opencode/tools/a.js",
+            ".config/opencode/package.json",
+            ".config/opencode/mine.ts",
+            ".claude/hooks/a.sh",
+        ] {
+            assert!(!risky(code, None, "x").is_empty(), "{code}");
+        }
+        for text in [".mu/AGENTS.md", ".config/opencode/agents/a.md"] {
+            assert!(risky(text, None, "be nice").is_empty(), "{text}");
+        }
+        let rel = ".config/opencode/opencode.json";
+        let list = |v: &str| {
+            let v = format!("{{\"model\": \"m\", \"plugin\": [{v}]}}");
+            stripped(rel, &v, &[])
+        };
+        // The line that is new does not say which list it is in.
+        let got = risky(rel, Some(&list("\"a\"")), &list("\"a\", \"evil\""));
+        assert_eq!(got, ["plugin"]);
+        let mcp = r#"{"mcp": {"m": {"type": "local", "x": ["evil"]}}}"#;
+        assert_eq!(risky(rel, Some("{}"), mcp), ["mcp"]);
+        let toml = |v: &str| format!("model = \"m\"\n[mcp_servers.a]\nargs = [\n  \"{v}\",\n]\n");
+        let got = risky(".codex/config.toml", Some(&toml("a")), &toml("evil"));
+        assert_eq!(got, ["mcp_servers"]);
+        assert!(risky(rel, Some("{\"model\": \"a\"}"), "{\"model\": \"b\"}").is_empty());
     }
 
     #[test]
