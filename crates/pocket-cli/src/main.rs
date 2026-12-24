@@ -673,14 +673,20 @@ fn print_pockets(list: &[PocketInfo]) {
         println!("no pockets yet — create one with `pocket new`");
         return;
     }
+    let w = list
+        .iter()
+        .map(|p| p.preset.len())
+        .max()
+        .unwrap_or(0)
+        .max(8);
     println!(
-        "{:<24} {:<12} {:<8} {:<28} {:>5} {:>7} {:>8}  CREATED",
-        "NAME", "STATE", "PRESET", "BRANCH", "CPUS", "MEM", "DISK"
+        "{:<24} {:<12} {:<w$} {:<28} {:>5} {:>7} {:>8}  CREATED",
+        "NAME", "STATE", "IMAGE", "BRANCH", "CPUS", "MEM", "DISK"
     );
     for p in list {
         let state = p.state.label();
         println!(
-            "{:<24} {} {:<10} {:<8} {:<28} {:>5} {:>7} {:>8}  {}",
+            "{:<24} {} {:<10} {:<w$} {:<28} {:>5} {:>7} {:>8}  {}",
             p.name,
             glyph(state),
             state,
@@ -1468,13 +1474,19 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
             if list.is_empty() {
                 println!("no templates yet — the first `pocket new` of a preset builds one");
             } else {
+                let w = list
+                    .iter()
+                    .map(|t| t.preset.len())
+                    .max()
+                    .unwrap_or(0)
+                    .max(10);
                 println!(
-                    "{:<22} {:<8} {:<10} {:>4} {:>7} {:>8}  BUILT",
-                    "KEY", "KIND", "PRESET", "CPUS", "MEM", "SIZE"
+                    "{:<22} {:<8} {:<w$} {:>4} {:>7} {:>8}  BUILT",
+                    "KEY", "KIND", "IMAGE", "CPUS", "MEM", "SIZE"
                 );
                 for t in &list {
                     println!(
-                        "{:<22} {:<8} {:<10} {:>4} {:>7} {:>8}  {}",
+                        "{:<22} {:<8} {:<w$} {:>4} {:>7} {:>8}  {}",
                         t.name.clone().unwrap_or_else(|| t.key.clone()),
                         t.kind,
                         t.preset,
