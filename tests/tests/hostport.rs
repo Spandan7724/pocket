@@ -73,6 +73,92 @@ except OSError as e:
     print("nothing", e)
 "#;
 
+/// Opens many connections at once and says how many; then closes them all.
+const FLOOD: &str = r#"
+import resource, socket, sys, time
+resource.setrlimit(resource.RLIMIT_NOFILE, (4096, 4096))
+all, end = [], time.time() + 6
+while len(all) < 1200 and time.time() < end:
+    s = socket.socket()
+    # A full queue drops the first try; the next comes after a second.
+    s.settimeout(1.2)
+    try:
+        s.connect(("127.0.0.1", int(sys.argv[1])))
+        all.append(s)
+    except OSError:
+        pass
+print(len(all))
+"#;
+
+/// One connection that sends nothing and says when it ended.
+const HOLD: &str = r#"
+import socket, sys
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+s.settimeout(20)
+print("open", flush=True)
+try:
+    print("ended" if s.recv(1) == b"" else "data", flush=True)
+except socket.timeout:
+    print("still open", flush=True)
+except OSError:
+    print("ended", flush=True)
+"#;
+
+/// The port outlives more connections than pocket-init can hold, and closing it on the host
+/// ends the ones that are open.
+#[test]
+fn the_host_port_outlives_a_flood_and_ends_when_closed() {
+    use std::process::Stdio;
+    let Some(a) = kvm_or_skip() else { return };
+    let env = Env::new("hpflood", a.system.parent().unwrap());
+    let model = llama_server(Provider::new(vec![], vec![]));
+    let conf = env.config();
+    let closed = std::fs::read_to_string(&conf).unwrap();
+    std::fs::write(
+        &conf,
+        format!("{closed}\n[host]\nmodel_port = {}\n", model.port),
+    )
+    .unwrap();
+    let vm = &format!("hpf-{}", std::process::id());
+    env.ok(&["new", vm, "--no-repo", "--detach"]);
+    let port = model.port.to_string();
+    let python = |code: &'static str| ["exec", vm, "--", "sudo", "python3", "-c", code];
+    let get = || {
+        let probe = [&python(PROBE)[..], &["tcp", "127.0.0.1", &port]].concat();
+        env.ok(&probe).trim().starts_with("answer")
+    };
+    assert!(get());
+    let n = env.ok(&[&python(FLOOD)[..], &[&port]].concat());
+    assert!(n.trim().parse::<u32>().unwrap() > 200, "too few: {n}");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !get() {
+        assert!(std::time::Instant::now() < until, "the port is dead");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+
+    let hits = model.hits.load(Ordering::SeqCst);
+    let mut held = env
+        .cmd("pocket")
+        .args([&python(HOLD)[..], &[&port]].concat())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = BufReader::new(held.stdout.take().unwrap()).lines();
+    assert_eq!(said.next().unwrap().unwrap(), "open");
+    // The guest accepts before the host has looked.
+    while model.hits.load(Ordering::SeqCst) == hits {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // By hand, so nobody tells pocketd.
+    std::fs::write(&conf, &closed).unwrap();
+    let t = std::time::Instant::now();
+    assert_eq!(said.next().unwrap().unwrap(), "ended");
+    assert!(t.elapsed() < std::time::Duration::from_secs(6));
+    held.wait().unwrap();
+    assert!(!get());
+}
+
 #[test]
 fn one_host_port_and_only_while_it_is_open() {
     let Some(a) = kvm_or_skip() else { return };

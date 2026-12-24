@@ -354,8 +354,12 @@ pub fn listen(
     Ok(tasks)
 }
 
+/// How often an open connection looks whether its port still is the one the user opened.
+const STILL_OPEN: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// One connection from a VM to the host port the user opened (V34). Everything is looked up
-/// anew, so closing the port holds at once.
+/// anew, so closing the port holds at once for new connections, and ends open ones soon after,
+/// also when the file was edited by hand.
 async fn host_port(name: &str, offline: bool, mut s: UnixStream) {
     let port = match crate::config::model_port() {
         Ok(Some(p)) if !offline => p,
@@ -372,7 +376,19 @@ async fn host_port(name: &str, offline: bool, mut s: UnixStream) {
         Ok(mut t) => {
             tracing::info!("{name}: connected to port {port} on this machine");
             let _ = t.set_nodelay(true);
-            let _ = tokio::io::copy_bidirectional(&mut s, &mut t).await;
+            let closed = async {
+                loop {
+                    tokio::time::sleep(STILL_OPEN).await;
+                    // A file saved half-edited closes nothing; a new connection waits for it.
+                    if crate::config::model_port().is_ok_and(|now| now != Some(port)) {
+                        return;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut s, &mut t) => {}
+                () = closed => tracing::info!("{name}: port {port} was closed, and a connection with it"),
+            }
         }
         Err(e) => tracing::info!("{name}: port {port} on this machine: {e}"),
     }
