@@ -69,6 +69,15 @@ const LARGE: &[(&str, Need)] = &[
     ),
     ("usability::sidekernel_checklist", need(750, 2400)),
     (
+        "logins::vms_from_snapshots_have_logins_of_their_own",
+        need(2700, 5000),
+    ),
+    (
+        "logins::vms_from_disk_templates_have_logins_of_their_own",
+        need(750, 2400),
+    ),
+    ("setup::copies_stay_out_of_snapshots", need(900, 1300)),
+    (
         "speed::unusable_hibernation_memory_costs_no_files",
         need(2100, 2300),
     ),

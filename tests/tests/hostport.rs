@@ -68,7 +68,10 @@ s.settimeout(5)
 try:
     s.connect((2, port) if kind == "vsock" else (to, port))
     s.sendall(b"GET /v1/models HTTP/1.1\r\nHost: x\r\n\r\n")
-    print("answer" if b"stand-in" in s.recv(4096) else "nothing")
+    got = b""
+    while more := s.recv(4096):
+        got += more
+    print("answer" if b"stand-in" in got else "nothing")
 except OSError as e:
     print("nothing", e)
 "#;
