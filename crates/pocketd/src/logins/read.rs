@@ -121,7 +121,7 @@ impl Logins {
             let mut add = Adder::new(&mut f, Agent::Mu, id, id, e, None);
             match s(e, "type") {
                 Some("apiKey") => match s(e, "apiKey") {
-                    Some(k) => add.key(k, custom(e, "baseUrl")),
+                    Some(k) => add.key(k, Urls::instead(s(e, "baseUrl"))),
                     None => add.refuse("it has no key", false),
                 },
                 Some("oauth") if ["openai-codex", "openai"].contains(&id.as_str()) => {
@@ -174,7 +174,7 @@ impl Logins {
             let url = text(&self.settings(Agent::Codex)[0])?
                 .and_then(|t| t.parse::<toml_edit::DocumentMut>().ok())
                 .and_then(|d| d.get("openai_base_url")?.as_str().map(String::from));
-            add.key(k, url.into_iter().collect());
+            add.key(k, Urls::instead(url.as_deref()));
         }
         Ok(f)
     }
@@ -298,27 +298,43 @@ impl Logins {
     }
 }
 
-fn custom(e: &Value, k: &str) -> Vec<String> {
-    s(e, k).map(String::from).into_iter().collect()
+/// Addresses from the user's own settings.
+#[derive(Default)]
+struct Urls {
+    /// Of the provider: instead of its usual one.
+    instead: Vec<String>,
+    /// Of single models: the others keep the provider's.
+    more: Vec<String>,
 }
 
-fn pi_urls(p: &Value) -> Vec<String> {
+impl Urls {
+    fn instead(url: Option<&str>) -> Urls {
+        Urls {
+            instead: url.map(String::from).into_iter().collect(),
+            more: vec![],
+        }
+    }
+}
+
+fn pi_urls(p: &Value) -> Urls {
     let models = p["models"].as_array().into_iter().flatten();
-    std::iter::once(p)
-        .chain(models)
-        .filter_map(|v| s(v, "baseUrl").map(String::from))
-        .collect()
+    Urls {
+        more: models
+            .filter_map(|v| s(v, "baseUrl").map(String::from))
+            .collect(),
+        ..Urls::instead(s(p, "baseUrl"))
+    }
 }
 
 /// `providers.X.settings.baseURL` of OpenCode 2 and `provider.X.options.baseURL` of older files.
-fn opencode_urls(conf: &[Value], id: &str) -> Vec<String> {
-    let mut out = vec![];
+fn opencode_urls(conf: &[Value], id: &str) -> Urls {
+    let mut out = Urls::default();
     for c in conf {
         for (group, opts) in [("providers", "settings"), ("provider", "options")] {
             let p = &c[group][id];
-            out.extend(custom(&p[opts], "baseURL"));
+            out.instead.extend(s(&p[opts], "baseURL").map(String::from));
             for m in p["models"].as_object().into_iter().flatten() {
-                out.extend(custom(&m.1[opts], "baseURL"));
+                out.more.extend(s(&m.1[opts], "baseURL").map(String::from));
             }
         }
     }
@@ -385,8 +401,7 @@ impl<'a> Adder<'a> {
         self.refuse(&why, true);
     }
 
-    /// `urls`: addresses from the user's own settings, instead of the provider's usual one.
-    fn key(&mut self, k: &str, urls: Vec<String>) {
+    fn key(&mut self, k: &str, urls: Urls) {
         if ["amazon-bedrock", "google-vertex", "google-vertex-anthropic"].contains(&self.provider) {
             return self.refuse("its key signs requests, so it has to be in the VM", true);
         }
@@ -394,16 +409,16 @@ impl<'a> Adder<'a> {
         if k.len() < 8 || k.contains(char::is_whitespace) {
             return self.refuse("its key does not look like one", true);
         }
-        let mut to = vec![];
-        for u in &urls {
+        let mut to = match urls.instead.is_empty() {
+            true => hosts::known(self.provider),
+            false => vec![],
+        };
+        for u in urls.instead.iter().chain(&urls.more) {
             match hosts::of_url(u) {
                 Ok(h) if !to.contains(&h) => to.push(h),
                 Ok(_) => {}
                 Err(why) => return self.refuse(&why, true),
             }
-        }
-        if urls.is_empty() {
-            to = hosts::known(self.provider);
         }
         if to.is_empty() {
             return self.refuse("pocket does not know the address its key belongs to", true);

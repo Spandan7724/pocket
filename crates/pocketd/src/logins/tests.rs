@@ -273,6 +273,35 @@ fn opencode_logins() {
     );
 }
 
+/// The provider's other models still answer at its usual address.
+#[test]
+fn a_model_with_its_own_address_leaves_the_others_theirs() {
+    let h = Home::new("urls");
+    let l = Logins::at(&h.0);
+    h.put(
+        ".pi/agent/models.json",
+        r#"{"providers": {"groq": {"models": [{"id": "a", "baseUrl": "https://one.example.com"}]}}}"#,
+    );
+    h.put(
+        ".pi/agent/auth.json",
+        r#"{"groq": {"type": "api_key", "key": "gsk-12345678"}}"#,
+    );
+    h.put(
+        ".config/opencode/opencode.json",
+        r#"{"provider": {"deepseek": {"models": {"m": {"options": {"baseURL": "https://two.example.com"}}}}}}"#,
+    );
+    let key = json!({"type": "key", "key": "sk-12345678"});
+    h.opencode(&[("c1", "deepseek", "", key)]);
+    assert_eq!(
+        summary(&l.of(Agent::Pi)),
+        ["groq key gsk-12345678 -> api.groq.com,one.example.com"]
+    );
+    assert_eq!(
+        summary(&l.of(Agent::OpenCode)),
+        ["deepseek key sk-12345678 -> api.deepseek.com,two.example.com"]
+    );
+}
+
 /// Accepts each renewal token once, like the real service.
 struct Service {
     current: Mutex<String>,
