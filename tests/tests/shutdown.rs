@@ -1,0 +1,135 @@
+//! What a stop does to the programs in a VM: those that save their work on SIGTERM get the time
+//! for it, a shell at its prompt costs none, and nothing can refuse.
+
+use std::time::{Duration, Instant};
+
+use pocket_proto::guest::{HostReq, PtySize, Reply};
+use pocket_tests::cli::Env;
+use pocket_tests::guest::{Attach, Control, argv, sh};
+use pocket_tests::pty::Pty;
+use pocket_tests::{TestVm, VmOpts, kvm_or_skip, make_ext4, scratch_dir};
+
+const T: Duration = Duration::from_secs(20);
+const SIZE: PtySize = PtySize { rows: 24, cols: 80 };
+
+fn session(ctl: &mut Control, name: &str, cmd: &[&str]) {
+    let r = ctl.request(HostReq::SessionCreate {
+        name: name.into(),
+        argv: argv(cmd),
+        env: vec![("PS1".into(), "$ ".into())],
+        cwd: "/".into(),
+        size: SIZE,
+        user: None,
+    });
+    assert!(matches!(r, Ok(Reply::SessionCreated { .. })), "{r:?}");
+}
+
+/// Shuts the VM down; returns how long the guest took and its log.
+fn shutdown(mut vm: TestVm, mut ctl: Control, timeout_ms: u32) -> (Duration, String) {
+    let t = Instant::now();
+    let id = ctl.send_req(HostReq::Shutdown { timeout_ms });
+    assert_eq!(ctl.wait_reply(id), Ok(Reply::Done));
+    let took = t.elapsed();
+    assert!(vm.wait_exit(T).is_some_and(|s| s.success()));
+    let log = std::fs::read_to_string(&vm.serial_log).unwrap();
+    assert!(log.contains("pocket-init: shutdown: clean"), "{log}");
+    (took, log)
+}
+
+#[test]
+fn a_shell_at_its_prompt_does_not_hold_up_a_stop() {
+    let Some(a) = kvm_or_skip() else { return };
+    let vm = TestVm::boot(&a, "idlesh", VmOpts::default());
+    let mut ctl = Control::connect(&vm.vsock_uds, T);
+    session(&mut ctl, "shell", &["/bin/sh"]);
+    let mut at = Attach::open(&mut ctl, &vm.vsock_uds, "shell", SIZE, true).unwrap();
+    at.type_str("echo up-$((40+2))\n");
+    at.wait_for("up-42", 0, T);
+    let (took, log) = shutdown(vm, ctl, 15_000);
+    eprintln!("an idle shell: stopped in {took:?}");
+    assert!(!log.contains("ignored SIGTERM, killing"), "{log}");
+    assert!(took < Duration::from_secs(8), "{took:?}");
+}
+
+#[test]
+fn a_program_that_ignores_every_signal_is_killed() {
+    let Some(a) = kvm_or_skip() else { return };
+    let vm = TestVm::boot(&a, "stubborn", VmOpts::default());
+    let mut ctl = Control::connect(&vm.vsock_uds, T);
+    let stay = "trap '' TERM HUP INT QUIT; echo $$ > /tmp/stubborn; while :; do sleep 1; done";
+    session(&mut ctl, "stubborn", &["/bin/sh", "-c", stay]);
+    let wait = "until [ -s /tmp/stubborn ]; do sleep 0.05; done";
+    sh(&mut ctl, &vm.vsock_uds, wait);
+    let (_, log) = shutdown(vm, ctl, 500);
+    assert!(log.contains("ignored SIGTERM, killing"), "{log}");
+}
+
+/// Started from a prompt, where the shell passes a hangup on to its jobs, next to a shell with
+/// nothing to do, and as a session of its own.
+#[test]
+fn programs_get_the_time_to_save() {
+    let Some(a) = kvm_or_skip() else { return };
+    let dir = scratch_dir("saving");
+    let disk = dir.join("disk.raw");
+    make_ext4(&disk, 128);
+    let boot = |tag| {
+        let vm = TestVm::boot(
+            &a,
+            tag,
+            VmOpts {
+                pocket_disk: Some(disk.clone()),
+                ..Default::default()
+            },
+        );
+        let ctl = Control::connect(&vm.vsock_uds, T);
+        (vm, ctl)
+    };
+    let (vm, mut ctl) = boot("saving");
+    let u = vm.vsock_uds.clone();
+    let script = "cat > /work/saver <<'E'\n\
+        trap 'sleep 1; echo saved > /work/$1.saved; exit 0' TERM\n\
+        touch /tmp/$1.ready; while :; do sleep 0.1; done\nE\n";
+    sh(&mut ctl, &u, script);
+    session(&mut ctl, "alone", &["/bin/sh", "/work/saver", "alone"]);
+    session(&mut ctl, "idle", &["/bin/sh"]);
+    session(&mut ctl, "shell", &["/bin/sh"]);
+    let mut at = Attach::open(&mut ctl, &u, "shell", SIZE, true).unwrap();
+    at.type_str("sh /work/saver behind & sh /work/saver front\n");
+    let ready =
+        "for n in alone behind front; do until [ -e /tmp/$n.ready ]; do sleep 0.05; done; done";
+    sh(&mut ctl, &u, ready);
+    shutdown(vm, ctl, 15_000);
+    let (vm, mut ctl) = boot("saved");
+    let got = sh(&mut ctl, &vm.vsock_uds, "cd /work; ls *.saved");
+    assert_eq!(got, "alone.saved\nbehind.saved\nfront.saved\n");
+    drop(vm);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// bash as people use it: what runs in it may save, and it keeps its history, which it only
+/// writes when it is not killed.
+#[test]
+fn bash_keeps_its_history_and_lets_its_program_save() {
+    let Some(a) = kvm_or_skip() else { return };
+    let env = Env::new("bashstop", a.system.parent().unwrap());
+    env.ok(&["new", "b", "--no-repo", "--detach", "--", "bash"]);
+    let mut c = env.cmd("pocket");
+    c.args(["attach", "b"]);
+    let mut p = Pty::spawn(c, 24, 100);
+    p.wait_for("$ ", 0, T);
+    let program = "import signal,sys,time,os\n\
+        def save(*a):\n    time.sleep(1); open(os.path.expanduser('~/saved'),'w').write('all of it'); sys.exit()\n\
+        signal.signal(signal.SIGTERM, save); print('READY', 6*7, flush=True)\n\
+        while True: time.sleep(1)\n";
+    let write = format!("cat > ~/app.py <<'E'\n{program}E\n");
+    env.ok(&["exec", "b", "--", "sh", "-c", &write]);
+    p.write(b"python3 ~/app.py\r");
+    p.wait_for("READY 42", 0, T);
+    env.ok(&["stop", "b"]);
+    env.ok(&["start", "b"]);
+    let read = "cat ~/saved; echo; grep -c app.py ~/.bash_history";
+    assert_eq!(
+        env.ok(&["exec", "b", "--", "sh", "-c", read]),
+        "all of it\n1\n"
+    );
+}

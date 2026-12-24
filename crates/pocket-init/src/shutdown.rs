@@ -31,11 +31,33 @@ fn user_processes() -> Vec<i32> {
         .collect()
 }
 
+/// Interactive shells do. A process that is gone by now needs no waiting for either.
+fn ignores_sigterm(pid: i32) -> bool {
+    let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return true;
+    };
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("SigIgn:"))
+        .and_then(|m| u64::from_str_radix(m.trim(), 16).ok())
+        .is_some_and(|m| m & (1 << (libc::SIGTERM - 1)) != 0)
+}
+
 fn wait_gone(deadline: Instant) -> bool {
+    let mut hung_up = false;
     loop {
         reaper::reap_all();
-        if user_processes().is_empty() {
+        let left = user_processes();
+        if left.is_empty() {
             return true;
+        }
+        // Not before the others are done: a shell passes the hangup on to its jobs, and one
+        // still saving its work after SIGTERM would die of it.
+        if !hung_up && left.iter().all(|&p| ignores_sigterm(p)) {
+            hung_up = true;
+            for p in left {
+                let _ = sys::kill(p, libc::SIGHUP);
+            }
         }
         if Instant::now() >= deadline {
             return false;
