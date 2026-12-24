@@ -236,24 +236,16 @@ fn random(v: &str) -> bool {
 
 /// The name of the first secret in a command.
 fn secret_in(line: &str, vars: bool, only_shape: bool, known: &[String]) -> Option<String> {
-    // fish writes `sk\x2dabc` in its file of variables.
+    if vars {
+        return fish_variable(line, known);
+    }
+    // Some write `sk\x2dabc` in scripts, too.
     let line = &unescape(line);
     let shaped = known_or_shaped(line, known);
     if only_shape {
         return shaped.then(|| "a key".into());
     }
     let mut last = None;
-    if vars {
-        let (name, value) = line
-            .split_once(' ')?
-            .1
-            .trim()
-            .rsplit(' ')
-            .next()?
-            .split_once(':')?;
-        let hit = shaped || (!value.is_empty() && (secret_var(name) || random(value)));
-        return hit.then(|| name.to_string());
-    }
     let words = words(line);
     for (n, w) in words.iter().enumerate() {
         if let Some((name, value)) = w.split_once('=') {
@@ -301,6 +293,25 @@ fn secret_in(line: &str, vars: bool, only_shape: bool, known: &[String]) -> Opti
         }
     }
     shaped.then(|| last.unwrap_or_else(|| "a key".into()))
+}
+
+/// `SETUVAR --export NAME:VALUE` in fish's file of variables. The value is escaped, spaces and the
+/// character between the parts of a list too, so the line is split before anything is unescaped.
+fn fish_variable(line: &str, known: &[String]) -> Option<String> {
+    let set = line
+        .split_whitespace()
+        .skip(1)
+        .find(|w| !w.starts_with('-'))
+        .and_then(|w| w.split_once(':'));
+    if let Some((name, value)) = set {
+        let value = unescape(value);
+        let mut parts = value.split(|c: char| c == '\x1e' || c.is_whitespace());
+        if (!value.is_empty() && secret_var(name)) || parts.any(random) {
+            return Some(name.into());
+        }
+    }
+    known_or_shaped(&unescape(line), known)
+        .then(|| set.map_or_else(|| "a key".into(), |(name, _)| name.into()))
 }
 
 fn is_end(w: &str) -> bool {
@@ -508,6 +519,26 @@ mod tests {
         let (out, names) = cleaned(".config/fish/fish_variables", t);
         assert_eq!(out, "# VERSION: 3.0\nSETUVAR fish_color_command:blue\n");
         assert_eq!(names, ["MY_THING (line 2)", "A_TOKEN (line 3)"]);
+    }
+
+    #[test]
+    fn fish_variables_with_spaces_and_lists_are_judged_whole() {
+        let keep = "SETUVAR --export --path fish_user_paths:/home/me/bin\\x1e/opt/my\\x20tools\n\
+                    SETUVAR my_title:a\\x20b\\x3ac\n";
+        for (line, name) in [
+            (
+                "SETUVAR --export AUTH_HEADER:Bearer\\x20sk\\x2dant\\x2dapi03\\x2dHIDDENhidden0123456789",
+                "AUTH_HEADER",
+            ),
+            ("SETUVAR DB_PASSWORD:correct\\x20horse\\x20HIDDEN", "DB_PASSWORD"),
+            ("SETUVAR --export MY_LIST:one\\x1eaB3dE5fG7hJ9kL1mN3pQ5rS7tU9vHIDDEN\\x1etwo", "MY_LIST"),
+            ("SETUVAR X:a\\x3ab\\x20my\\x2dknown\\x2dlogin\\x2dvalue", "X"),
+            ("sk-ant-api03-HIDDENhidden0123456789", "a key"),
+        ] {
+            let (out, names) = cleaned(".config/fish/fish_variables", &format!("{line}\n{keep}"));
+            assert_eq!(out, keep, "{line}");
+            assert_eq!(names, [format!("{name} (line 1)")]);
+        }
     }
 
     #[test]
