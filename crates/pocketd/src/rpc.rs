@@ -385,10 +385,13 @@ async fn handle(
             d.net_allow(&pocket, &hosts, once).await?;
             Response::Done
         }
-        Request::NetDeny { pocket, hosts } => {
-            d.net_deny(&pocket, &hosts).await?;
-            Response::Done
-        }
+        Request::NetDeny { pocket, hosts } => match d.net_deny(&pocket, &hosts).await? {
+            Some(note) => Response::Text {
+                text: note.into(),
+                url: None,
+            },
+            None => Response::Done,
+        },
         Request::Ports { pocket } => {
             let rec = d.find(&pocket)?;
             let live = d.live(&rec.info.id).ok_or_else(|| {

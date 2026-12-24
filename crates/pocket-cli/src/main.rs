@@ -1910,12 +1910,15 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
         }
         Cmd::Deny { pocket, hosts } => {
             let p = resolve_pocket(c, &pocket)?;
-            c.request(Request::NetDeny {
+            let r = c.request(Request::NetDeny {
                 pocket: p.clone(),
                 hosts: hosts.clone(),
             })?;
             if !j {
                 println!("denied {} for {p}", hosts.join(", "));
+            }
+            if let Response::Text { text, .. } = r {
+                eprintln!("note: {text}");
             }
             Ok(0)
         }

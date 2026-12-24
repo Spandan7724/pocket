@@ -386,4 +386,12 @@ fn an_image_from_a_registry_works_as_it_was_meant() {
         i["net_profile"].as_str().unwrap().to_string()
     };
     assert_eq!((profile("3"), profile("4")), ("dev".into(), "open".into()));
+
+    // What a rule cannot do is said, and an address rule holds.
+    let deny = |n: &str, what: &str| {
+        let o = env.pocket(&["deny", &vm(n), what]);
+        assert!(o.status.success());
+        String::from_utf8_lossy(&o.stderr).contains("by name only")
+    };
+    assert!(deny("4", "example.com") && !deny("4", "198.200.10.0/24") && !deny("3", "x.org"));
 }

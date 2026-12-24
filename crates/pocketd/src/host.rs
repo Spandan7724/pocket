@@ -461,7 +461,8 @@ impl Daemon {
         Ok(())
     }
 
-    pub async fn net_deny(&self, pocket: &str, hosts: &[String]) -> R<()> {
+    /// Returns what the user should know about how far the rules reach.
+    pub async fn net_deny(&self, pocket: &str, hosts: &[String]) -> R<Option<&'static str>> {
         let rec = self.find(pocket)?;
         let mut rules = vec![];
         for h in hosts {
@@ -501,7 +502,9 @@ impl Daemon {
                 decision: Decision::Deny,
             });
         }
-        Ok(())
+        let open = rec.info.net_profile == pocket_net::policy::DEFAULT_PROFILE;
+        let by_name = hosts.iter().any(|h| crate::daemon::names_a_site(h));
+        Ok((open && by_name).then_some(crate::daemon::DENY_BY_NAME))
     }
 
     /// Copies an approved host file to `/tmp/pocket-files/` in the pocket (regular files

@@ -594,6 +594,9 @@ impl Daemon {
             pocket_net::policy::Rule::parse(d)
                 .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
         }
+        if profile == DEFAULT_PROFILE && req.deny.iter().any(|d| names_a_site(d)) {
+            progress(DENY_BY_NAME);
+        }
         let injected = self.select_secrets(&req)?;
         let name = self.pick_name(&req, folder.as_ref().map(|f| f.path.as_path()))?;
         let shape = crate::templates::Shape {
@@ -2014,6 +2017,16 @@ async fn run_setup(live: &Live, setup: &pocket_proto::rpc::Setup) -> R<()> {
     }
     tracing::info!("{}: setup done in {:.1?}", live.name, started.elapsed());
     Ok(())
+}
+
+pub const DENY_BY_NAME: &str = "a denied site is blocked by name only: with the open web a program \
+    can still reach its address or go through another site; `--net strict` allows only a list";
+
+/// Whether a deny rule is a name, not an address or a range.
+pub fn names_a_site(rule: &str) -> bool {
+    !rule.contains(['[', '/']) && rule.bytes().any(|b| b.is_ascii_alphabetic()) && {
+        rule.parse::<std::net::IpAddr>().is_err()
+    }
 }
 
 /// Environment for every guest process. Unless everything `direct` works anyway, HTTP(S) goes
