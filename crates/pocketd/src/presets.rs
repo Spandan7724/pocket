@@ -180,11 +180,11 @@ pub async fn pull(
     let parent = {
         let r = p.parent;
         progress(&format!("pulling {r}"));
-        let store = ImageStore {
-            images_dir: d.paths.images(),
-            blobs_dir: d.paths.blobs(),
-            mkfs_erofs: d.paths.tool("mkfs.erofs"),
-        };
+        let store = ImageStore::new(
+            d.paths.images(),
+            d.paths.blobs(),
+            d.paths.tool("mkfs.erofs"),
+        );
         let r = r.to_string();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let job = tokio::task::spawn_blocking(move || {

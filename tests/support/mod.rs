@@ -8,6 +8,7 @@ pub mod cli;
 pub mod fake;
 pub mod guest;
 pub mod pty;
+pub mod registry;
 
 use std::fs;
 use std::path::{Path, PathBuf};

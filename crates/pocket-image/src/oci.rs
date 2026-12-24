@@ -13,9 +13,23 @@ use crate::layers;
 
 const MAX_MANIFEST: u64 = 4 << 20;
 const MAX_RETRIES: u32 = 8;
+/// Rounds in which no source could be reached at all: more looks like no network.
+const MAX_UNREACHABLE: u32 = 2;
+const MAX_BLOB_ATTEMPTS: u32 = 4;
 
-/// Backoff for rate-limited or unavailable registries: `Retry-After` when given, else
-/// 1, 2, 4, 8, 16, 30, 30, 30 s (about two minutes in all).
+const HUB_REGISTRY: &str = "registry-1.docker.io";
+
+/// Where Docker Hub images come from, in order. The mirrors carry the official images (the
+/// first also other popular ones) and only step in when the Hub is busy: it limits
+/// anonymous pulls per address, which CI runners and offices share.
+pub const DOCKER_HUB: &[&str] = &[
+    "registry-1.docker.io",
+    "mirror.gcr.io",
+    "public.ecr.aws/docker",
+];
+
+/// Wait before asking every source again: `Retry-After` when given, else 1, 2, 4, 8, 16,
+/// 16, 16, 16 s (about 80 s in all).
 fn retry_delay(attempt: u32, retry_after_secs: Option<u64>) -> Duration {
     let secs = retry_after_secs.unwrap_or(1 << attempt.min(4));
     Duration::from_secs(secs.min(30))
@@ -118,7 +132,7 @@ impl Reference {
             path.to_string()
         };
         let registry = if domain == "docker.io" {
-            "registry-1.docker.io".into()
+            HUB_REGISTRY.into()
         } else {
             domain
         };
@@ -179,9 +193,58 @@ pub fn oci_arch() -> &'static str {
     }
 }
 
+struct Source {
+    /// `https://host[/prefix]`; plain HTTP only for loopback registries, as Docker does.
+    host: String,
+    prefix: String,
+    loopback: bool,
+    token: Option<String>,
+}
+
+impl Source {
+    fn parse(s: &str) -> Source {
+        let (host, prefix) = s.split_once('/').unwrap_or((s, ""));
+        let name = host.rsplit_once(':').map_or(host, |(h, _)| h);
+        Source {
+            host: host.into(),
+            prefix: if prefix.is_empty() {
+                String::new()
+            } else {
+                format!("{prefix}/")
+            },
+            loopback: name == "localhost"
+                || name
+                    .parse::<std::net::Ipv4Addr>()
+                    .is_ok_and(|a| a.is_loopback()),
+            token: None,
+        }
+    }
+
+    fn url(&self, repository: &str, rest: &str) -> String {
+        let scheme = if self.loopback { "http" } else { "https" };
+        format!(
+            "{scheme}://{}/v2/{}{repository}/{rest}",
+            self.host, self.prefix
+        )
+    }
+}
+
+enum Answer {
+    Got(ureq::http::Response<ureq::Body>),
+    /// Rate-limited or down; worth asking again after this many seconds.
+    Busy(ImageError, Option<u64>),
+    Unreachable(ImageError),
+    Refused(ImageError),
+}
+
+/// One repository, from its registry and that registry's mirrors.
 struct Registry {
     agent: ureq::Agent,
-    token: Option<String>,
+    repository: String,
+    /// The first is the registry the reference names: only its "no" is final.
+    sources: Vec<Source>,
+    /// The source that answered last, asked first.
+    preferred: usize,
 }
 
 fn http(url: &str, e: impl std::fmt::Display) -> ImageError {
@@ -192,21 +255,31 @@ fn http(url: &str, e: impl std::fmt::Display) -> ImageError {
 }
 
 impl Registry {
-    fn new() -> Registry {
+    fn new(repository: &str, sources: Vec<Source>) -> Registry {
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_recv_response(Some(Duration::from_secs(60)))
             .user_agent(concat!("pocket/", env!("CARGO_PKG_VERSION")))
             .build()
             .into();
-        Registry { agent, token: None }
+        Registry {
+            agent,
+            repository: repository.into(),
+            sources,
+            preferred: 0,
+        }
     }
 
     /// Anonymous bearer token per the `WWW-Authenticate` challenge (Docker Hub, GHCR).
-    fn authenticate(&mut self, challenge: &str) -> Result<(), ImageError> {
-        let params = challenge
-            .strip_prefix("Bearer ")
-            .ok_or_else(|| http("auth", format!("unsupported challenge {challenge:?}")))?;
+    /// `Some(answer)` when none could be had.
+    fn authenticate(&mut self, source: usize, challenge: &str) -> Option<Answer> {
+        let Some(params) = challenge.strip_prefix("Bearer ") else {
+            return Some(Answer::Refused(http(
+                "auth",
+                format!("unsupported challenge {challenge:?}"),
+            )));
+        };
         let mut realm = None;
         let mut query = vec![];
         for kv in params.split(',') {
@@ -219,54 +292,80 @@ impl Registry {
                 }
             }
         }
-        let realm = realm.ok_or_else(|| http("auth", "challenge without realm"))?;
+        let Some(realm) = realm else {
+            return Some(Answer::Refused(http("auth", "challenge without realm")));
+        };
         if !realm.starts_with("https://") {
-            return Err(http(&realm, "token realm must be https"));
+            return Some(Answer::Refused(http(&realm, "token realm must be https")));
         }
         let mut req = self.agent.get(&realm);
         for (k, v) in &query {
             req = req.query(k, v);
         }
-        let mut resp = req.call().map_err(|e| http(&realm, e))?;
-        if resp.status() != 200 {
-            return Err(http(&realm, format!("HTTP {}", resp.status())));
-        }
+        let mut resp = match self.classify(&realm, req.call()) {
+            Answer::Got(r) => r,
+            other => return Some(other),
+        };
         #[derive(Deserialize)]
         struct Tok {
             token: Option<String>,
             access_token: Option<String>,
         }
-        let body = resp
+        let body = match resp
             .body_mut()
             .with_config()
             .limit(MAX_MANIFEST)
             .read_to_string()
-            .map_err(|e| http(&realm, e))?;
-        let t: Tok = serde_json::from_str(&body).map_err(|e| http(&realm, e))?;
-        self.token = t.token.or(t.access_token);
-        Ok(())
+        {
+            Ok(b) => b,
+            Err(e) => return Some(Answer::Unreachable(http(&realm, e))),
+        };
+        match serde_json::from_str::<Tok>(&body) {
+            Ok(t) => self.sources[source].token = t.token.or(t.access_token),
+            Err(e) => return Some(Answer::Refused(http(&realm, e))),
+        }
+        None
     }
 
-    fn get(
-        &mut self,
+    fn classify(
+        &self,
         url: &str,
-        accept: Option<&str>,
-    ) -> Result<ureq::http::Response<ureq::Body>, ImageError> {
+        r: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    ) -> Answer {
+        let resp = match r {
+            Ok(r) => r,
+            Err(e) => return Answer::Unreachable(http(url, e)),
+        };
+        let status = resp.status().as_u16();
+        match status {
+            200 => Answer::Got(resp),
+            429 | 500 | 502 | 503 | 504 => {
+                let after = resp
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .filter(|s| *s > 0);
+                Answer::Busy(http(url, format!("HTTP {status}")), after)
+            }
+            s => Answer::Refused(http(url, format!("HTTP {s}"))),
+        }
+    }
+
+    fn ask(&mut self, source: usize, rest: &str, accept: Option<&str>) -> Answer {
+        let url = self.sources[source].url(&self.repository, rest);
         let mut authed = false;
-        let mut retries = 0;
         loop {
-            let mut req = self.agent.get(url);
+            let mut req = self.agent.get(&url);
             if let Some(a) = accept {
                 req = req.header("Accept", a);
             }
-            if let Some(t) = &self.token {
+            if let Some(t) = &self.sources[source].token {
                 req = req.header("Authorization", format!("Bearer {t}"));
             }
-            let resp = req.call().map_err(|e| http(url, e))?;
-            let status = resp.status().as_u16();
-            match status {
-                200 => return Ok(resp),
-                401 if !authed => {
+            let r = req.call();
+            match r {
+                Ok(resp) if resp.status() == 401 && !authed => {
                     authed = true;
                     let ch = resp
                         .headers()
@@ -274,33 +373,69 @@ impl Registry {
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or_default()
                         .to_string();
-                    self.authenticate(&ch)?;
+                    if let Some(a) = self.authenticate(source, &ch) {
+                        return a;
+                    }
                 }
-                // Registries rate-limit anonymous pulls, shared CI egress IPs especially.
-                429 | 502 | 503 | 504 if retries < MAX_RETRIES => {
-                    let after = resp
-                        .headers()
-                        .get("retry-after")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.trim().parse::<u64>().ok());
-                    std::thread::sleep(retry_delay(retries, after));
-                    retries += 1;
-                }
-                s => return Err(http(url, format!("HTTP {s}"))),
+                r => return self.classify(&url, r),
             }
         }
     }
 
-    fn manifest(
+    /// Asks each source in turn, then waits and starts over while any of them is only busy.
+    fn get(
         &mut self,
-        r: &Reference,
-        reference: &str,
-    ) -> Result<(Vec<u8>, String), ImageError> {
-        let url = format!(
-            "https://{}/v2/{}/manifests/{reference}",
-            r.registry, r.repository
-        );
-        let mut resp = self.get(&url, Some(MANIFEST_TYPES))?;
+        rest: &str,
+        accept: Option<&str>,
+    ) -> Result<ureq::http::Response<ureq::Body>, ImageError> {
+        let (mut round, mut unreachable) = (0, 0);
+        loop {
+            let first = self.preferred;
+            let order =
+                std::iter::once(first).chain((0..self.sources.len()).filter(|i| *i != first));
+            let (mut busy, mut down, mut wait) = (None, None, None::<u64>);
+            for i in order.collect::<Vec<_>>() {
+                match self.ask(i, rest, accept) {
+                    Answer::Got(r) => {
+                        self.preferred = i;
+                        return Ok(r);
+                    }
+                    Answer::Refused(e) if i == 0 => return Err(e),
+                    Answer::Refused(_) => {}
+                    Answer::Busy(e, after) => {
+                        wait = match (wait, after) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (a, b) => a.or(b),
+                        };
+                        // Report the named registry's trouble rather than a mirror's.
+                        if i == 0 || busy.is_none() {
+                            busy = Some(e);
+                        }
+                    }
+                    Answer::Unreachable(e) => {
+                        if i == 0 || down.is_none() {
+                            down = Some(e);
+                        }
+                    }
+                }
+            }
+            if busy.is_none() {
+                unreachable += 1;
+            }
+            if round >= MAX_RETRIES || unreachable > MAX_UNREACHABLE {
+                return Err(busy
+                    .or(down)
+                    .unwrap_or_else(|| http(rest, "no source has this image")));
+            }
+            std::thread::sleep(retry_delay(round, wait));
+            round += 1;
+        }
+    }
+
+    fn manifest(&mut self, reference: &str) -> Result<(Vec<u8>, String), ImageError> {
+        let rest = format!("manifests/{reference}");
+        let mut resp = self.get(&rest, Some(MANIFEST_TYPES))?;
+        let url = self.sources[self.preferred].url(&self.repository, &rest);
         let body = resp
             .body_mut()
             .with_config()
@@ -318,39 +453,60 @@ impl Registry {
         Ok((body, digest))
     }
 
-    fn blob(&mut self, r: &Reference, d: &Descriptor, dest: &Path) -> Result<(), ImageError> {
-        let url = format!(
-            "https://{}/v2/{}/blobs/{}",
-            r.registry, r.repository, d.digest
-        );
-        let mut resp = self.get(&url, None)?;
+    fn blob(&mut self, d: &Descriptor, dest: &Path) -> Result<(), ImageError> {
         let tmp = dest.with_extension("partial");
-        let mut f = BufWriter::new(File::create(&tmp).map_err(io_err(tmp.display().to_string()))?);
+        let mut attempt = 0;
+        let r = loop {
+            attempt += 1;
+            match self.blob_once(d, &tmp) {
+                // A connection that broke off; a full-length blob with the wrong content
+                // is not retried.
+                Err(ImageError::Http { .. }) if attempt < MAX_BLOB_ATTEMPTS => {}
+                r => break r,
+            }
+        };
+        if r.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        r?;
+        fs::rename(&tmp, dest).map_err(io_err(dest.display().to_string()))
+    }
+
+    fn blob_once(&mut self, d: &Descriptor, tmp: &Path) -> Result<(), ImageError> {
+        let rest = format!("blobs/{}", d.digest);
+        let mut resp = self.get(&rest, None)?;
+        let url = self.sources[self.preferred].url(&self.repository, &rest);
+        let what = || tmp.display().to_string();
+        let mut f = BufWriter::new(File::create(tmp).map_err(io_err(what()))?);
         let mut hasher = Sha256::new();
         let mut reader = resp.body_mut().with_config().limit(u64::MAX).reader();
         let mut buf = vec![0u8; 256 * 1024];
         let mut total = 0u64;
         loop {
-            let n = reader.read(&mut buf).map_err(io_err(url.clone()))?;
+            let n = reader.read(&mut buf).map_err(|e| http(&url, e))?;
             if n == 0 {
                 break;
             }
             hasher.update(&buf[..n]);
-            f.write_all(&buf[..n])
-                .map_err(io_err(tmp.display().to_string()))?;
+            f.write_all(&buf[..n]).map_err(io_err(what()))?;
             total += n as u64;
         }
-        f.flush().map_err(io_err(tmp.display().to_string()))?;
+        f.flush().map_err(io_err(what()))?;
+        if d.size != 0 && total < d.size {
+            return Err(http(
+                &url,
+                format!("ended after {total} of {} bytes", d.size),
+            ));
+        }
         let actual = format!("sha256:{}", hex(&hasher.finalize()));
         if actual != d.digest || (d.size != 0 && total != d.size) {
-            let _ = fs::remove_file(&tmp);
             return Err(ImageError::Digest {
                 what: url,
                 expected: d.digest.clone(),
                 actual,
             });
         }
-        fs::rename(&tmp, dest).map_err(io_err(dest.display().to_string()))
+        Ok(())
     }
 }
 
@@ -377,9 +533,28 @@ pub struct ImageStore {
     pub images_dir: PathBuf,
     pub blobs_dir: PathBuf,
     pub mkfs_erofs: PathBuf,
+    /// `host[:port][/prefix]` of Docker Hub and its mirrors ([`DOCKER_HUB`]).
+    pub docker_hub: Vec<String>,
 }
 
 impl ImageStore {
+    pub fn new(images_dir: PathBuf, blobs_dir: PathBuf, mkfs_erofs: PathBuf) -> ImageStore {
+        ImageStore {
+            images_dir,
+            blobs_dir,
+            mkfs_erofs,
+            docker_hub: DOCKER_HUB.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn sources(&self, r: &Reference) -> Vec<Source> {
+        if r.registry == HUB_REGISTRY && !self.docker_hub.is_empty() {
+            self.docker_hub.iter().map(|s| Source::parse(s)).collect()
+        } else {
+            vec![Source::parse(&r.registry)]
+        }
+    }
+
     pub fn image_path(&self, digest: &str) -> Result<PathBuf, ImageError> {
         Ok(self
             .images_dir
@@ -409,9 +584,9 @@ impl ImageStore {
                 });
             }
         }
-        let mut reg = Registry::new();
+        let mut reg = Registry::new(&r.repository, self.sources(&r));
         progress(&format!("resolving {reference}"));
-        let (body, top_digest) = reg.manifest(&r, r.reference())?;
+        let (body, top_digest) = reg.manifest(r.reference())?;
         let mut m: Manifest =
             serde_json::from_slice(&body).map_err(|e| ImageError::Manifest(e.to_string()))?;
         let mut digest = top_digest.clone();
@@ -428,7 +603,7 @@ impl ImageStore {
                     })
                 })
                 .ok_or_else(|| ImageError::NoPlatform(reference.into(), arch.into()))?;
-            let (body, d) = reg.manifest(&r, &pick.digest.clone())?;
+            let (body, d) = reg.manifest(&pick.digest.clone())?;
             m = serde_json::from_slice(&body).map_err(|e| ImageError::Manifest(e.to_string()))?;
             digest = d;
             let link = self
@@ -467,7 +642,7 @@ impl ImageStore {
                         &l.digest[..19],
                         l.size as f64 / 1048576.0
                     ));
-                    reg.blob(&r, l, &blob)?;
+                    reg.blob(l, &blob)?;
                 }
                 let tar = work.join(format!("layer{i}.tar"));
                 let src = File::open(&blob).map_err(io_err(blob.display().to_string()))?;
