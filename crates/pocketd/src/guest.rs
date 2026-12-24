@@ -76,6 +76,15 @@ fn version() -> u32 {
     }
 }
 
+/// Only in protocol 9 was `Shutdown` number 11.
+fn ask_to_shut_down(mut frame: Vec<u8>, proto_version: u32) -> Vec<u8> {
+    // Length (4 bytes), `Request`, its id, the number of the request.
+    if proto_version == 9 && frame.get(6) == Some(&10) {
+        frame[6] = 11;
+    }
+    frame
+}
+
 impl GuestConn {
     /// Connects (retrying until `timeout`), does the Hello/Ready handshake and starts the
     /// reader task. Guest events go to `events`; the channel closes when the guest does.
@@ -166,7 +175,8 @@ impl GuestConn {
                 id: 1,
                 req: HostReq::Shutdown { timeout_ms: 3000 },
             };
-            w.write_all(&encode(&ask)?).await?;
+            w.write_all(&ask_to_shut_down(encode(&ask)?, proto_version))
+                .await?;
             loop {
                 match read_msg(&mut r).await {
                     Ok(Some(GuestMsg::Reply { id: 1, result })) => {
@@ -391,5 +401,21 @@ impl GuestConn {
         }
         sink.flush().await?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_9_is_asked_with_its_own_number() {
+        let ask = HostMsg::Request {
+            id: 1,
+            req: HostReq::Shutdown { timeout_ms: 3000 },
+        };
+        let ask = encode(&ask).unwrap();
+        assert_eq!(ask_to_shut_down(ask.clone(), 6), ask);
+        assert_eq!(ask_to_shut_down(ask, 9), [0, 0, 0, 5, 1, 1, 11, 184, 23]);
     }
 }

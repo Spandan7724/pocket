@@ -459,6 +459,12 @@ fn commits_in_a_project_have_the_name_from_setup() {
     ];
     env.ok(&set);
     let vm = |n: &str| format!("who-{n}-{}", std::process::id());
+    // Without a name in the settings it is the host's: git refuses to commit without one.
+    let unnamed = |n: &str| {
+        env.ok(&["config", "--git-name", "", "--git-email", ""]);
+        env.ok(&["stop", &vm(n)]);
+        env.ok(&["start", &vm(n)]);
+    };
     let who =
         "git -C \"$1\" commit -q --allow-empty -m x && git -C \"$1\" log -1 --format='%an <%ae>'";
     let new = |n: &str, dir: &str| {
@@ -498,4 +504,6 @@ fn commits_in_a_project_have_the_name_from_setup() {
     assert!(o.status.success(), "{o:?}");
     env.ok(&["start", &vm("app")]);
     assert_eq!(commits("app"), "Sam <sam@example.com>");
+    unnamed("app");
+    assert_eq!(commits("app"), "Host Name <host@example.com>");
 }

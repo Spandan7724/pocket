@@ -141,11 +141,11 @@ fn set_up(doc: &toml_edit::DocumentMut) -> bool {
     doc.get("vm").is_some()
 }
 
-/// `[git]` name and email; before `setup`, the host's own.
+/// `[git]` name and email; the host's own where there is none, as git refuses to commit without.
 pub fn git_identity() -> (Option<String>, Option<String>) {
     let doc = settled().ok().flatten();
     let (name, email) = doc.as_ref().map_or((None, None), git_from);
-    if doc.as_ref().is_some_and(set_up) {
+    if name.is_some() && email.is_some() {
         return (name, email);
     }
     let host = pocket_git::identity();
