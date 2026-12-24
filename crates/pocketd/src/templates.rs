@@ -541,8 +541,20 @@ fn logins_file(disk: &Path) -> PathBuf {
     disk.with_extension("logins.json")
 }
 
-pub fn note_logins(disk: &Path, logins: &[crate::logins::Given]) -> std::io::Result<()> {
-    crate::provision::write_private(&logins_file(disk), &serde_json::to_vec(logins)?)
+/// Makes `tmp` the disk template `disk`. The list goes first and neither is ever replaced: of two
+/// VMs that built the same template, the list of one must not end up with the files of the other.
+pub fn publish_disk(
+    tmp: &Path,
+    disk: &Path,
+    logins: &[crate::logins::Given],
+) -> std::io::Result<()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    if disk.exists() {
+        return std::fs::remove_file(tmp);
+    }
+    crate::provision::write_private(&logins_file(disk), &serde_json::to_vec(logins)?)?;
+    std::fs::rename(tmp, disk)
 }
 
 pub fn logins_in(disk: &Path) -> R<Vec<crate::logins::Given>> {
@@ -813,4 +825,41 @@ pub fn saved(d: &Daemon, name: &str) -> R<(Template, bool)> {
     }
     let usable = restorable(d, &t.meta);
     Ok((t, usable))
+}
+
+#[cfg(test)]
+mod disk_tests {
+    use super::*;
+
+    #[test]
+    fn a_disk_template_keeps_the_list_it_came_with() {
+        let d = std::env::temp_dir().join(format!("pocket-tpl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let disk = d.join("project-x.raw");
+        let given = |id: &str| -> crate::logins::Given {
+            serde_json::from_value(serde_json::json!({
+                "agent": "mu", "id": id, "provider": "x", "stand_in": id, "copied": false,
+            }))
+            .unwrap()
+        };
+        std::thread::scope(|s| {
+            for n in ["a", "b", "c", "d"] {
+                let (tmp, disk, g) = (d.join(n), disk.clone(), given(n));
+                s.spawn(move || {
+                    std::fs::write(&tmp, n).unwrap();
+                    publish_disk(&tmp, &disk, &[g]).unwrap();
+                });
+            }
+        });
+        let files = std::fs::read_to_string(&disk).unwrap();
+        let list = logins_in(&disk).unwrap();
+        assert_eq!(list[0].id, files);
+        assert_eq!(
+            std::fs::read_dir(&d).unwrap().count(),
+            2,
+            "nothing is left over"
+        );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }

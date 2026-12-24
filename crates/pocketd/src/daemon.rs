@@ -1500,8 +1500,7 @@ impl Daemon {
             .map_err(|e| err(ErrorCode::Vmm, e.to_string()))?;
         let logins = Self::meta(&self.find(&live.name)?).stand_ins();
         let saved = copied.map_err(|e| e.to_string()).and_then(|m| {
-            crate::templates::note_logins(tpl, &logins).map_err(|e| e.to_string())?;
-            std::fs::rename(&tmp, tpl)
+            crate::templates::publish_disk(&tmp, tpl, &logins)
                 .map(|()| m)
                 .map_err(|e| e.to_string())
         });
