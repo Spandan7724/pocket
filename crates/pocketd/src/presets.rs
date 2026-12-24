@@ -476,7 +476,6 @@ async fn build(
     let rec = PocketRecord {
         info: PocketInfo {
             id: id.clone(),
-            // Unique: the cgroup scope is named after it, and scopes are per user.
             name: format!("build-{name}-{}", &id[1..7]),
             kind: PocketKind::Run,
             state: PocketState::Creating,

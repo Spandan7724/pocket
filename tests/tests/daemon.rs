@@ -14,6 +14,38 @@ fn assets() -> Option<std::path::PathBuf> {
     Some(a.system.parent().unwrap().to_path_buf())
 }
 
+/// The one scope of the pocket `name`; scope names end in the pocket's id.
+fn scope_dir(name: &str) -> std::path::PathBuf {
+    let slice = format!(
+        "/sys/fs/cgroup/user.slice/user-{0}.slice/user@{0}.service/pocket.slice",
+        uid()
+    );
+    let found: Vec<_> = std::fs::read_dir(slice)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            let n = p.file_name().unwrap().to_string_lossy().into_owned();
+            n.starts_with(&format!("pocket-{name}-")) && n.ends_with(".scope")
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    found[0].clone()
+}
+
+/// Two data folders of one user can hold pockets of the same name.
+#[test]
+fn pockets_of_the_same_name_in_two_data_folders_do_not_meet() {
+    let Some(assets) = assets() else { return };
+    let (a, b) = (Env::new("same-a", &assets), Env::new("same-b", &assets));
+    let name = format!("same-{}", std::process::id());
+    for env in [&a, &b] {
+        env.ok(&["new", &name, "--preset", "test", "--no-repo", "--detach"]);
+    }
+    a.ok(&["rm", "-f", &name]);
+    assert_eq!(b.ok(&["exec", &name, "--", "echo", "alive"]), "alive\n");
+    b.ok(&["rm", "-f", &name]);
+}
+
 #[test]
 fn boot_via_rpc_exec_uname_and_cgroup_limits() {
     let Some(assets) = assets() else { return };
@@ -54,10 +86,7 @@ fn boot_via_rpc_exec_uname_and_cgroup_limits() {
     );
 
     if pocket_vmm::cgroup::systemd_scopes_available() {
-        let cg = std::path::PathBuf::from(format!(
-            "/sys/fs/cgroup/user.slice/user-{0}.slice/user@{0}.service/pocket.slice/pocket-{name}.scope",
-            uid()
-        ));
+        let cg = scope_dir(&name);
         let read = |f: &str| {
             std::fs::read_to_string(cg.join(f))
                 .unwrap()
@@ -111,11 +140,7 @@ fn state_survives_daemon_restart_and_dead_vms_are_marked_broken() {
     }
     env.ok(&["exec", &a, "--", "sh", "-c", "echo persisted > /root/mark"]);
     let pid_of = |n: &str| -> u32 {
-        let cg = format!(
-            "/sys/fs/cgroup/user.slice/user-{0}.slice/user@{0}.service/pocket.slice/pocket-{n}.scope/cgroup.procs",
-            uid()
-        );
-        std::fs::read_to_string(cg)
+        std::fs::read_to_string(scope_dir(n).join("cgroup.procs"))
             .unwrap()
             .lines()
             .next()

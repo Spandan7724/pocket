@@ -863,7 +863,8 @@ impl Daemon {
             disks,
             vsock_cid: rec.vsock_cid,
             cgroup: Some(CgroupSpec {
-                unit: format!("pocket-{}", rec.info.name),
+                // Units are per user, names only per data folder.
+                unit: format!("pocket-{}-{id}", rec.info.name),
                 slice: "pocket.slice".into(),
                 cpu_quota_pct: rec.info.vcpus as u32 * 100,
                 memory_max_bytes: ((rec.info.memory_mib as u64) << 20) + VMM_OVERHEAD,
