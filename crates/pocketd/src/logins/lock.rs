@@ -75,7 +75,29 @@ fn holder(dir: &Path, kind: Kind) -> Option<serde_json::Value> {
     serde_json::from_slice(&std::fs::read(dir.join(f)).ok()?).ok()
 }
 
-fn is_stale(dir: &Path, kind: Kind) -> bool {
+/// Which lock folder it was, and when its holder last touched it.
+#[derive(Debug, PartialEq, Eq)]
+struct Seen {
+    dev: u64,
+    ino: u64,
+    touched: SystemTime,
+}
+
+fn see(dir: &Path, kind: Kind) -> Option<Seen> {
+    use std::os::unix::fs::MetadataExt as _;
+    let m = std::fs::metadata(dir).ok()?;
+    let beat = std::fs::metadata(kind.beat(dir)).and_then(|m| m.modified());
+    Some(Seen {
+        dev: m.dev(),
+        ino: m.ino(),
+        touched: beat.or_else(|_| m.modified()).ok()?,
+    })
+}
+
+/// The lock folder, if its holder left it behind.
+fn stale(dir: &Path, kind: Kind) -> Option<Seen> {
+    // Before its holder is looked up: a folder that takes its place from here on is told apart.
+    let seen = see(dir, kind)?;
     if kind == Kind::Mu
         && let Some(o) = holder(dir, kind)
         && o["host"].as_str() == Some(&hostname())
@@ -86,17 +108,49 @@ fn is_stale(dir: &Path, kind: Kind) -> bool {
         let gone = unsafe { libc::kill(pid, 0) } != 0
             && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
         if gone {
-            return true;
+            return Some(seen);
         }
     }
-    let touched = [kind.beat(dir), dir.to_path_buf()]
-        .iter()
-        .find_map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
-    touched.is_some_and(|t| {
-        SystemTime::now()
-            .duration_since(t)
-            .is_ok_and(|d| d > kind.stale())
-    })
+    SystemTime::now()
+        .duration_since(seen.touched)
+        .is_ok_and(|d| d > kind.stale())
+        .then_some(seen)
+}
+
+/// Removes the lock folder judged stale; `false` when it is still there or another one is.
+fn take_away(dir: &Path, kind: Kind, judged: &Seen, token: &str) -> bool {
+    // Moved away first: of several that find it stale, only one removes it.
+    let gone = dir.with_extension(format!("stale-{token}"));
+    if see(dir, kind).as_ref() != Some(judged) || std::fs::rename(dir, &gone).is_err() {
+        return false;
+    }
+    let same = see(&gone, kind).as_ref() == Some(judged);
+    if !same && put_back(&gone, dir).is_ok() {
+        return false;
+    }
+    let _ = std::fs::remove_dir_all(&gone);
+    same
+}
+
+/// Not over a lock someone took meanwhile: a plain rename replaces an empty folder.
+fn put_back(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes());
+    let (from, to) = (c(from)?, c(to)?);
+    // SAFETY: both are NUL-terminated paths that live through the call.
+    let r = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    match r {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
 }
 
 fn touch(p: &Path) {
@@ -144,12 +198,7 @@ pub fn dir(dir: PathBuf, kind: Kind, wait: Duration) -> std::io::Result<Lock> {
         match claim(&dir, kind, &token) {
             Ok(()) => break,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if is_stale(&dir, kind) {
-                    // Moved away first: of two that find it stale, only one removes it.
-                    let gone = dir.with_extension(format!("stale-{token}"));
-                    if std::fs::rename(&dir, &gone).is_ok() {
-                        let _ = std::fs::remove_dir_all(&gone);
-                    }
+                if stale(&dir, kind).is_some_and(|s| take_away(&dir, kind, &s, &token)) {
                     continue;
                 }
                 if Instant::now() >= end {
@@ -295,6 +344,83 @@ mod tests {
         std::fs::write(d.join("owner"), r#"{"pid":1,"host":"h","token":"other"}"#).unwrap();
         drop(l);
         assert!(d.exists());
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    /// Between the judgement and the removal another program took the stale lock over.
+    #[test]
+    fn a_fresh_lock_in_place_of_a_stale_one_stays() {
+        let t = tmp("fresh");
+        for kind in [Kind::Mu, Kind::Pi, Kind::OpenCode] {
+            let d = t.join(format!("{kind:?}.lock"));
+            let old = SystemTime::now() - Duration::from_secs(100);
+            std::fs::create_dir(&d).unwrap();
+            std::fs::File::open(&d).unwrap().set_modified(old).unwrap();
+            let judged = stale(&d, kind).unwrap();
+            std::fs::remove_dir(&d).unwrap();
+            let theirs = dir(d.clone(), kind, SHORT).unwrap();
+            assert!(!take_away(&d, kind, &judged, "x"), "{kind:?}");
+            assert!(d.exists() && stale(&d, kind).is_none(), "{kind:?}");
+            assert!(dir(d.clone(), kind, SHORT).is_err(), "{kind:?}");
+            // The same when it comes between the last look and the move.
+            let gone = t.join("moved");
+            std::fs::rename(&d, &gone).unwrap();
+            put_back(&gone, &d).unwrap();
+            std::fs::create_dir(&gone).unwrap();
+            assert!(put_back(&gone, &d).is_err(), "{kind:?}: replaced a lock");
+            std::fs::remove_dir(&gone).unwrap();
+            drop(theirs);
+            assert!(!d.exists(), "{kind:?}: no longer its holder's");
+        }
+        assert_eq!(std::fs::read_dir(&t).unwrap().count(), 0, "left behind");
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn a_stale_lock_that_cannot_be_removed_ends_in_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tmp("stuck");
+        let d = t.join("a.lock");
+        std::fs::create_dir(&d).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(100);
+        std::fs::File::open(&d).unwrap().set_modified(old).unwrap();
+        let mode = |m| std::fs::set_permissions(&t, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o500);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(dir(d, Kind::Pi, SHORT).is_err()));
+        let r = rx.recv_timeout(Duration::from_secs(5));
+        mode(0o700);
+        assert_eq!(r, Ok(true), "it spins");
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    /// Many that find the same stale lock at once: never two holders.
+    #[test]
+    fn one_of_many_takes_a_stale_lock_over() {
+        use std::sync::atomic::AtomicUsize;
+        let t = tmp("many");
+        let d = t.join("a.lock");
+        for _ in 0..4 {
+            std::fs::create_dir(&d).unwrap();
+            let old = SystemTime::now() - Duration::from_secs(100);
+            std::fs::File::open(&d).unwrap().set_modified(old).unwrap();
+            let (holders, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            std::thread::scope(|s| {
+                for _ in 0..8 {
+                    s.spawn(|| {
+                        let l = dir(d.clone(), Kind::Mu, Duration::from_secs(20)).unwrap();
+                        most.fetch_max(
+                            holders.fetch_add(1, Ordering::SeqCst) + 1,
+                            Ordering::SeqCst,
+                        );
+                        std::thread::sleep(Duration::from_millis(2));
+                        holders.fetch_sub(1, Ordering::SeqCst);
+                        drop(l);
+                    });
+                }
+            });
+            assert_eq!(most.into_inner(), 1);
+        }
         std::fs::remove_dir_all(&t).unwrap();
     }
 }
