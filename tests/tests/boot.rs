@@ -58,7 +58,10 @@ fn boots_as_pid1_with_overlay_root_and_reports_ready() {
     );
     assert!(line("/run/pocket/disk").starts_with("/dev/vdb /run/pocket/disk ext4 rw"));
     assert!(line("/work").starts_with("/dev/vdb /work ext4 rw"));
-    assert!(line("/home").starts_with("/dev/vdb /home ext4 rw"));
+    assert!(
+        !mounts.contains(" /home "),
+        "/home is part of the overlay:\n{mounts}"
+    );
     assert!(line("/run/pocket/system").starts_with("/dev/root /run/pocket/system erofs ro"));
     for mp in [
         "/proc",
@@ -113,8 +116,9 @@ fn boots_as_pid1_with_overlay_root_and_reports_ready() {
         proxy_port: 3128,
         machine_id: "00112233445566778899aabbccddeeff".into(),
         net_mode: pocket_proto::guest::NetMode::Proxy,
+        account: None,
     });
-    assert_eq!(r, Ok(Reply::Done));
+    assert_eq!(r, Ok(Reply::Configured { user: None }));
     assert_eq!(sh(&mut ctl, u, "hostname").trim(), "configured");
     assert_eq!(
         sh(&mut ctl, u, "cat /etc/machine-id").trim(),

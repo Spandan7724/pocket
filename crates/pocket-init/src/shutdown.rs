@@ -62,7 +62,11 @@ pub fn shutdown(timeout_ms: u32) -> Result<(), String> {
     // SAFETY: plain syscall.
     unsafe { libc::sync() };
     let mut errs = vec![];
+    let old_home = std::path::Path::new(DISK).join("home").is_dir();
     for m in ["/tmp", "/home", "/work"] {
+        if m == "/home" && !old_home {
+            continue;
+        }
         if let Err(e) = sys::umount(m) {
             errs.push(e.to_string());
         }

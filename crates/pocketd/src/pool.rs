@@ -41,15 +41,22 @@ fn records_dir(d: &Daemon) -> PathBuf {
     d.paths.data.join("pool")
 }
 
-/// Most recently used base template whose image is still current.
-fn hot(d: &Daemon) -> Option<(Template, crate::presets::Image)> {
+/// Most recently used base template whose layers are the ones new VMs get.
+fn hot(d: &Daemon) -> Option<(Template, crate::presets::Layers)> {
     let mut all = d.db(|s| s.templates()).ok()?;
     all.retain(|t| t.kind == "base");
     all.sort_by_key(|t| std::cmp::Reverse(t.last_used_at));
     all.into_iter().find_map(|r| {
         let t = templates::find(d, &r.key)?;
-        let img = crate::presets::resolve(d, &t.meta.preset).ok()?;
-        (img.digest == t.meta.image_digest).then_some((t, img))
+        let base = crate::presets::resolve(d, &t.meta.preset).ok()?;
+        let tools = t.meta.tools_digest.as_deref();
+        if base.digest != t.meta.image_digest
+            || (tools.is_some() && tools != crate::tools::current_digest().as_deref())
+        {
+            return None;
+        }
+        let layers = crate::presets::layers(d, &t.meta.preset, &base.digest, tools).ok()?;
+        Some((t, layers))
     })
 }
 
@@ -118,7 +125,7 @@ async fn refill(d: &Arc<Daemon>) {
     for p in stale {
         discard(d, p).await;
     }
-    if let Some((t, img)) = hot {
+    if let Some((t, layers)) = hot {
         loop {
             let (n, mem) = {
                 let v = d.pool.vms.lock().unwrap();
@@ -132,7 +139,7 @@ async fn refill(d: &Arc<Daemon>) {
             {
                 break;
             }
-            match spawn_one(d, &t, &img).await {
+            match spawn_one(d, &t, &layers).await {
                 Ok(p) => {
                     tracing::info!("pool: {} ready (template {})", p.id, p.key);
                     d.pool.vms.lock().unwrap().push(p);
@@ -147,7 +154,7 @@ async fn refill(d: &Arc<Daemon>) {
     d.pool.filling.store(false, Ordering::SeqCst);
 }
 
-async fn spawn_one(d: &Arc<Daemon>, t: &Template, img: &crate::presets::Image) -> R<PoolVm> {
+async fn spawn_one(d: &Arc<Daemon>, t: &Template, layers: &crate::presets::Layers) -> R<PoolVm> {
     let id = hex(&random_bytes(8));
     let dir = d.paths.pocket_dir(&id);
     let rt = d.paths.pocket_runtime(&id);
@@ -163,7 +170,7 @@ async fn spawn_one(d: &Arc<Daemon>, t: &Template, img: &crate::presets::Image) -
         memory_mib: shape.memory_mib,
         kernel: d.paths.kernel(),
         cmdline: String::new(),
-        disks: templates::template_disks(d, &img.path, &dir.join("disk.raw")),
+        disks: templates::template_disks(d, layers, &dir.join("disk.raw")),
         vsock_cid: t.meta.vsock_cid,
         cgroup: Some(CgroupSpec {
             unit: format!("pocket-pool-{}", &id[..8]),
@@ -206,7 +213,7 @@ async fn spawn_one(d: &Arc<Daemon>, t: &Template, img: &crate::presets::Image) -
             )
             .await?;
             guest
-                .request(pocket_proto::guest::HostReq::Seal)
+                .request(pocket_proto::guest::HostReq::Seal { account: None })
                 .await
                 .map_err(|e| err(ErrorCode::Guest, format!("seal pool VM: {e}")))?;
             d.backend

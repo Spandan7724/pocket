@@ -1,5 +1,6 @@
 //! pocketd: the per-user daemon (ARCHITECTURE.md §3.2). Started on demand by `pocket`.
 
+mod account;
 mod agentcfg;
 mod bench;
 mod config;
@@ -25,6 +26,7 @@ mod share;
 mod ssh;
 mod sshagent;
 mod templates;
+mod tools;
 mod workspace;
 
 use std::os::fd::AsRawFd;

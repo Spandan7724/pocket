@@ -121,26 +121,30 @@ impl Daemon {
             disks: vec![],
         };
         // The saved memory refers to the exact image it ran on, never a newer build.
-        let resumed =
-            match crate::presets::resolve_version(self, &rec.info.preset, &rec.info.image_digest) {
-                Ok(image) => self
-                    .boot(rec, &image.path, Launch::Hibernation(snap))
-                    .await
-                    .map_err(|e| e.message),
-                Err(e) => Err(e.message),
-            };
+        let resumed = match crate::presets::layers(
+            self,
+            &rec.info.preset,
+            &rec.info.image_digest,
+            rec.info.tools_digest.as_deref(),
+        ) {
+            Ok(layers) => self
+                .boot(rec, &layers, Launch::Hibernation(snap))
+                .await
+                .map_err(|e| e.message),
+            Err(e) => Err(e.message),
+        };
         let live = match resumed {
             Ok(l) => l,
             Err(why) => {
-                // Unusable (image gone, host kernel / VMM changed, file damaged): boot the
-                // disk on the current image instead; running processes are lost, files not.
+                // Unusable (host kernel / VMM / pocket changed, file damaged): boot the disk
+                // instead; running processes are lost, files not.
                 tracing::warn!(
                     "{}: resume from hibernation failed ({why}); booting the disk",
                     rec.info.name
                 );
-                let image = crate::presets::resolve(self, &rec.info.preset)?;
-                let live = self.boot(rec, &image.path, Launch::Cold).await?;
-                self.db(|s| s.set_image_digest(&rec.info.id, &image.digest))?;
+                let layers = crate::presets::layers_of(self, &rec.info)?;
+                let live = self.boot(rec, &layers, Launch::Cold).await?;
+                self.db(|s| s.set_image_digest(&rec.info.id, &layers.base.digest))?;
                 self.create_session(&live, Some("shell"), None, 24, 80, None)
                     .await?;
                 live
@@ -184,7 +188,7 @@ impl Daemon {
             live.paused.store(false, Ordering::SeqCst);
         }
         live.guest
-            .request(HostReq::Seal)
+            .request(HostReq::Seal { account: None })
             .await
             .map_err(|e| err(ErrorCode::Guest, format!("seal for hibernation: {e}")))?;
         let dir_name = format!("hibernate-{}", now_ms());

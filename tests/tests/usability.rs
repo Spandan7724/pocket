@@ -44,7 +44,7 @@ fn virtiofsd_has(opt: &str) -> bool {
 #[test]
 fn sidekernel_checklist() {
     let Some(a) = kvm_or_skip() else { return };
-    let env = Env::new("usab", a.system.parent().unwrap());
+    let env = Env::new("usab", a.system.parent().unwrap()).with_agents(&["claude"]);
     let mut card: Vec<(&str, bool, String)> = vec![];
     let share = env.root.join("shared");
     let big = env.root.join("big");

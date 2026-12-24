@@ -155,7 +155,7 @@ fn shutdown_unmounts_cleanly_and_disk_passes_fsck() {
     assert!(!needs_recovery(&clean), "journal not committed by Shutdown");
     assert!(!text.contains("skipping journal recovery"), "{text}");
     assert_eq!(debugfs_cat(&clean, "/work/result"), "persisted\n");
-    assert_eq!(debugfs_cat(&clean, "/home/dev/x"), "hi\n");
+    assert_eq!(debugfs_cat(&clean, "/root/upper/home/dev/x"), "hi\n");
     assert_eq!(
         debugfs_cat(&clean, "/root/upper/etc/pocket-upper"),
         "upper\n"

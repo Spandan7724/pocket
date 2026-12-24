@@ -205,3 +205,31 @@ fn kill_signals_the_whole_session() {
         .unwrap_err();
     assert_eq!(err.kind, ErrorKind::NotFound);
 }
+
+/// fish waits 2 s for this answer and then prints a warning. The attached terminal gives it;
+/// with nobody attached the session does, once.
+#[test]
+fn a_detached_session_answers_the_device_attributes_query() {
+    let Some(a) = kvm_or_skip() else { return };
+    let vm = TestVm::boot(&a, "da1", VmOpts::default());
+    let u = &vm.vsock_uds;
+    let mut ctl = Control::connect(u, T);
+    let ask = |out: &str| {
+        format!(
+            "stty raw -echo min 0 time 10; printf '\\033[c'; cat > {out}; stty sane; echo asked; exec sh"
+        )
+    };
+    create(&mut ctl, "alone", &["/bin/sh", "-c", &ask("/tmp/alone")]).unwrap();
+    let mut at = Attach::open(&mut ctl, u, "alone", SIZE, true).unwrap();
+    at.wait_for("asked", 0, T);
+    let read = |ctl: &mut Control, f: &str| pocket_tests::guest::sh(ctl, u, &format!("cat {f}"));
+    assert_eq!(read(&mut ctl, "/tmp/alone"), "\x1b[?1;2c");
+
+    // Attached: the query goes to the terminal, and only its answer comes back.
+    let mark = at.seen.len();
+    at.type_str(&format!("{}\n", ask("/tmp/attached")));
+    at.wait_for("\x1b[c", mark, T);
+    at.type_str("\x1b[?62c");
+    at.wait_for("asked", at.seen.len(), T);
+    assert_eq!(read(&mut ctl, "/tmp/attached"), "\x1b[?62c");
+}

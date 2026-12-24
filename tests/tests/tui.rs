@@ -50,7 +50,7 @@ fn vim_and_htop_redraw_after_reattach() {
     let Some(a) = kvm_or_skip() else { return };
     let env = Env::new("tui", a.system.parent().unwrap());
     let n = format!("tui-{}", std::process::id());
-    env.ok(&["new", &n, "--preset", "base", "--no-repo", "--detach"]);
+    env.ok(&["new", &n, "--no-repo", "--detach", "--", "bash"]);
     env.ok(&[
         "exec",
         &n,
@@ -81,49 +81,55 @@ fn vim_and_htop_redraw_after_reattach() {
 }
 
 #[test]
-fn base_image_has_the_toolchains_and_agents() {
+fn base_has_the_common_tools_and_the_tools_layer_every_agent() {
     let Some(a) = kvm_or_skip() else { return };
-    let env = Env::new("agents", a.system.parent().unwrap());
+    let env = Env::new("agents", a.system.parent().unwrap())
+        .with_agents(&["mu", "claude", "codex", "opencode", "pi"]);
     let n = format!("agents-{}", std::process::id());
-    env.ok(&["new", &n, "--preset", "base", "--no-repo", "--detach"]);
-    // Every toolchain and agent runs as the pocket user, through a login shell's PATH.
-    let mut tools = vec![
+    env.ok(&["new", &n, "--no-repo", "--detach"]);
+    // Every tool of V30 and agent of V31 runs as the VM's user, through a login shell's PATH.
+    let tools = [
         "gcc --version",
         "g++ --version",
-        "clang --version",
+        "make --version",
         "cmake --version",
+        "pkg-config --version",
         "python3 --version",
+        "pip3 --version",
+        "uv --version",
         "node --version",
-        "bun --version",
-        "tsc --version",
-        "rustc --version",
-        "cargo --version",
-        "go version",
-        "java -version",
-        "mvn --version",
-        "ruby --version",
-        "php --version",
-        "composer --version",
-        "dotnet --version",
-        "rg --version",
+        "npm --version",
+        "git --version",
         "gh --version",
+        "git-lfs --version",
+        "rg --version",
+        "fd --version",
+        "jq --version",
+        "fzf --version",
+        "tree --version",
+        "vim --version",
+        "nano --version",
+        "less --version",
+        "tmux -V",
+        "htop --version",
+        "curl --version",
+        "wget --version",
+        "ssh -V",
+        "rsync --version",
+        "dig -v",
+        "zip --version",
+        "unzip -v",
+        "sqlite3 --version",
+        "bash --version",
+        "zsh --version",
+        "fish --version",
+        "mise --version",
+        "mu --version",
         "claude --version",
         "codex --version",
-        "gemini --version",
         "opencode --version",
-        "amp --version",
-        "copilot --version",
-        "qwen --version",
-        "crush --version",
-        "kilo --version",
         "pi --version",
-        "cursor-agent --version",
-        "goose --version",
-        "aider --version",
     ];
-    if std::env::consts::ARCH == "x86_64" {
-        tools.push("mu --version");
-    }
     let mut missing = vec![];
     for t in &tools {
         let o = env.pocket(&[
@@ -132,7 +138,7 @@ fn base_image_has_the_toolchains_and_agents() {
             "--",
             "bash",
             "-lc",
-            &format!("{t} 2>&1 | head -1"),
+            &format!("set -o pipefail; {t} 2>&1 | sed -n 1p"),
         ]);
         let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
         eprintln!("{t:28} {out}");
@@ -141,25 +147,29 @@ fn base_image_has_the_toolchains_and_agents() {
         }
     }
     assert!(missing.is_empty(), "not working: {missing:?}");
-    for (file, needle) in [
-        (
-            "/etc/claude-code/managed-settings.json",
-            "\"DISABLE_AUTOUPDATER\": \"1\"",
-        ),
-        (
-            "/etc/gemini-cli/settings.json",
-            "\"enableAutoUpdate\": false",
-        ),
-        ("/etc/opencode/opencode.json", "\"autoupdate\": false"),
-    ] {
-        assert!(
-            env.ok(&["exec", &n, "--", "cat", file]).contains(needle),
-            "{file}"
-        );
+    // Agents find their commands in every shell offered (V29), login shell or not.
+    for shell in ["bash -lc", "zsh -c", "fish -c"] {
+        let mut c = vec!["exec", n.as_str(), "--"];
+        c.extend(shell.split(' '));
+        c.push("command -v mu claude codex opencode pi | wc -l");
+        assert_eq!(env.ok(&c).trim(), "5", "{shell}");
     }
     assert!(
         env.ok(&["exec", &n, "--", "node", "--version"])
-            .starts_with("v22.")
+            .starts_with("v26.")
+    );
+    // Self-updates need no root: everything agents installed belongs to the user.
+    assert_eq!(
+        env.ok(&[
+            "exec",
+            &n,
+            "--",
+            "sh",
+            "-c",
+            "find ~ ! -user $(id -un) | wc -l"
+        ])
+        .trim(),
+        "0"
     );
 
     let o = env.pocket(&["exec", &n, "--", "bash", "-lc", "node -e 'fetch' 2>&1"]);
@@ -170,25 +180,58 @@ fn base_image_has_the_toolchains_and_agents() {
 
     // Agent TUIs render over attach and repaint after reattaching at another size. Each runs
     // in its own new session (`pocket sh`); `attach` then picks the most recent one.
-    for (bin, needle) in [("claude", "Claude Code"), ("codex", "codex")] {
+    // The texts are ones only the program draws: the shell also shows what was typed.
+    let mu = env.ok(&["exec", &n, "--", "mu", "--version"]);
+    let mu = format!("v{}", mu.trim().trim_start_matches("mu "));
+    for (bin, needle) in [
+        ("mu", mu.as_str()),
+        ("claude", "Welcome to Claude Code"),
+        ("codex", "Welcome to Codex"),
+        ("opencode", "Ask anything"),
+        ("pi", "/ commands"),
+    ] {
         let mut c = env.cmd("pocket");
         c.args(["sh", &n]);
         let mut p = Pty::spawn(c, 30, 110);
-        p.wait_for("$ ", 0, T);
+        // The host user's shell, so any of the usual prompts.
+        p.wait_screen(|s| s.trim_end().ends_with(['$', '%', '>']), T);
         p.write(format!("{bin}\r").as_bytes());
         let screen = p.wait_screen(
-            |s| {
-                s.to_lowercase().contains(&needle.to_lowercase())
-                    && s.lines().filter(|l| !l.trim().is_empty()).count() > 3
-            },
+            |s| s.contains(needle) && s.lines().filter(|l| !l.trim().is_empty()).count() > 3,
             T,
         );
         eprintln!("{bin} TUI at 30x110:\n{screen}");
         p.write(&[0x1d, b'd']);
         assert!(p.wait_exit(T).success());
         let q = attach(&env, &n, 40, 140);
-        let again = q.wait_screen(|s| s.to_lowercase().contains(&needle.to_lowercase()), T);
+        let again = q.wait_screen(|s| s.contains(needle), T);
         eprintln!("{bin} TUI after reattach at 40x140:\n{again}");
     }
     env.ok(&["rm", "-f", &n]);
+}
+
+#[test]
+fn every_offered_shell_starts_clean_in_a_detached_vm() {
+    let Some(a) = kvm_or_skip() else { return };
+    let env = Env::new("shells", a.system.parent().unwrap());
+    for (shell, prompt) in [("bash", "$ "), ("zsh", "% "), ("fish", "> ")] {
+        let n = format!("{shell}-{}", std::process::id());
+        env.ok(&["new", &n, "--no-repo", "--detach", "--", shell]);
+        // Longer than fish waits for a terminal that never answers.
+        std::thread::sleep(Duration::from_millis(2500));
+        let mut p = attach(&env, &n, 24, 100);
+        let screen = p.wait_screen(|s| s.trim_end().ends_with(prompt.trim_end()), T);
+        eprintln!("{shell}:\n{screen}");
+        for bad in ["warning", "could not", "not found", "zsh-newuser", "sudo"] {
+            assert!(
+                !screen.contains(bad),
+                "{shell} greets with {bad:?}:\n{screen}"
+            );
+        }
+        p.write(b"echo ready-$(math 6 x 7 2>/dev/null; true)\r");
+        p.wait_for("ready-", 0, T);
+        p.write(&[0x1d, b'd']);
+        assert!(p.wait_exit(T).success());
+        env.ok(&["rm", "-f", &n]);
+    }
 }

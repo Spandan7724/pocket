@@ -41,7 +41,11 @@ pub fn spawn(
     };
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]).current_dir(cwd).env_clear();
-    cmd.env("PATH", DEFAULT_PATH).env("LANG", "C.UTF-8");
+    let path = match &user {
+        Some(u) => format!("{}/.local/bin:{DEFAULT_PATH}", u.home),
+        None => DEFAULT_PATH.to_string(),
+    };
+    cmd.env("PATH", path).env("LANG", "C.UTF-8");
     match &user {
         Some(u) => cmd
             .env("HOME", &u.home)

@@ -18,6 +18,8 @@ pub struct Scanner {
     state: St,
     osc: Vec<u8>,
     last: Option<Instant>,
+    csi: Vec<u8>,
+    asked: bool,
 }
 
 #[derive(Default, PartialEq, Eq, Clone, Copy)]
@@ -25,6 +27,7 @@ enum St {
     #[default]
     Text,
     Esc,
+    Csi,
     Osc,
     OscEsc,
     /// Other escape strings (DCS, APC, PM, SOS): skipped to their terminator.
@@ -61,6 +64,12 @@ fn parse_osc(osc: &[u8]) -> Option<Found> {
 }
 
 impl Scanner {
+    /// Whether a program asked for the terminal's primary device attributes since the last
+    /// call. Shells and TUIs wait seconds for that answer.
+    pub fn take_asked(&mut self) -> bool {
+        std::mem::take(&mut self.asked)
+    }
+
     /// Notifications found in `data` (rate-limited to one a second).
     pub fn feed(&mut self, data: &[u8]) -> Vec<Found> {
         let mut out = vec![];
@@ -72,6 +81,21 @@ impl Scanner {
                 (St::Esc, b']') => {
                     self.state = St::Osc;
                     self.osc.clear();
+                }
+                (St::Esc, b'[') => {
+                    self.state = St::Csi;
+                    self.csi.clear();
+                }
+                (St::Csi, 0x40..=0x7e) => {
+                    self.asked |= b == b'c' && matches!(&self.csi[..], b"" | b"0");
+                    self.state = St::Text;
+                }
+                (St::Csi, 0x1b) => self.state = St::Esc,
+                (St::Csi, 0x07) => out.push(Found::Bell),
+                (St::Csi, _) => {
+                    if self.csi.len() < 2 {
+                        self.csi.push(b);
+                    }
                 }
                 (St::Esc, b'P' | b'_' | b'^' | b'X') => self.state = St::Str,
                 (St::Esc, 0x1b) => {}
@@ -145,6 +169,22 @@ mod tests {
         );
         // Rate limit.
         assert_eq!(s.feed(b"\x07"), vec![]);
+        // Device attributes: only the primary query, also split across chunks.
+        for no in [
+            &b"\x1b[>c"[..],
+            b"\x1b[?1;2c",
+            b"\x1b[1c",
+            b"\x1b]0;\x1b[c\x07",
+            b"[c",
+        ] {
+            let mut s = Scanner::default();
+            s.feed(no);
+            assert!(!s.take_asked(), "{no:?}");
+        }
+        s.feed(b"\x1b[?u\x1b[0");
+        assert!(!s.take_asked());
+        s.feed(b"c$ ");
+        assert!(s.take_asked() && !s.take_asked());
         // BEL inside DCS is not a bell.
         let mut s = Scanner::default();
         assert_eq!(s.feed(b"\x1bPq#0\x07"), vec![]);

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use pocket_proto::guest::HostReq;
+use pocket_proto::guest::{Account, HostReq};
 use pocket_proto::rpc::ErrorCode;
 use pocket_store::TemplateRecord;
 use pocket_vmm::{
@@ -18,9 +18,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::daemon::{BOOT_ARGS, Daemon, R, err, now_ms, random_bytes};
 use crate::guest::GuestConn;
+use crate::presets::Layers;
 
 /// Bump when the template layout or the state a template is taken in changes.
-const FORMAT: &str = "pocket-template-v2";
+const FORMAT: &str = "pocket-template-v3";
 const BUILD_CPU_PCT: u32 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -36,6 +37,8 @@ pub struct TemplateMeta {
     pub kind: String,
     pub preset: String,
     pub image_digest: String,
+    #[serde(default)]
+    pub tools_digest: Option<String>,
     pub shape: Shape,
     pub fingerprint: HostFingerprint,
     pub backend: String,
@@ -113,13 +116,14 @@ pub fn fingerprint(d: &Daemon) -> HostFingerprint {
 
 /// Every input that makes a snapshot unusable when it changes (CONTRACTS.md §5), plus the
 /// VM shape baked into the snapshot.
-pub fn base_key(d: &Daemon, image_digest: &str, shape: Shape) -> String {
+pub fn base_key(d: &Daemon, layers: &Layers, shape: Shape, account: Option<&Account>) -> String {
     use sha2::Digest;
     let fp = fingerprint(d);
     let mut h = sha2::Sha256::new();
     for part in [
         FORMAT,
-        image_digest,
+        &layers.key(),
+        &account.map(|a| format!("{a:?}")).unwrap_or_default(),
         &hash_file(&d.paths.kernel()),
         &hash_file(&d.paths.system_image()),
         d.backend.name(),
@@ -140,10 +144,13 @@ pub fn base_key(d: &Daemon, image_digest: &str, shape: Shape) -> String {
         .collect()
 }
 
-fn family(preset: &str, shape: Shape) -> String {
+fn family(preset: &str, tools: bool, shape: Shape) -> String {
     format!(
-        "base:{preset}:{}:{}:{}",
-        shape.vcpus, shape.memory_mib, shape.disk_bytes
+        "base:{preset}{}:{}:{}:{}",
+        if tools { "+tools" } else { "" },
+        shape.vcpus,
+        shape.memory_mib,
+        shape.disk_bytes
     )
 }
 
@@ -170,13 +177,14 @@ pub fn templates_enabled() -> bool {
 pub fn ensure_background(
     d: &Arc<Daemon>,
     preset: &str,
-    image: &crate::presets::Image,
+    layers: &Layers,
     shape: Shape,
+    account: Option<Account>,
 ) {
     if !templates_enabled() {
         return;
     }
-    let key = base_key(d, &image.digest, shape);
+    let key = base_key(d, layers, shape, account.as_ref());
     if find(d, &key).is_some() {
         return;
     }
@@ -186,10 +194,10 @@ pub fn ensure_background(
             return;
         }
     }
-    let (d, preset, image) = (d.clone(), preset.to_string(), image.clone());
+    let (d, preset, layers) = (d.clone(), preset.to_string(), layers.clone());
     tokio::spawn(async move {
         let started = std::time::Instant::now();
-        match build(&d, &preset, &image, shape, &key).await {
+        match build(&d, &preset, &layers, shape, account, &key).await {
             Ok(t) => {
                 tracing::info!(
                     "template {key} ({preset}) built in {:.1?}",
@@ -227,7 +235,7 @@ pub async fn wait_built(d: &Daemon, key: &str, timeout: Duration) -> bool {
 /// Older templates of the same family are stale once a new key is built. Unlinking is safe
 /// even for pockets restored from them: their copy-on-write mapping keeps the file alive.
 fn retire_family(d: &Daemon, new: &TemplateMeta) {
-    let fam = family(&new.preset, new.shape);
+    let fam = family(&new.preset, new.tools_digest.is_some(), new.shape);
     let Ok(all) = d.db(|s| s.templates()) else {
         return;
     };
@@ -241,8 +249,24 @@ fn retire_family(d: &Daemon, new: &TemplateMeta) {
     }
 }
 
-pub fn template_disks(d: &Daemon, image: &Path, pocket_disk: &Path) -> Vec<DiskSpec> {
-    vec![
+/// Kernel arguments naming the devices of `disks`.
+pub fn layer_args(disks: &[DiskSpec]) -> String {
+    let dev = guest_devices(disks);
+    let args: Vec<String> = disks
+        .iter()
+        .zip(&dev)
+        .filter_map(|(d, dev)| match d.role {
+            DiskRole::Base => Some(format!("pocket.base={dev}")),
+            DiskRole::Tools => Some(format!("pocket.tools={dev}")),
+            DiskRole::Pocket => Some(format!("pocket.disk={dev}")),
+            DiskRole::System | DiskRole::Extra(_) => None,
+        })
+        .collect();
+    args.join(" ")
+}
+
+pub fn template_disks(d: &Daemon, layers: &Layers, pocket_disk: &Path) -> Vec<DiskSpec> {
+    let mut disks = vec![
         DiskSpec {
             role: DiskRole::System,
             path: d.paths.system_image(),
@@ -251,7 +275,7 @@ pub fn template_disks(d: &Daemon, image: &Path, pocket_disk: &Path) -> Vec<DiskS
         },
         DiskSpec {
             role: DiskRole::Base,
-            path: image.to_path_buf(),
+            path: layers.base.path.clone(),
             read_only: true,
             transport: DiskTransport::Pmem { dax: true },
         },
@@ -261,14 +285,22 @@ pub fn template_disks(d: &Daemon, image: &Path, pocket_disk: &Path) -> Vec<DiskS
             read_only: false,
             transport: DiskTransport::Blk,
         },
-    ]
+    ];
+    disks.extend(layers.tools.as_ref().map(|t| DiskSpec {
+        role: DiskRole::Tools,
+        path: t.path.clone(),
+        read_only: true,
+        transport: DiskTransport::Pmem { dax: true },
+    }));
+    disks
 }
 
 async fn build(
     d: &Arc<Daemon>,
     preset: &str,
-    image: &crate::presets::Image,
+    layers: &Layers,
     shape: Shape,
+    account: Option<Account>,
     key: &str,
 ) -> R<Template> {
     let final_dir = dir(d, key);
@@ -298,18 +330,14 @@ async fn build(
                 format!("create {}: {e}", rt.display()),
             )
         })?;
-        let disks = template_disks(d, &image.path, &staging.join("disk.raw"));
-        let dev = guest_devices(&disks);
+        let disks = template_disks(d, layers, &staging.join("disk.raw"));
         let vsock_cid = 3;
         let spec = VmSpec {
             id: format!("tpl-{key}"),
             vcpus: shape.vcpus,
             memory_mib: shape.memory_mib,
             kernel: d.paths.kernel(),
-            cmdline: format!(
-                "{BOOT_ARGS} pocket.base={} pocket.disk={} pocket.hostname=pocket",
-                dev[1], dev[2]
-            ),
+            cmdline: format!("{BOOT_ARGS} {} pocket.hostname=pocket", layer_args(&disks)),
             disks,
             vsock_cid,
             cgroup: Some(CgroupSpec {
@@ -341,7 +369,9 @@ async fn build(
                 .await
                 .map_err(|e| err(ErrorCode::Guest, format!("template guest: {e}")))?;
             guest
-                .request(HostReq::Seal)
+                .request(HostReq::Seal {
+                    account: account.clone(),
+                })
                 .await
                 .map_err(|e| err(ErrorCode::Guest, format!("seal template: {e}")))?;
             drop(guest);
@@ -361,7 +391,8 @@ async fn build(
             key: key.to_string(),
             kind: "base".into(),
             preset: preset.to_string(),
-            image_digest: image.digest.clone(),
+            image_digest: layers.base.digest.clone(),
+            tools_digest: layers.tools_digest(),
             shape,
             fingerprint: fingerprint(d),
             backend: d.backend.name().into(),
@@ -381,9 +412,9 @@ async fn build(
             s.put_template(&TemplateRecord {
                 key: key.to_string(),
                 kind: "base".into(),
-                family: family(preset, shape),
+                family: family(preset, layers.tools.is_some(), shape),
                 name: None,
-                image_digest: image.digest.clone(),
+                image_digest: layers.base.digest.clone(),
                 built_at: meta.built_at,
                 host_fingerprint: serde_json::to_string(&meta.fingerprint).unwrap(),
                 size_bytes: size,
@@ -458,22 +489,19 @@ pub async fn build_now(
             "templates are disabled (POCKET_TEMPLATES=off)",
         ));
     }
-    let image = match crate::presets::resolve(d, preset) {
-        Ok(i) => i,
-        Err(e) if e.code == ErrorCode::NotFound => {
-            crate::presets::pull(d, preset, progress).await?
-        }
-        Err(e) => return Err(e),
-    };
+    let layers = crate::presets::current_layers(d, preset, Default::default(), progress).await?;
+    let account = (preset == crate::presets::BASE)
+        .then(crate::account::host)
+        .flatten();
     let shape = Shape {
         vcpus: cpus.unwrap_or(crate::daemon::DEFAULT_CPUS),
         memory_mib: memory_mib.unwrap_or(crate::daemon::DEFAULT_MEMORY_MIB),
         disk_bytes: crate::daemon::DEFAULT_DISK_MIB << 20,
     };
-    let key = base_key(d, &image.digest, shape);
+    let key = base_key(d, &layers, shape, account.as_ref());
     if find(d, &key).is_none() {
         progress("building the snapshot template");
-        ensure_background(d, preset, &image, shape);
+        ensure_background(d, preset, &layers, shape, account);
         wait_built(d, &key, Duration::from_secs(300)).await;
     }
     let all = d.db(|s| s.templates())?;
@@ -514,7 +542,7 @@ pub async fn snapshot_pocket(
     rec: &pocket_store::PocketRecord,
     key: &str,
     shape: Shape,
-    image: &crate::presets::Image,
+    layers: &Layers,
     preset: &str,
     kind: &str,
     name: Option<&str>,
@@ -532,7 +560,7 @@ pub async fn snapshot_pocket(
     })?;
     set_private(&staging);
     live.guest
-        .request(HostReq::Seal)
+        .request(HostReq::Seal { account: None })
         .await
         .map_err(|e| err(ErrorCode::Guest, format!("seal for the snapshot: {e}")))?;
     let taken = async {
@@ -580,7 +608,8 @@ pub async fn snapshot_pocket(
         key: key.to_string(),
         kind: kind.to_string(),
         preset: preset.to_string(),
-        image_digest: image.digest.clone(),
+        image_digest: layers.base.digest.clone(),
+        tools_digest: layers.tools_digest(),
         shape,
         fingerprint: snap.host_fingerprint,
         backend: d.backend.name().into(),
@@ -621,7 +650,7 @@ pub async fn snapshot_pocket(
             kind: kind.to_string(),
             family: family.clone(),
             name: name.map(String::from),
-            image_digest: image.digest.clone(),
+            image_digest: layers.base.digest.clone(),
             built_at: meta.built_at,
             host_fingerprint: serde_json::to_string(&meta.fingerprint).unwrap(),
             size_bytes: size,
@@ -677,7 +706,7 @@ pub async fn save(d: &Arc<Daemon>, pocket: &str, name: &str) -> R<pocket_proto::
         )
         .hint("a template contains the pocket's memory; save a pocket without --copy-secret"));
     }
-    let image = crate::presets::resolve_version(d, &rec.info.preset, &rec.info.image_digest)?;
+    let layers = crate::presets::layers_of(d, &rec.info)?;
     let key = {
         use sha2::Digest;
         let mut h = sha2::Sha256::new();
@@ -698,7 +727,7 @@ pub async fn save(d: &Arc<Daemon>, pocket: &str, name: &str) -> R<pocket_proto::
         &rec,
         &key,
         shape,
-        &image,
+        &layers,
         &rec.info.preset,
         "saved",
         Some(name),

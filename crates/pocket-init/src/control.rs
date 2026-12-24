@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use pocket_proto::frame::{recv, send};
 use pocket_proto::guest::{
-    ErrorKind, GuestError, GuestEvent, GuestMsg, HostMsg, HostReq, MAX_FILE, PROTO_VERSION, Reply,
-    StreamAck, StreamOpen,
+    ErrorKind, FALLBACK_USER, GuestError, GuestEvent, GuestMsg, HostMsg, HostReq, MAX_FILE,
+    PROTO_VERSION, Reply, StreamAck, StreamOpen,
 };
 
 use crate::{exec, log, netshim, process, session, shutdown, sys};
@@ -148,8 +148,13 @@ fn handle(id: u64, req: HostReq) -> Result<Reply, GuestError> {
             proxy_port,
             machine_id,
             net_mode,
+            account,
         } => {
             sealed()?;
+            let user = match &account {
+                Some(a) => Some(crate::users::ensure_account(a).map_err(io_err("create account"))?),
+                None => crate::users::lookup(FALLBACK_USER).map(|u| u.name),
+            };
             set_identity(&hostname, &machine_id)?;
             sys::add_entropy(&rng_seed).map_err(io_err("rng seed"))?;
             if time_unix_nanos > 0 {
@@ -178,7 +183,7 @@ fn handle(id: u64, req: HostReq) -> Result<Reply, GuestError> {
             {
                 crate::guestsock::start_agent();
             }
-            Ok(Reply::Done)
+            Ok(Reply::Configured { user })
         }
         HostReq::Exec {
             argv,
@@ -274,7 +279,10 @@ fn handle(id: u64, req: HostReq) -> Result<Reply, GuestError> {
             );
             Ok(Reply::Done)
         }
-        HostReq::Seal => {
+        HostReq::Seal { account } => {
+            if let Some(a) = &account {
+                crate::users::ensure_account(a).map_err(io_err("create account"))?;
+            }
             // Copy the identity files up into the overlay now (copy-up fsyncs), so the
             // restore hook only rewrites them.
             let host = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();

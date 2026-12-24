@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use pocket_tests::cli::{Env, bin_dir};
+use pocket_tests::cli::{Env, bin_dir, host_user};
 use pocket_tests::kvm_or_skip;
 
 fn env(tag: &str) -> Option<Env> {
@@ -31,8 +31,9 @@ fn ssh_over_vsock_and_editor_config() {
     let Some(env) = env("ssh") else { return };
     let p = format!("ssh-{}", std::process::id());
     base(&env, &p, &[]);
+    let user = host_user();
     // `pocket ssh` creates pocket's key, starts the guest's sshd, pins its host key.
-    assert_eq!(env.ok(&["ssh", &p, "--", "id", "-un"]).trim(), "dev");
+    assert_eq!(env.ok(&["ssh", &p, "--", "id", "-un"]).trim(), user);
     // Plain OpenSSH with pocket only as the ProxyCommand (what editors do).
     let key = env.root.join("data/pocket/ssh/id_ed25519");
     let mut c = std::process::Command::new("ssh");
@@ -59,7 +60,7 @@ fn ssh_over_vsock_and_editor_config() {
             "ProxyCommand={} ssh-proxy {p}",
             bin_dir().join("pocket").display()
         ))
-        .arg(format!("dev@pocket-{p}"))
+        .arg(format!("{user}@pocket-{p}"))
         .args([
             "sh",
             "-c",
@@ -90,7 +91,7 @@ fn ssh_over_vsock_and_editor_config() {
     assert!(main.starts_with("Include pocket/config"), "{main}");
     let zed = env.ok(&["code", &p, "--editor", "zed", "--print"]);
     assert!(
-        zed.contains(&format!("zed ssh://dev@pocket-{p}/work")),
+        zed.contains(&format!("zed ssh://{user}@pocket-{p}/work")),
         "{zed}"
     );
 }

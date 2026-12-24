@@ -200,7 +200,7 @@ fn package_managers_work_through_the_dev_profile() {
         "python3 -m venv /tmp/v && /tmp/v/bin/pip install -q six==1.16.0 && /tmp/v/bin/python -c 'import six'",
     );
     sh(
-        "cd /tmp && cargo new -q c && cd c && echo 'itoa = \"=1.0.11\"' >> Cargo.toml && cargo fetch -q && ls ~/.cargo/registry/cache/*/ | grep -q itoa-1.0.11",
+        "mise use -g -q rust@1.90.0 && eval \"$(mise activate bash --shims)\" && cd /tmp && cargo new -q c && cd c && echo 'itoa = \"=1.0.11\"' >> Cargo.toml && cargo fetch -q && ls ~/.cargo/registry/cache/*/ | grep -q itoa-1.0.11",
     );
     sh("curl -sSf -o /dev/null https://github.com/");
     let o = env.pocket(&[

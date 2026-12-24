@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use pocket_proto::rpc::{NetEntry, PocketInfo, PocketState, Verdict};
+use pocket_proto::rpc::{NetEntry, PocketInfo, PocketKind, PocketState, Verdict};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 /// Rows kept per pocket in `net_log`; older rows are dropped on insert.
@@ -107,6 +107,12 @@ const MIGRATIONS: &[&str] = &[
     DROP TABLE images;
     ALTER TABLE images_v3 RENAME TO images;
     CREATE INDEX images_name ON images(name);",
+    // 4 (v2): what a VM is for and the layers it was made on. Images and pockets of the one
+    // big v1 image are renamed, so that they never mix with v2's base.
+    "ALTER TABLE pockets ADD COLUMN kind TEXT NOT NULL DEFAULT 'legacy';
+    ALTER TABLE pockets ADD COLUMN tools_digest TEXT;
+    UPDATE pockets SET preset = 'v1' WHERE preset = 'base';
+    UPDATE images SET name = 'v1' WHERE name = 'base';",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -210,18 +216,21 @@ fn state_from_db(s: &str, reason: Option<String>) -> Result<PocketState> {
 
 const POCKET_COLS: &str = "id, name, state, state_reason, preset, image_digest, repo_path, base_ref, \
     branch, vcpus, memory_mib, disk_bytes, net_profile, created_at, last_active_at, vsock_cid, \
-    vm_json, meta_json";
+    vm_json, meta_json, kind, tools_digest";
 
 fn pocket_row(r: &Row) -> rusqlite::Result<(PocketRecord, String, Option<String>)> {
     let state: String = r.get(2)?;
     let reason: Option<String> = r.get(3)?;
+    let kind: String = r.get(18)?;
     let rec = PocketRecord {
         info: PocketInfo {
             id: r.get(0)?,
             name: r.get(1)?,
+            kind: PocketKind::from_label(&kind).unwrap_or(PocketKind::Legacy),
             state: PocketState::Creating,
             preset: r.get(4)?,
             image_digest: r.get(5)?,
+            tools_digest: r.get(19)?,
             repo_path: r.get::<_, Option<String>>(6)?.map(PathBuf::from),
             base_ref: r.get(7)?,
             branch: r.get(8)?,
@@ -300,7 +309,7 @@ impl Store {
         self.conn.execute(
             &format!(
                 "INSERT INTO pockets ({POCKET_COLS}) VALUES \
-                 (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)"
+                 (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)"
             ),
             params![
                 i.id,
@@ -323,6 +332,8 @@ impl Store {
                 r.vsock_cid,
                 r.vm_json,
                 r.meta_json,
+                i.kind.label(),
+                i.tools_digest,
             ],
         )?;
         Ok(())
@@ -666,9 +677,11 @@ mod tests {
             info: PocketInfo {
                 id: format!("id-{name}"),
                 name: name.into(),
+                kind: PocketKind::Folder,
                 state: PocketState::Creating,
                 preset: "base".into(),
                 image_digest: "sha256:aa".into(),
+                tools_digest: Some("sha256:bb".into()),
                 repo_path: Some("/r".into()),
                 base_ref: None,
                 branch: None,
@@ -739,6 +752,8 @@ mod tests {
         );
         assert_eq!(p.vm_json.as_deref(), Some("{\"pid\":1}"));
         assert_eq!(p.info.branch.as_deref(), Some("pocket/a"));
+        assert_eq!(p.info.kind, PocketKind::Folder);
+        assert_eq!(p.info.tools_digest.as_deref(), Some("sha256:bb"));
         assert_eq!(s.free_cid().unwrap(), 4);
         assert!(s.insert_pocket(&rec("a", 9)).is_err(), "names are unique");
         s.delete_pocket("id-a").unwrap();
@@ -819,9 +834,37 @@ mod tests {
             .unwrap();
         }
         let s = Store::open(&db).unwrap();
-        assert_eq!(s.schema_version().unwrap(), 3);
+        assert_eq!(s.schema_version().unwrap(), MIGRATIONS.len() as i64);
         let img = s.image("sha256:1").unwrap().unwrap();
-        assert_eq!((img.name.as_str(), img.size_bytes), ("base", 9));
+        assert_eq!((img.name.as_str(), img.size_bytes), ("v1", 9));
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_4_marks_older_pockets_as_legacy() {
+        let dir = std::env::temp_dir().join(format!("pocket-store-m4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("state.db");
+        {
+            let c = Connection::open(&db).unwrap();
+            for m in &MIGRATIONS[..3] {
+                c.execute_batch(m).unwrap();
+            }
+            c.pragma_update(None, "user_version", 3).unwrap();
+            c.execute(
+                "INSERT INTO pockets (id, name, state, preset, image_digest, vcpus, memory_mib, \
+                 disk_bytes, net_profile, created_at, last_active_at, vsock_cid) \
+                 VALUES ('i', 'old', 'stopped', 'base', 'sha256:1', 2, 2048, 1, 'dev', 1, 1, 3)",
+                [],
+            )
+            .unwrap();
+        }
+        let s = Store::open(&db).unwrap();
+        let p = s.pocket("old").unwrap().unwrap();
+        assert_eq!(p.info.kind, PocketKind::Legacy);
+        assert_eq!((p.info.preset.as_str(), p.info.tools_digest), ("v1", None));
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
     }

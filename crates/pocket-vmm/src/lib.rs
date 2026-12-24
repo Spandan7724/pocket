@@ -64,6 +64,8 @@ pub struct BackendCaps {
 pub enum DiskRole {
     System,
     Base,
+    /// Read-only layer over the base.
+    Tools,
     Pocket,
     Extra(String),
 }

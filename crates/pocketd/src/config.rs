@@ -39,22 +39,56 @@ fn parse_mib(s: &str) -> Option<u64> {
     n.parse::<u64>().ok()?.checked_mul(mul)
 }
 
+fn path() -> std::path::PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
+        })
+        .join("pocket/config.toml")
+}
+
+/// `None` when there is no config file or it does not parse.
+fn read() -> Option<toml_edit::DocumentMut> {
+    let path = path();
+    let text = std::fs::read_to_string(&path).ok()?;
+    match text.parse::<toml_edit::DocumentMut>() {
+        Ok(doc) => Some(doc),
+        Err(e) => {
+            tracing::warn!("{}: {e}; using defaults", path.display());
+            None
+        }
+    }
+}
+
+/// `[tools]`, read when needed: `pocket config` may change it while the daemon runs.
+pub fn tools_choice() -> crate::tools::Choice {
+    read().map(|d| tools_from(&d)).unwrap_or_default()
+}
+
+fn tools_from(doc: &toml_edit::DocumentMut) -> crate::tools::Choice {
+    let list = |k: &str| {
+        doc.get("tools")
+            .and_then(|t| t.get(k))
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    crate::tools::Choice {
+        agents: list("agents"),
+    }
+}
+
 impl DaemonConfig {
     pub fn load() -> DaemonConfig {
         let mut c = DaemonConfig::default();
-        let dir = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-                    .join(".config")
-            });
-        let path = dir.join("pocket/config.toml");
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            match text.parse::<toml_edit::DocumentMut>() {
-                Ok(doc) => c.apply_toml(&doc),
-                Err(e) => tracing::warn!("{}: {e}; using defaults", path.display()),
-            }
+        if let Some(doc) = read() {
+            c.apply_toml(&doc);
         }
         c.apply_env(|k| std::env::var(k).ok());
         c
@@ -108,6 +142,15 @@ impl DaemonConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tools() {
+        let doc = |s: &str| s.parse::<toml_edit::DocumentMut>().unwrap();
+        let c = tools_from(&doc("[tools]\nagents = [\"mu\", \"pi@1.2.3\"]\n"));
+        assert_eq!(c.agents, ["mu", "pi@1.2.3"]);
+        assert!(tools_from(&doc("")).is_empty());
+        assert!(tools_from(&doc("tools = 3")).is_empty());
+    }
 
     #[test]
     fn file_then_env() {

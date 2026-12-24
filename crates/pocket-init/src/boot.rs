@@ -1,4 +1,4 @@
-//! Boot: basic mounts, base image + pocket disk, overlay root, `pivot_root`, hostname,
+//! Boot: basic mounts, base image + tools layer + pocket disk, overlay root, `pivot_root`, hostname,
 //! RNG seed. Runs on the read-only system image; afterwards it is reachable at
 //! `/run/pocket/system`.
 
@@ -11,10 +11,13 @@ use crate::sys::{self, bind_mount, mount, move_mount, pivot_root};
 const NOSUID_NODEV_NOEXEC: libc::c_ulong = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
 
 pub const BASE: &str = "/run/pocket/base";
+/// The user's chosen tools: a read-only layer between the base and the pocket disk.
+const TOOLS: &str = "/run/pocket/tools";
 pub const DISK: &str = "/run/pocket/disk";
 
 pub struct Cmdline {
     pub base: Option<String>,
+    pub tools: Option<String>,
     pub disk: Option<String>,
     pub hostname: String,
 }
@@ -22,12 +25,14 @@ pub struct Cmdline {
 fn parse_cmdline(s: &str) -> Cmdline {
     let mut c = Cmdline {
         base: None,
+        tools: None,
         disk: None,
         hostname: "pocket".into(),
     };
     for kv in s.split_whitespace() {
         match kv.split_once('=') {
             Some(("pocket.base", v)) => c.base = Some(v.into()),
+            Some(("pocket.tools", v)) => c.tools = Some(v.into()),
             Some(("pocket.disk", v)) => c.disk = Some(v.into()),
             Some(("pocket.hostname", v)) if pocket_proto::guest::valid_hostname(v) => {
                 c.hostname = v.into()
@@ -79,6 +84,7 @@ fn early_mounts() -> io::Result<()> {
         "/dev/pts",
         "/dev/shm",
         "/run/pocket/base",
+        "/run/pocket/tools",
         "/run/pocket/disk",
         "/run/pocket/system",
     ])?;
@@ -147,8 +153,15 @@ pub fn boot(p: &mut Phases) -> io::Result<Cmdline> {
         .base
         .as_deref()
         .ok_or_else(|| io::Error::other("pocket.base= missing from the kernel command line"))?;
-    let dax = base.starts_with("/dev/pmem").then_some("dax=always");
-    mount(base, BASE, "erofs", libc::MS_RDONLY | libc::MS_NODEV, dax)?;
+    let mut lower = BASE.to_string();
+    for (dev, at) in [(Some(base), BASE), (c.tools.as_deref(), TOOLS)] {
+        let Some(dev) = dev else { continue };
+        let dax = dev.starts_with("/dev/pmem").then_some("dax=always");
+        mount(dev, at, "erofs", libc::MS_RDONLY | libc::MS_NODEV, dax)?;
+        if at == TOOLS {
+            lower = format!("{TOOLS}:{BASE}");
+        }
+    }
     p.mark("base");
 
     match c.disk.as_deref() {
@@ -161,18 +174,17 @@ pub fn boot(p: &mut Phases) -> io::Result<Cmdline> {
     p.mark("disk");
     let upper = format!("{DISK}/root/upper");
     let work = format!("{DISK}/root/work");
-    mkdirs(&[
-        &upper,
-        &work,
-        &format!("{DISK}/work"),
-        &format!("{DISK}/home"),
-    ])?;
+    mkdirs(&[&upper, &work, &format!("{DISK}/work")])?;
     mount(
         "overlay",
         "/newroot",
         "overlay",
         0,
-        Some(&format!("lowerdir={BASE},upperdir={upper},workdir={work}")),
+        // Without redirect_dir, renaming a directory of a lower layer fails with EXDEV, which
+        // many programs (npm and the agents that update through it) do not expect.
+        Some(&format!(
+            "lowerdir={lower},upperdir={upper},workdir={work},redirect_dir=on"
+        )),
     )?;
     mkdirs(&[
         "/newroot/proc",
@@ -192,7 +204,12 @@ pub fn boot(p: &mut Phases) -> io::Result<Cmdline> {
     std::env::set_current_dir("/")?;
 
     bind_mount(&format!("{DISK}/work"), "/work")?;
-    bind_mount(&format!("{DISK}/home"), "/home")?;
+    // Disks from before v2 hold `/home` beside the overlay; since then it is part of it,
+    // so homes can come from the tools layer.
+    let old_home = format!("{DISK}/home");
+    if std::path::Path::new(&old_home).is_dir() {
+        bind_mount(&old_home, "/home")?;
+    }
     mount(
         "tmpfs",
         "/tmp",
@@ -224,6 +241,11 @@ mod tests {
         );
         assert_eq!(c.base.as_deref(), Some("/dev/pmem0"));
         assert_eq!(c.disk.as_deref(), Some("/dev/vdb"));
+        assert_eq!(c.tools, None);
+        assert_eq!(
+            parse_cmdline("pocket.tools=/dev/pmem1").tools.as_deref(),
+            Some("/dev/pmem1")
+        );
         assert_eq!(c.hostname, "web-1");
         assert_eq!(
             parse_cmdline("pocket.hostname=bad_name!").hostname,

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::guest::{ExitStatus, SessionInfo};
 
 /// Bump on every incompatible change to the types in this module.
-pub const RPC_VERSION: u32 = 4;
+pub const RPC_VERSION: u32 = 5;
 pub const MAX_RPC_FRAME: usize = 16 << 20;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -51,8 +51,45 @@ pub enum Topic {
     Notices,
 }
 
+/// What a VM is for; decides how long it lives and what it is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PocketKind {
+    /// Made before v2: project at `/work`, `/home` outside the image.
+    Legacy,
+    /// The VM of one host folder.
+    Folder,
+    #[default]
+    Named,
+    /// Deleted when its command ends.
+    Run,
+    /// Deleted when the program that made it ends.
+    Sdk,
+}
+
+impl PocketKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            PocketKind::Legacy => "legacy",
+            PocketKind::Folder => "folder",
+            PocketKind::Named => "named",
+            PocketKind::Run => "run",
+            PocketKind::Sdk => "sdk",
+        }
+    }
+
+    pub fn from_label(s: &str) -> Option<PocketKind> {
+        use PocketKind::*;
+        [Legacy, Folder, Named, Run, Sdk]
+            .into_iter()
+            .find(|k| k.label() == s)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewPocket {
+    #[serde(default)]
+    pub kind: PocketKind,
     pub name: Option<String>,
     pub preset: Option<String>,
     /// Host repository to clone in; `None` = scratch pocket.
@@ -693,9 +730,15 @@ impl PocketState {
 pub struct PocketInfo {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub kind: PocketKind,
     pub state: PocketState,
     pub preset: String,
+    /// The base layer it was made on and always boots from (V24).
     pub image_digest: String,
+    /// The tools layer on top of it, if any.
+    #[serde(default)]
+    pub tools_digest: Option<String>,
     pub repo_path: Option<PathBuf>,
     pub base_ref: Option<String>,
     pub branch: Option<String>,
@@ -973,6 +1016,7 @@ mod tests {
             ClientMsg::Request {
                 id: 1,
                 req: Request::NewPocket(NewPocket {
+                    kind: PocketKind::Named,
                     name: Some("a".into()),
                     preset: None,
                     repo: Some("/r".into()),

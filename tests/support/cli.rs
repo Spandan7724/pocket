@@ -78,6 +78,18 @@ impl Env {
         self
     }
 
+    /// The agents `pocket setup` would have written down.
+    pub fn with_agents(self, agents: &[&str]) -> Env {
+        let dir = self.root.join("config/pocket");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            format!("[tools]\nagents = {agents:?}\n"),
+        )
+        .unwrap();
+        self
+    }
+
     /// Polls `pocket --json templates` until `ok` holds (templates build in the background).
     pub fn wait_templates(
         &self,
@@ -302,4 +314,10 @@ impl Drop for Env {
         }
         let _ = std::fs::remove_dir_all(&self.root);
     }
+}
+
+/// Name of the user running the tests: the name inside VMs too (V13).
+pub fn host_user() -> String {
+    let o = Command::new("id").arg("-un").output().unwrap();
+    String::from_utf8_lossy(&o.stdout).trim().to_string()
 }

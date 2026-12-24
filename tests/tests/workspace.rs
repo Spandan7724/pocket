@@ -118,7 +118,10 @@ fn clone_in_branch_remotes_carry_and_host_untouched() {
         sh("git -C /work config user.email").trim(),
         "host@example.com"
     );
-    assert_eq!(sh("stat -c %U /work/README.md").trim(), "dev");
+    assert_eq!(
+        sh("stat -c %U /work/README.md").trim(),
+        pocket_tests::cli::host_user()
+    );
 
     // The guest can fetch from the host again, but never push to it.
     git(&repo, &["branch", "feature"]);

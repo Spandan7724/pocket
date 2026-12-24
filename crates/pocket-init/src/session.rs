@@ -149,6 +149,7 @@ fn pump(s: Arc<Session>, status: Receiver<ExitStatus>) {
         }
         let mut st = s.state();
         st.last_output_unix_ms = sys::unix_ms();
+        let answer = scan.take_asked() && st.clients.is_empty();
         st.tail.feed(data);
         st.scrollback.extend(data);
         let excess = st.scrollback.len().saturating_sub(SCROLLBACK);
@@ -163,6 +164,13 @@ fn pump(s: Arc<Session>, status: Receiver<ExitStatus>) {
                 Err(TrySendError::Disconnected(_)) => false,
             },
         );
+        drop(st);
+        // Nobody attached yet: answer for the terminal, as tmux does (VT100 with advanced
+        // video), or fish stalls for 2 s and prints a warning. Never block on a full input
+        // buffer, this thread also drains the output.
+        if answer && sys::writable(s.master.as_raw_fd()) {
+            let _ = master.write_all(b"\x1b[?1;2c");
+        }
     }
     let st = status.recv().unwrap_or(ExitStatus::Code(0));
     let clients = {

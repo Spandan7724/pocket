@@ -15,7 +15,7 @@ use crate::frame::Validate;
 use crate::{ProtoError, invalid};
 
 /// Bump on every change to the types in this module.
-pub const PROTO_VERSION: u32 = 6;
+pub const PROTO_VERSION: u32 = 7;
 
 pub const CONTROL_PORT: u32 = 1024;
 pub const STREAM_PORT: u32 = 1025;
@@ -70,9 +70,57 @@ impl ExitStatus {
     }
 }
 
+/// Used when the image already has a different account of the wanted name.
+pub const FALLBACK_USER: &str = "dev";
+
+/// A guest account modelled on the host user (V33).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Account {
+    pub name: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub home: String,
+    /// Program name (`fish`); the guest finds it, or falls back to bash, then sh.
+    pub shell: String,
+}
+
+/// Safe as a field of `/etc/passwd` and in `/etc/sudoers`.
+pub fn valid_user_name(n: &str) -> bool {
+    n.len() <= 32
+        && n.bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && n.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+}
+
+/// A directory that can hold a home: absolute, plain, and on the VM's disk.
+pub fn valid_home(p: &str) -> bool {
+    p.len() > 1
+        && p.len() <= 1024
+        && p.starts_with('/')
+        && !p.ends_with('/')
+        && !p.chars().any(|c| c.is_control() || c == ':')
+        && p[1..].split('/').all(|c| !["", ".", ".."].contains(&c))
+        && !["dev", "proc", "sys", "run", "tmp"].contains(&p[1..].split('/').next().unwrap_or(""))
+}
+
+impl Account {
+    pub fn valid(&self) -> bool {
+        valid_user_name(&self.name)
+            && self.name != "root"
+            && self.uid != 0
+            && self.uid < 0xffff_fffe
+            && self.gid < 0xffff_fffe
+            && valid_home(&self.home)
+            && valid_user_name(&self.shell)
+    }
+}
+
 // ---- control connection, host → guest -------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum HostMsg {
     Hello { proto_version: u32 },
     Request { id: u64, req: HostReq },
@@ -88,6 +136,9 @@ pub enum HostReq {
         proxy_port: u16,
         machine_id: String,
         net_mode: NetMode,
+        /// The account sessions run as, created when missing; `None` keeps the image's own
+        /// (`dev` if it has one, else root).
+        account: Option<Account>,
     },
     /// The request id doubles as the exec id for [`StreamOpen::ExecIo`]. `user` is a
     /// guest account name (`None` = root).
@@ -140,8 +191,10 @@ pub enum HostReq {
     },
     /// Sent before a snapshot: until the next `Restored`, the guest refuses `Configure`,
     /// `Exec`, `SessionCreate` and `AuthorizeAttach`, so a restored VM runs nothing for a
-    /// user before the restore hook.
-    Seal,
+    /// user before the restore hook. `account` is created first, so clones have it already.
+    Seal {
+        account: Option<Account>,
+    },
     /// SIGTERM everything, SIGKILL after `timeout_ms`, unmount cleanly, reply, power off.
     Shutdown {
         timeout_ms: u32,
@@ -171,10 +224,21 @@ pub enum GuestMsg {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reply {
     Done,
-    ExecStarted { pid: u32 },
-    SessionCreated { pid: u32 },
+    /// The account commands run as from now on (`None` = root).
+    Configured {
+        user: Option<String>,
+    },
+    ExecStarted {
+        pid: u32,
+    },
+    SessionCreated {
+        pid: u32,
+    },
     Sessions(Vec<SessionInfo>),
-    File { data: Vec<u8>, truncated: bool },
+    File {
+        data: Vec<u8>,
+        truncated: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -497,8 +561,13 @@ impl Validate for HostMsg {
                 rng_seed,
                 env: e,
                 machine_id,
+                account,
                 ..
             } => {
+                check(
+                    account.as_ref().is_none_or(Account::valid),
+                    "invalid account",
+                )?;
                 check(valid_hostname(hostname), "invalid hostname")?;
                 check(valid_machine_id(machine_id), "invalid machine id")?;
                 seed(rng_seed)?;
@@ -557,7 +626,11 @@ impl Validate for HostMsg {
                 check(valid_machine_id(machine_id), "invalid machine id")?;
                 check(valid_hostname(hostname), "invalid hostname")
             }
-            HostReq::Seal | HostReq::Shutdown { .. } => Ok(()),
+            HostReq::Seal { account } => check(
+                account.as_ref().is_none_or(Account::valid),
+                "invalid account",
+            ),
+            HostReq::Shutdown { .. } => Ok(()),
         }
     }
 }
@@ -581,6 +654,10 @@ impl Validate for GuestMsg {
             GuestMsg::Reply { result: Err(e), .. } => error(e),
             GuestMsg::Reply { result: Ok(r), .. } => match r {
                 Reply::Done | Reply::ExecStarted { .. } | Reply::SessionCreated { .. } => Ok(()),
+                Reply::Configured { user } => check(
+                    user.as_deref().is_none_or(valid_user_name),
+                    "invalid user name",
+                ),
                 Reply::Sessions(list) => {
                     check(list.len() <= MAX_SESSIONS, "too many sessions")?;
                     for s in list {
@@ -801,6 +878,55 @@ mod tests {
     }
 
     #[test]
+    fn accounts_cannot_smuggle_passwd_fields() {
+        let ok = Account {
+            name: "sam.doe-1".into(),
+            uid: 1000,
+            gid: 1000,
+            home: "/var/home/sam".into(),
+            shell: "zsh".into(),
+        };
+        assert!(ok.valid());
+        let with = |f: &dyn Fn(&mut Account)| {
+            let mut a = ok.clone();
+            f(&mut a);
+            a.valid()
+        };
+        for bad in [
+            "",
+            "root",
+            "a:b",
+            "a\nroot::0:0",
+            "-x",
+            "a b",
+            "a,b",
+            "%x",
+            "DOM\\u",
+        ] {
+            assert!(!with(&|a| a.name = bad.into()), "name {bad:?}");
+        }
+        for bad in [
+            "",
+            "/",
+            "home/x",
+            "/home/x/",
+            "/home/../etc",
+            "/home//x",
+            "/home/x:/bin/sh",
+            "/home/x\n",
+            "/tmp/x",
+            "/run/x",
+            "/proc/1",
+        ] {
+            assert!(!with(&|a| a.home = bad.into()), "home {bad:?}");
+        }
+        assert!(!with(&|a| a.uid = 0));
+        assert!(!with(&|a| a.uid = u32::MAX));
+        assert!(!with(&|a| a.shell = "/bin/sh".into()));
+        assert!(with(&|a| a.gid = 0));
+    }
+
+    #[test]
     fn host_messages_roundtrip() {
         let env = vec![("TERM".to_string(), "xterm-256color".to_string())];
         let reqs = vec![
@@ -812,7 +938,15 @@ mod tests {
                 proxy_port: 3128,
                 machine_id: "0123456789abcdef0123456789abcdef".into(),
                 net_mode: NetMode::Transparent,
+                account: Some(Account {
+                    name: "sam".into(),
+                    uid: 1000,
+                    gid: 100,
+                    home: "/home/sam".into(),
+                    shell: "fish".into(),
+                }),
             },
+            HostReq::Seal { account: None },
             HostReq::Exec {
                 argv: vec!["sh".into(), "-c".into(), "true".into()],
                 env: env.clone(),
@@ -854,7 +988,6 @@ mod tests {
                 machine_id: "fedcba9876543210fedcba9876543210".into(),
                 clone: true,
             },
-            HostReq::Seal,
             HostReq::Shutdown { timeout_ms: 2000 },
         ];
         roundtrip(HostMsg::Hello {

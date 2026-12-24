@@ -6,16 +6,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pocket_image::oci::{ImageStore, build_erofs_from_tar, hex};
-use pocket_proto::guest::ExitStatus;
-use pocket_proto::rpc::{ErrorCode, PocketInfo, PocketState};
+use pocket_proto::guest::{Account, ExitStatus};
+use pocket_proto::rpc::{ErrorCode, PocketInfo, PocketKind, PocketState};
 use pocket_store::{ImageRecord, PocketRecord};
 use sha2::{Digest, Sha256};
 
-use crate::daemon::{Daemon, R, err, now_ms, random_bytes};
+use crate::daemon::{Daemon, Meta, R, err, now_ms, random_bytes};
 use crate::guest::ExecReq;
 
 /// Bump to rebuild every preset (e.g. when the export format changes).
-const FORMAT: &str = "1";
+const FORMAT: &str = "2";
 
 struct Preset {
     name: &'static str,
@@ -24,21 +24,46 @@ struct Preset {
     script: &'static str,
 }
 
-/// One built-in image with every major toolchain and agent (D19); `--preset` stays for
-/// custom and project images later.
+pub const BASE: &str = "base";
+/// The one big image of pockets made before v2 (D19); never built any more.
+pub const V1: &str = "v1";
+
+/// The base layer (V30): Ubuntu with the common tools. Agents and languages are in the
+/// tools layer (`tools.rs`).
 const PRESETS: &[Preset] = &[Preset {
-    name: "base",
-    parent: "docker.io/library/ubuntu:24.04",
+    name: BASE,
+    parent: "docker.io/library/ubuntu:26.04",
     script: include_str!("../../../guest/presets/base.sh"),
 }];
 
 /// Minimal Alpine image from the assets dir, for tests (no git, root only).
 pub const TEST_PRESET: &str = "test";
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Image {
     pub path: PathBuf,
     pub digest: String,
+}
+
+/// The read-only layers of a VM. It always boots on the ones it was made with (V24).
+#[derive(Debug, Clone)]
+pub struct Layers {
+    pub base: Image,
+    pub tools: Option<Image>,
+}
+
+impl Layers {
+    pub fn tools_digest(&self) -> Option<String> {
+        self.tools.as_ref().map(|t| t.digest.clone())
+    }
+
+    /// Identifies the content of all layers together.
+    pub fn key(&self) -> String {
+        match &self.tools {
+            Some(t) => format!("{}+{}", self.base.digest, t.digest),
+            None => self.base.digest.clone(),
+        }
+    }
 }
 
 fn find(name: &str) -> Option<&'static Preset> {
@@ -50,6 +75,14 @@ pub fn names() -> Vec<&'static str> {
 }
 
 fn key(p: &Preset) -> String {
+    // Lets a test play a newer pocket that ships another base.
+    #[cfg(debug_assertions)]
+    if let Ok(k) = std::env::var("POCKETD_TEST_BASE_KEY")
+        && p.name == BASE
+        && k.len() == 64
+    {
+        return k;
+    }
     let mut h = Sha256::new();
     h.update(FORMAT);
     h.update(p.name);
@@ -118,12 +151,79 @@ pub fn resolve(d: &Daemon, name: &str) -> R<Image> {
         format!("preset image {name} is not built yet"),
     )
     .hint(format!(
-        "run `pocket pull {name}` (builds it from Ubuntu 24.04; takes a few minutes)"
+        "run `pocket pull {name}` (builds it from Ubuntu 26.04; takes a few minutes)"
     )))
 }
 
-/// A specific built version of a preset: the one a hibernated pocket or a saved template
-/// was made with. Their memory refers to that exact image, so another version will not do.
+/// The layers a new VM gets, built first where missing. SDK VMs run without the chosen
+/// tools, so a program behaves the same on every machine (V33).
+pub async fn current_layers(
+    d: &Arc<Daemon>,
+    preset: &str,
+    kind: PocketKind,
+    progress: &(dyn Fn(&str) + Send + Sync),
+) -> R<Layers> {
+    let base = match resolve(d, preset) {
+        Ok(i) => i,
+        Err(e) if e.code == ErrorCode::NotFound => pull(d, preset, progress).await?,
+        Err(e) => return Err(e),
+    };
+    let tools = if preset == BASE && kind != PocketKind::Sdk {
+        crate::tools::ensure(d, &base, progress).await?
+    } else {
+        None
+    };
+    Ok(Layers { base, tools })
+}
+
+/// The layers with these digests, for a VM or a saved template made on them.
+pub fn layers(d: &Daemon, preset: &str, base: &str, tools: Option<&str>) -> R<Layers> {
+    Ok(Layers {
+        base: resolve_version(d, preset, base)?,
+        tools: match tools {
+            Some(t) => Some(resolve_version(d, crate::tools::NAME, t)?),
+            None => None,
+        },
+    })
+}
+
+/// The layers of an existing pocket. Before v2 a stopped pocket booted whatever version was
+/// current, and older ones were removed: such a pocket gets the newest v1 image left.
+pub fn layers_of(d: &Daemon, info: &PocketInfo) -> R<Layers> {
+    let own = layers(
+        d,
+        &info.preset,
+        &info.image_digest,
+        info.tools_digest.as_deref(),
+    );
+    if own.is_err()
+        && info.kind == PocketKind::Legacy
+        && let Some(base) = newest_v1(d)?
+    {
+        return Ok(Layers { base, tools: None });
+    }
+    own.map_err(|e| {
+        e.hint(format!(
+            "pocket {} cannot start without it; `pocket cp` cannot reach its files either, \
+             so remove it with `pocket rm {}` or put the image back",
+            info.name, info.name
+        ))
+    })
+}
+
+pub fn newest_v1(d: &Daemon) -> R<Option<Image>> {
+    Ok(d.db(|s| s.images())?
+        .into_iter()
+        .filter(|i| i.name == V1 && i.path.exists())
+        .max_by_key(|i| i.built_at)
+        .map(|i| Image {
+            path: i.path,
+            digest: i.digest,
+        }))
+}
+
+/// A specific built version of a preset: the one a pocket or a saved template was made
+/// with. Memory and package database refer to that exact image, so no other will do.
 pub fn resolve_version(d: &Daemon, name: &str, digest: &str) -> R<Image> {
     if name == TEST_PRESET {
         return resolve(d, name);
@@ -136,9 +236,8 @@ pub fn resolve_version(d: &Daemon, name: &str, digest: &str) -> R<Image> {
     })
 }
 
-fn find_version(d: &Daemon, name: &str, digest: &str) -> R<Option<Image>> {
+pub fn find_version(d: &Daemon, name: &str, digest: &str) -> R<Option<Image>> {
     if let Some(img) = d.db(|s| s.image(digest))?
-        && img.name == name
         && img.path.exists()
     {
         return Ok(Some(Image {
@@ -147,6 +246,8 @@ fn find_version(d: &Daemon, name: &str, digest: &str) -> R<Option<Image>> {
         }));
     }
     let k = digest.strip_prefix("sha256:").unwrap_or(digest);
+    // v1's image kept its file names.
+    let name = if name == V1 { BASE } else { name };
     for path in [
         cache_path(name, k),
         Some(d.paths.images().join(data_file(name, k))),
@@ -177,6 +278,10 @@ pub async fn pull(
         err(ErrorCode::BadRequest, format!("unknown preset {name:?}"))
             .hint(format!("available presets: {}", names().join(", ")))
     })?;
+    let _one = d.builds.lock().await;
+    if let Ok(img) = resolve(d, name) {
+        return Ok(img);
+    }
     let parent = {
         let r = p.parent;
         progress(&format!("pulling {r}"));
@@ -204,25 +309,97 @@ pub async fn pull(
             digest: img.digest,
         }
     };
-    let k = key(p);
-    // With a preset cache the image is built straight into it: one copy, not two.
-    let out = match cache_path(name, &k) {
-        Some(c) => {
-            if let Some(dir) = c.parent() {
-                std::fs::create_dir_all(dir).map_err(|e| {
-                    err(
-                        ErrorCode::HostSetup,
-                        format!("create {}: {e}", dir.display()),
-                    )
-                })?;
-            }
-            c
-        }
-        None => d.paths.images().join(data_file(name, &k)),
+    let layers = Layers {
+        base: parent,
+        tools: None,
     };
-    build(d, p, &parent, &out, progress).await?;
+    build_into_store(
+        d,
+        name,
+        &key(p),
+        Recipe {
+            layers: &layers,
+            account: None,
+            steps: vec![
+                Step {
+                    what: "installing the base system",
+                    script: p.script,
+                    env: vec![],
+                    as_user: false,
+                },
+                Step {
+                    what: "removing traces of the builder",
+                    script: SCRUB,
+                    env: vec![],
+                    as_user: false,
+                },
+            ],
+            export: "tar --numeric-owner --xattrs '--xattrs-include=*' --acls --one-file-system \
+                     --warning=no-file-changed -C / -cf - . ; [ $? -le 1 ]",
+        },
+        progress,
+    )
+    .await
+}
+
+/// The base is shared between people: this machine's pocket CA must not stay trusted in it,
+/// nor may identities be shared.
+const SCRUB: &str = r#"set -e
+key=$(sed -n 2p /etc/pocket/ca.crt)
+for f in $(grep -rlF "$key" /etc/ssl /etc/pki /usr/lib/python3 /usr/local/lib/python3* /etc/ca-certificates 2>/dev/null || true); do
+    [ -L "$f" ] && continue
+    awk -v key="$key" '
+        /-----BEGIN CERTIFICATE-----/ { held = $0; next }
+        held != "" { if ($0 == key) skip = 1; else print held; held = ""; if (skip) next }
+        skip { if (/-----END CERTIFICATE-----/) skip = 0; next }
+        { print }' "$f" > "$f.scrub"
+    cat "$f.scrub" > "$f"
+    rm "$f.scrub"
+done
+rm -rf /usr/local/share/ca-certificates/pocket-ca.crt /etc/pocket
+if command -v update-ca-certificates >/dev/null; then update-ca-certificates --fresh >/dev/null 2>&1; fi
+rm -f /etc/ssh/ssh_host_* /etc/hostname /root/.bash_history
+: > /etc/machine-id
+if grep -rlF "$key" /etc /usr/lib/python3 /usr/local 2>/dev/null; then echo "pocket CA left behind" >&2; exit 1; fi
+"#;
+
+pub struct Step<'a> {
+    pub what: &'a str,
+    pub script: &'a str,
+    pub env: Vec<(String, String)>,
+    pub as_user: bool,
+}
+
+/// How to make an image in a builder VM: run `steps` on `layers`, then archive what
+/// `export` prints.
+pub struct Recipe<'a> {
+    pub layers: &'a Layers,
+    pub account: Option<Account>,
+    pub steps: Vec<Step<'a>>,
+    pub export: &'a str,
+}
+
+/// Runs `recipe` and records the result as version `key` of `name`.
+pub async fn build_into_store(
+    d: &Arc<Daemon>,
+    name: &str,
+    key: &str,
+    recipe: Recipe<'_>,
+    progress: &(dyn Fn(&str) + Send + Sync),
+) -> R<Image> {
+    // With a preset cache the image is built straight into it: one copy, not two.
+    let out = cache_path(name, key).unwrap_or_else(|| d.paths.images().join(data_file(name, key)));
+    if let Some(dir) = out.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| {
+            err(
+                ErrorCode::HostSetup,
+                format!("create {}: {e}", dir.display()),
+            )
+        })?;
+    }
+    build(d, name, recipe, &out, progress).await?;
     let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
-    let digest = format!("sha256:{k}");
+    let digest = format!("sha256:{key}");
     d.db(|s| {
         s.put_image(&ImageRecord {
             name: name.into(),
@@ -243,8 +420,8 @@ pub async fn pull(
 
 async fn build(
     d: &Arc<Daemon>,
-    p: &Preset,
-    parent: &Image,
+    name: &str,
+    recipe: Recipe<'_>,
     out: &std::path::Path,
     progress: &(dyn Fn(&str) + Send + Sync),
 ) -> R<()> {
@@ -253,10 +430,12 @@ async fn build(
         info: PocketInfo {
             id: id.clone(),
             // Unique: the cgroup scope is named after it, and scopes are per user.
-            name: format!("build-{}-{}", p.name, &id[1..7]),
+            name: format!("build-{name}-{}", &id[1..7]),
+            kind: PocketKind::Run,
             state: PocketState::Creating,
-            preset: p.name.into(),
-            image_digest: parent.digest.clone(),
+            preset: name.into(),
+            image_digest: recipe.layers.base.digest.clone(),
+            tools_digest: None,
             repo_path: None,
             base_ref: None,
             branch: None,
@@ -273,7 +452,13 @@ async fn build(
         },
         vsock_cid: 3,
         vm_json: None,
-        meta_json: "{}".into(),
+        meta_json: serde_json::to_string(&Meta {
+            // Installers fetch from anywhere; nothing of the user's is in this VM.
+            allow: vec!["*".into()],
+            account: recipe.account.clone(),
+            ..Default::default()
+        })
+        .unwrap(),
     };
     let dir = d.paths.pocket_dir(&id);
     std::fs::create_dir_all(&dir).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
@@ -284,42 +469,39 @@ async fn build(
             &dir.join("disk.raw"),
         )
         .map_err(|e| err(ErrorCode::HostSetup, e.to_string()))?;
-        progress(&format!("booting builder for {}", p.name));
-        let live = d.boot_builder(&rec, &parent.path).await?;
-        progress(&format!("running guest/presets/{}.sh", p.name));
-        let r = live
-            .guest
-            .exec(
-                ExecReq {
-                    argv: &["/bin/bash", "-c", p.script],
-                    env: vec![],
-                    cwd: "/",
-                    user: None,
-                    stdin: None,
-                },
-                1 << 20,
-            )
-            .await
-            .map_err(|e| err(ErrorCode::Image, format!("preset script: {e}")))?;
-        if r.status != ExitStatus::Code(0) {
-            let tail: Vec<&str> = std::str::from_utf8(&r.stderr)
-                .unwrap_or("")
-                .lines()
-                .rev()
-                .take(30)
-                .collect();
-            let tail: Vec<&str> = tail.into_iter().rev().collect();
-            return Err(err(
-                ErrorCode::Image,
-                format!(
-                    "guest/presets/{}.sh failed ({:?}):\n{}",
-                    p.name,
-                    r.status,
-                    tail.join("\n")
-                ),
-            ));
+        progress("starting a builder VM");
+        let live = d.boot_builder(&rec, recipe.layers).await?;
+        for step in &recipe.steps {
+            progress(step.what);
+            let r = live
+                .guest
+                .exec(
+                    ExecReq {
+                        argv: &["/bin/bash", "-c", step.script],
+                        env: step.env.clone(),
+                        cwd: "/",
+                        user: live.user.as_deref().filter(|_| step.as_user),
+                        stdin: None,
+                    },
+                    1 << 20,
+                )
+                .await
+                .map_err(|e| err(ErrorCode::Image, format!("{}: {e}", step.what)))?;
+            if r.status != ExitStatus::Code(0) {
+                let text = String::from_utf8_lossy(&r.stderr);
+                let lines: Vec<&str> = text.lines().collect();
+                return Err(err(
+                    ErrorCode::Image,
+                    format!(
+                        "{} failed ({:?}):\n{}",
+                        step.what,
+                        r.status,
+                        lines[lines.len().saturating_sub(30)..].join("\n")
+                    ),
+                ));
+            }
         }
-        progress("exporting root filesystem");
+        progress("saving the image");
         let tar = dir.join("rootfs.tar");
         let mut f = tokio::io::BufWriter::new(
             tokio::fs::File::create(&tar)
@@ -330,13 +512,8 @@ async fn build(
             .guest
             .exec_to(
                 ExecReq {
-                    argv: &[
-                        "/bin/sh",
-                        "-c",
-                        // GNU tar exits 1 when mount points change under it; that is fine.
-                        "tar --numeric-owner --xattrs '--xattrs-include=*' --acls --one-file-system \
-                         --warning=no-file-changed -C / -cf - . ; [ $? -le 1 ]",
-                    ],
+                    // GNU tar exits 1 when mount points change under it; the exports accept that.
+                    argv: &["/bin/sh", "-c", recipe.export],
                     env: vec![],
                     cwd: "/",
                     user: None,
@@ -353,7 +530,6 @@ async fn build(
             ));
         }
         d.stop_builder(&live).await;
-        progress("building erofs");
         let (mkfs, tar2, out2) = (d.paths.tool("mkfs.erofs"), tar.clone(), out.to_path_buf());
         tokio::task::spawn_blocking(move || build_erofs_from_tar(&mkfs, &tar2, &out2))
             .await

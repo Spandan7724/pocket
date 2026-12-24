@@ -7,11 +7,12 @@ use std::time::{Duration, Instant};
 
 use pocket_proto::guest::HostReq;
 use pocket_proto::rpc::ErrorCode;
-use pocket_vmm::{CgroupSpec, SnapshotRef, StopMode, VmHandle, VmSpec, guest_devices};
+use pocket_vmm::{CgroupSpec, SnapshotRef, StopMode, VmHandle, VmSpec};
 use serde_json::{Value, json};
 
 use crate::daemon::{BOOT_ARGS, Daemon, R, Restore, err, hex, random_bytes, restore_hook};
 use crate::guest::GuestConn;
+use crate::presets::Layers;
 use crate::templates::{self, Shape, Template};
 
 pub fn stats(v: &mut [f64]) -> Value {
@@ -38,17 +39,16 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1e3
 }
 
-fn spec(d: &Daemon, image: &Path, shape: Shape, dir: &Path, rt: &Path, id: &str) -> VmSpec {
-    let disks = templates::template_disks(d, image, &dir.join("disk.raw"));
-    let dev = guest_devices(&disks);
+fn spec(d: &Daemon, layers: &Layers, shape: Shape, dir: &Path, rt: &Path, id: &str) -> VmSpec {
+    let disks = templates::template_disks(d, layers, &dir.join("disk.raw"));
     VmSpec {
         id: id.to_string(),
         vcpus: shape.vcpus,
         memory_mib: shape.memory_mib,
         kernel: d.paths.kernel(),
         cmdline: format!(
-            "{BOOT_ARGS} pocket.base={} pocket.disk={} pocket.hostname=bench",
-            dev[1], dev[2]
+            "{BOOT_ARGS} {} pocket.hostname=bench",
+            templates::layer_args(&disks)
         ),
         disks,
         vsock_cid: 3,
@@ -92,7 +92,7 @@ async fn discard(d: &Daemon, b: BenchVm) {
 }
 
 /// Cold boot of a fresh pocket disk: VMM spawn → `Ready` received.
-async fn cold(d: &Arc<Daemon>, image: &Path, shape: Shape) -> R<(f64, BenchVm)> {
+async fn cold(d: &Arc<Daemon>, layers: &Layers, shape: Shape) -> R<(f64, BenchVm)> {
     let (id, dir, rt) = scratch(d)?;
     pocket_image::disk::create_pocket_disk(
         &d.paths.templates(),
@@ -100,7 +100,7 @@ async fn cold(d: &Arc<Daemon>, image: &Path, shape: Shape) -> R<(f64, BenchVm)> 
         &dir.join("disk.raw"),
     )
     .map_err(|e| err(ErrorCode::HostSetup, e.to_string()))?;
-    let s = spec(d, image, shape, &dir, &rt, &id);
+    let s = spec(d, layers, shape, &dir, &rt, &id);
     let t = Instant::now();
     let vm = d
         .backend
@@ -120,7 +120,7 @@ async fn cold(d: &Arc<Daemon>, image: &Path, shape: Shape) -> R<(f64, BenchVm)> 
 /// Restore from a snapshot: VMM spawn → `Ready` → restore hook answered.
 async fn restore(
     d: &Arc<Daemon>,
-    image: &Path,
+    layers: &Layers,
     shape: Shape,
     snap: &SnapshotRef,
     disk_from: &Path,
@@ -128,7 +128,7 @@ async fn restore(
     let (id, dir, rt) = scratch(d)?;
     pocket_image::disk::clone_disk(disk_from, &dir.join("disk.raw"))
         .map_err(|e| err(ErrorCode::HostSetup, e.to_string()))?;
-    let s = spec(d, image, shape, &dir, &rt, &id);
+    let s = spec(d, layers, shape, &dir, &rt, &id);
     let t = Instant::now();
     let vm = d
         .backend
@@ -177,7 +177,10 @@ pub async fn run(
     progress: &(dyn Fn(&str) + Send + Sync),
 ) -> R<String> {
     let runs = runs.clamp(1, 200) as usize;
-    let image = crate::presets::resolve(d, preset)?;
+    let layers = Layers {
+        base: crate::presets::resolve(d, preset)?,
+        tools: None,
+    };
     let shape = Shape {
         vcpus: crate::daemon::DEFAULT_CPUS,
         memory_mib: memory_mib
@@ -200,7 +203,7 @@ pub async fn run(
     progress(&format!("cold boot ×{runs}"));
     let mut cold_ms = vec![];
     for _ in 0..runs {
-        let (t, b) = cold(d, &image.path, shape).await?;
+        let (t, b) = cold(d, &layers, shape).await?;
         cold_ms.push(t);
         discard(d, b).await;
     }
@@ -208,7 +211,7 @@ pub async fn run(
     progress(&format!("template restore ×{runs}"));
     let mut restore_ms = vec![];
     for _ in 0..runs {
-        let (t, b, _) = restore(d, &image.path, shape, &tpl.snapshot(), &tpl.disk()).await?;
+        let (t, b, _) = restore(d, &layers, shape, &tpl.snapshot(), &tpl.disk()).await?;
         restore_ms.push(t);
         discard(d, b).await;
     }
@@ -217,9 +220,9 @@ pub async fn run(
     let mut claim_ms = vec![];
     let mut resume_ms = vec![];
     for _ in 0..runs {
-        let (_, b, g) = restore(d, &image.path, shape, &tpl.snapshot(), &tpl.disk()).await?;
+        let (_, b, g) = restore(d, &layers, shape, &tpl.snapshot(), &tpl.disk()).await?;
         // Same preparation as a pool VM: warm the hook, seal, pause.
-        g.request(HostReq::Seal)
+        g.request(HostReq::Seal { account: None })
             .await
             .map_err(|e| err(ErrorCode::Guest, e.to_string()))?;
         d.backend
@@ -243,9 +246,9 @@ pub async fn run(
     let mut hib_write_ms = vec![];
     let mut hib_mib = vec![];
     for _ in 0..runs {
-        let (_, b, g) = restore(d, &image.path, shape, &tpl.snapshot(), &tpl.disk()).await?;
+        let (_, b, g) = restore(d, &layers, shape, &tpl.snapshot(), &tpl.disk()).await?;
         let t = Instant::now();
-        g.request(HostReq::Seal)
+        g.request(HostReq::Seal { account: None })
             .await
             .map_err(|e| err(ErrorCode::Guest, e.to_string()))?;
         d.backend
@@ -261,7 +264,7 @@ pub async fn run(
         hib_write_ms.push(ms(t.elapsed()));
         hib_mib.push((templates::du(&sdir) >> 20) as f64);
         let _ = d.backend.stop(&b.vm, StopMode::Kill).await;
-        let (t2, b2, _) = restore(d, &image.path, shape, &snap, &b.dir.join("disk.raw")).await?;
+        let (t2, b2, _) = restore(d, &layers, shape, &snap, &b.dir.join("disk.raw")).await?;
         hib_ms.push(t2);
         discard(d, b2).await;
         discard(d, b).await;
@@ -270,7 +273,7 @@ pub async fn run(
     let mut out = json!({
         "version": 1,
         "preset": preset,
-        "image": image.digest,
+        "image": layers.base.digest,
         "shape": { "vcpus": shape.vcpus, "memory_mib": shape.memory_mib },
         "host": templates::fingerprint(d),
         "runs": runs,
@@ -291,7 +294,7 @@ pub async fn run(
         let mut vms = vec![];
         let r = async {
             for _ in 0..density {
-                let (_, b, g) = restore(d, &image.path, shape, &tpl.snapshot(), &tpl.disk()).await?;
+                let (_, b, g) = restore(d, &layers, shape, &tpl.snapshot(), &tpl.disk()).await?;
                 vms.push((b, g));
             }
             // Let free page reporting and the guests settle.

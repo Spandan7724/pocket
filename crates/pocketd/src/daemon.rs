@@ -10,13 +10,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use pocket_proto::guest::{GuestEvent, HostReq, PtySize, RNG_SEED_LEN, Reply, SessionInfo};
 use pocket_proto::rpc::{ErrorCode, Event, NewPocket, PocketInfo, PocketState, RpcError};
 use pocket_store::{PocketRecord, Store};
-use pocket_vmm::{CgroupSpec, StopMode, VmHandle, VmSpec, VmmBackend, guest_devices};
+use pocket_vmm::{CgroupSpec, StopMode, VmHandle, VmSpec, VmmBackend};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
-use crate::guest::{ExecReq, GuestConn};
+use crate::guest::GuestConn;
 use crate::inject::{InjectedSecret, PocketHooks};
 use crate::paths::Paths;
+use crate::presets::Layers;
 use crate::{inject, net, presets, provision, secrets, workspace};
 
 pub const BOOT_ARGS: &str = "root=/dev/vda ro rootfstype=erofs init=/pocket-init reboot=k \
@@ -123,6 +124,8 @@ pub struct Daemon {
     op_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Host-side traffic per pocket id (proxy streams, port forwards): idle detection.
     activity: Mutex<HashMap<String, Arc<Activity>>>,
+    /// Images are built one at a time: two commands wanting the same one build it once.
+    pub builds: tokio::sync::Mutex<()>,
     pub pool: crate::pool::Pool,
     pub config: crate::config::DaemonConfig,
     pub events: broadcast::Sender<(u64, Event)>,
@@ -138,6 +141,9 @@ pub struct Daemon {
 pub struct Meta {
     #[serde(default)]
     pub user: Option<String>,
+    /// The account to create inside; `None` keeps the image's own user.
+    #[serde(default)]
+    pub account: Option<pocket_proto::guest::Account>,
     #[serde(default)]
     pub allow: Vec<String>,
     #[serde(default)]
@@ -271,6 +277,7 @@ impl Daemon {
             ca: Mutex::new(None),
             tls: std::sync::OnceLock::new(),
             activity: Mutex::new(HashMap::new()),
+            builds: Default::default(),
             pool: Default::default(),
             config: crate::config::DaemonConfig::load(),
         })
@@ -522,23 +529,22 @@ impl Daemon {
             req.preset = Some(t.meta.preset.clone());
             req.setup = None;
         }
-        let preset = req.preset.clone().unwrap_or_else(|| "base".into());
-        let image = match &saved {
+        let preset = req.preset.clone().unwrap_or_else(|| presets::BASE.into());
+        let layers = match &saved {
             // Its memory refers to the image it was saved on; the version stays while the
             // template exists (images.rs).
-            Some(t) => {
-                presets::resolve_version(self, &preset, &t.meta.image_digest).map_err(|e| {
-                    e.hint("save the template again from a pocket on the current image")
-                })?
-            }
-            None => match presets::resolve(self, &preset) {
-                Ok(i) => i,
-                Err(e) if e.code == ErrorCode::NotFound => {
-                    presets::pull(self, &preset, progress).await?
-                }
-                Err(e) => return Err(e),
-            },
+            Some(t) => presets::layers(
+                self,
+                &preset,
+                &t.meta.image_digest,
+                t.meta.tools_digest.as_deref(),
+            )
+            .map_err(|e| e.hint("save the template again from a pocket on the current image"))?,
+            None => presets::current_layers(self, &preset, req.kind, progress).await?,
         };
+        let account = (preset == presets::BASE)
+            .then(crate::account::host)
+            .flatten();
         if req.net_profile.as_deref() == Some("full") {
             // A NIC, not a proxy profile; what still uses the proxy gets the dev profile.
             req.net_profile = Some("dev".into());
@@ -586,7 +592,7 @@ impl Daemon {
         // setup builds its own template; full networking adds a NIC the template lacks.
         let snapshot_eligible =
             crate::templates::templates_enabled() && req.share.is_empty() && net_mode != "full";
-        let base_key = crate::templates::base_key(self, &image.digest, shape);
+        let base_key = crate::templates::base_key(self, &layers, shape, account.as_ref());
         // A real secret copied in would end up in the snapshot's memory.
         let project_key = req
             .setup
@@ -609,9 +615,11 @@ impl Daemon {
             info: PocketInfo {
                 id: id.clone(),
                 name: name.clone(),
+                kind: req.kind,
                 state: PocketState::Creating,
                 preset: preset.clone(),
-                image_digest: image.digest.clone(),
+                image_digest: layers.base.digest.clone(),
+                tools_digest: layers.tools_digest(),
                 repo_path: repo.as_ref().map(|r| r.toplevel.clone()),
                 base_ref: repo.as_ref().and_then(|r| r.head.clone()),
                 branch: None,
@@ -629,6 +637,7 @@ impl Daemon {
             vsock_cid: cid,
             vm_json: None,
             meta_json: serde_json::to_string(&Meta {
+                account: account.clone(),
                 allow: req.allow.clone(),
                 secrets: injected,
                 sync_config: req.sync_config,
@@ -677,7 +686,7 @@ impl Daemon {
                 .as_ref()
                 .filter(|_| repo.as_ref().is_some_and(|r| r.head.is_some()))
                 .map(|s| {
-                    let key = template_key(&image.digest, s, rec.info.disk_bytes);
+                    let key = template_key(&layers.key(), s, rec.info.disk_bytes);
                     (
                         self.paths.templates().join(format!("project-{key}.raw")),
                         key,
@@ -747,7 +756,7 @@ impl Daemon {
                 (None, Some(t)) => Launch::Template(t),
                 (None, None) => Launch::Cold,
             };
-            let live = self.boot(&rec, &image.path, launch).await?;
+            let live = self.boot(&rec, &layers, launch).await?;
             if let Some(info) = &repo {
                 let branch = if from_template {
                     progress("updating the template's repository");
@@ -762,7 +771,7 @@ impl Daemon {
                 progress(&format!("running setup: {}", setup.command));
                 let snapshot = project_key
                     .as_ref()
-                    .map(|k| (k.as_str(), shape, &image, preset.as_str()));
+                    .map(|k| (k.as_str(), shape, &layers, preset.as_str()));
                 self.build_template(&live, setup, tpl, key, snapshot)
                     .await?;
             }
@@ -784,7 +793,7 @@ impl Daemon {
             Ok(()) => {
                 self.set_state(&rec, PocketState::Running)?;
                 if snapshot_eligible && !restored {
-                    crate::templates::ensure_background(self, &preset, &image, shape);
+                    crate::templates::ensure_background(self, &preset, &layers, shape, account);
                 }
                 self.pool.kick();
                 let r = self.find(&name)?;
@@ -809,22 +818,22 @@ impl Daemon {
     }
 
     /// The VM spec of a pocket (shares are added by `boot`).
-    pub(crate) fn vm_spec(&self, rec: &PocketRecord, image: &Path) -> VmSpec {
+    pub(crate) fn vm_spec(&self, rec: &PocketRecord, layers: &Layers) -> VmSpec {
         let id = &rec.info.id;
         let disks = crate::templates::template_disks(
             self,
-            image,
+            layers,
             &self.paths.pocket_dir(id).join("disk.raw"),
         );
-        let dev = guest_devices(&disks);
         VmSpec {
             id: id.clone(),
             vcpus: rec.info.vcpus,
             memory_mib: rec.info.memory_mib,
             kernel: self.paths.kernel(),
             cmdline: format!(
-                "{BOOT_ARGS} pocket.base={} pocket.disk={} pocket.hostname={}",
-                dev[1], dev[2], rec.info.name
+                "{BOOT_ARGS} {} pocket.hostname={}",
+                crate::templates::layer_args(&disks),
+                rec.info.name
             ),
             disks,
             vsock_cid: rec.vsock_cid,
@@ -849,11 +858,11 @@ impl Daemon {
     pub(crate) async fn boot(
         self: &Arc<Self>,
         rec: &PocketRecord,
-        image: &Path,
+        layers: &Layers,
         launch: Launch<'_>,
     ) -> R<Arc<Live>> {
         let id = &rec.info.id;
-        let mut spec = self.vm_spec(rec, image);
+        let mut spec = self.vm_spec(rec, layers);
         let rt = spec.runtime_dir.clone();
         if !matches!(launch, Launch::Pool(_)) {
             let _ = std::fs::remove_dir_all(&rt);
@@ -1042,7 +1051,7 @@ impl Daemon {
             }
             env.push(("BROWSER".into(), "pocket-guest open".into()));
             env.extend(meta.env.iter().cloned());
-            guest
+            let reply = guest
                 .request(HostReq::Configure {
                     hostname: rec.info.name.clone(),
                     rng_seed: random_bytes(RNG_SEED_LEN),
@@ -1058,24 +1067,16 @@ impl Daemon {
                         Some("full") => pocket_proto::guest::NetMode::Full,
                         _ => pocket_proto::guest::NetMode::Proxy,
                     },
+                    account: meta.account.clone(),
                 })
                 .await
                 .map_err(|e| err(ErrorCode::Guest, format!("configure guest: {e}")))?;
-            let probe = guest
-                .exec(
-                    ExecReq {
-                        argv: &["/bin/sh", "-c", "id -u dev >/dev/null 2>&1 && echo dev"],
-                        env: vec![],
-                        cwd: "/",
-                        user: None,
-                        stdin: None,
-                    },
-                    4096,
-                )
-                .await
-                .map_err(|e| err(ErrorCode::Guest, format!("probe guest user: {e}")))?;
-            meta.user =
-                (String::from_utf8_lossy(&probe.stdout).trim() == "dev").then(|| "dev".into());
+            meta.user = match reply {
+                Reply::Configured { user } => user,
+                other => {
+                    return Err(err(ErrorCode::Guest, format!("unexpected reply {other:?}")));
+                }
+            };
             crate::share::mount_all(&guest, &meta.shares).await?;
             provision::provision(self, &guest, rec, &mut meta, &hooks).await?;
             let mj = serde_json::to_string(&meta).unwrap();
@@ -1248,7 +1249,7 @@ impl Daemon {
         setup: &pocket_proto::rpc::Setup,
         tpl: &Path,
         key: &str,
-        snapshot: Option<(&str, crate::templates::Shape, &crate::presets::Image, &str)>,
+        snapshot: Option<(&str, crate::templates::Shape, &Layers, &str)>,
     ) -> R<()> {
         let started = std::time::Instant::now();
         let out = tokio::time::timeout(
@@ -1296,10 +1297,10 @@ impl Daemon {
             "clean the template",
         )
         .await;
-        if let Some((pkey, shape, image, preset)) = snapshot {
+        if let Some((pkey, shape, layers, preset)) = snapshot {
             let rec = self.find(&live.name)?;
             match crate::templates::snapshot_pocket(
-                self, live, &rec, pkey, shape, image, preset, "project", None,
+                self, live, &rec, pkey, shape, layers, preset, "project", None,
             )
             .await
             {
@@ -1490,9 +1491,9 @@ impl Daemon {
             drop(_g);
             return self.resume(&rec.info.name).await;
         }
-        let image = presets::resolve(self, &rec.info.preset)?;
-        let live = self.boot(&rec, &image.path, Launch::Cold).await?;
-        self.db(|s| s.set_image_digest(&rec.info.id, &image.digest))?;
+        let layers = presets::layers_of(self, &rec.info)?;
+        let live = self.boot(&rec, &layers, Launch::Cold).await?;
+        self.db(|s| s.set_image_digest(&rec.info.id, &layers.base.digest))?;
         self.create_session(&live, Some("shell"), None, 24, 80, None)
             .await?;
         self.set_state(&rec, PocketState::Running)?;
@@ -1756,8 +1757,12 @@ impl Daemon {
         Ok((session, live.vm.vsock_uds.clone(), token))
     }
 
-    pub async fn boot_builder(self: &Arc<Self>, rec: &PocketRecord, image: &Path) -> R<Arc<Live>> {
-        self.boot(rec, image, Launch::Cold).await
+    pub async fn boot_builder(
+        self: &Arc<Self>,
+        rec: &PocketRecord,
+        layers: &Layers,
+    ) -> R<Arc<Live>> {
+        self.boot(rec, layers, Launch::Cold).await
     }
 
     pub async fn stop_builder(&self, live: &Live) {

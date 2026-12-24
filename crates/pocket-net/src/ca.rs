@@ -153,23 +153,8 @@ impl Ca {
         if let Some(c) = self.leaves.lock().unwrap().get(host) {
             return Ok(c.clone());
         }
-        let mut params = match host.parse::<std::net::IpAddr>() {
-            Ok(ip) => {
-                let mut p = CertificateParams::new(Vec::<String>::new()).map_err(other)?;
-                p.subject_alt_names.push(rcgen::SanType::IpAddress(ip));
-                p
-            }
-            Err(_) => CertificateParams::new(vec![host.to_string()]).map_err(other)?,
-        };
-        let mut dn = DistinguishedName::new();
-        dn.push(DnType::CommonName, host);
-        params.distinguished_name = dn;
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        validity!(params, -1, 365);
-        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(other)?;
-        let cert = params.signed_by(&key, &self.issuer).map_err(other)?;
-        let chain = vec![cert.der().clone(), self.cert_der.clone()];
+        let (cert, key) = self.leaf(host)?;
+        let chain = vec![cert, self.cert_der.clone()];
         let pk = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
         let mut cfg = ServerConfig::builder_with_provider(crate::tls::provider())
             .with_safe_default_protocol_versions()
@@ -184,6 +169,28 @@ impl Ca {
             .unwrap()
             .insert(host.to_string(), cfg.clone());
         Ok(cfg)
+    }
+
+    fn leaf(&self, host: &str) -> io::Result<(CertificateDer<'static>, KeyPair)> {
+        let mut params = match host.parse::<std::net::IpAddr>() {
+            Ok(ip) => {
+                let mut p = CertificateParams::new(Vec::<String>::new()).map_err(other)?;
+                p.subject_alt_names.push(rcgen::SanType::IpAddress(ip));
+                p
+            }
+            Err(_) => CertificateParams::new(vec![host.to_string()]).map_err(other)?,
+        };
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, host);
+        params.distinguished_name = dn;
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        // Python 3.13+ verifies strictly (RFC 5280) and refuses a leaf without it.
+        params.use_authority_key_identifier_extension = true;
+        validity!(params, -1, 365);
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(other)?;
+        let cert = params.signed_by(&key, &self.issuer).map_err(other)?;
+        Ok((cert.der().clone(), key))
     }
 }
 
@@ -220,6 +227,13 @@ mod tests {
         let b = Ca::load_or_create(&d).unwrap();
         assert_eq!(a.cert_pem(), b.cert_pem());
         b.server_config("api.example.com").unwrap();
+        // Strict verifiers need the leaf to name the CA's key, also after a reload.
+        let ski = [0x55, 0x1d, 0x0e, 0x04, 0x16, 0x04, 0x14];
+        let der = &a.cert_der;
+        let at = der.windows(7).position(|w| w == ski).unwrap() + 7;
+        let (leaf, _) = b.leaf("api.example.com").unwrap();
+        assert!(leaf.windows(3).any(|w| w == [0x55, 0x1d, 0x23]));
+        assert!(leaf.windows(20).any(|w| w == &der[at..at + 20]));
         fs::set_permissions(d.join("ca.key"), fs::Permissions::from_mode(0o644)).unwrap();
         assert!(Ca::load_or_create(&d).is_err());
         let _ = fs::remove_dir_all(&d);

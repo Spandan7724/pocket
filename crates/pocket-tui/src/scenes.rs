@@ -20,6 +20,8 @@ pub const SCENES: &[&str] = &[
 
 fn info(name: &str, state: PocketState, repo: bool) -> PocketInfo {
     PocketInfo {
+        kind: Default::default(),
+        tools_digest: None,
         id: format!("{name}-id"),
         name: name.into(),
         state,

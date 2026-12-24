@@ -1,0 +1,265 @@
+//! The tools layer (V3, V24): what the user chose in `setup`, installed once in a builder VM
+//! as that user and stored as a read-only layer every VM of theirs shares.
+
+use std::sync::Arc;
+
+use pocket_proto::guest::Account;
+use pocket_proto::rpc::ErrorCode;
+
+use crate::daemon::{Daemon, R, err};
+use crate::presets::{self, Image, Layers, Recipe, Step};
+
+/// Bump to rebuild every tools layer.
+const FORMAT: &str = "1";
+/// Name of tools images in file names and the images table.
+pub const NAME: &str = "tools";
+
+struct Agent {
+    name: &'static str,
+    label: &'static str,
+    /// Runs as the VM user with `$VERSION` set (`latest` unless pinned).
+    install: &'static str,
+}
+
+const AGENTS: &[Agent] = &[
+    Agent {
+        name: "mu",
+        label: "mu",
+        install: "npm_i bun\nnpm_i --ignore-scripts \"@mu-agent/mu@$VERSION\"\nmu --version",
+    },
+    Agent {
+        name: "claude",
+        label: "Claude Code",
+        install: "curl -fsSL https://claude.ai/install.sh | bash -s -- \"$VERSION\"\nclaude --version",
+    },
+    Agent {
+        name: "codex",
+        label: "Codex",
+        install: "npm_i \"@openai/codex@$VERSION\"\ncodex --version",
+    },
+    Agent {
+        name: "opencode",
+        label: "OpenCode",
+        install: "npm_i \"opencode-ai@$VERSION\"\nopencode --version",
+    },
+    Agent {
+        name: "pi",
+        label: "Pi",
+        install: "npm_i --ignore-scripts \"@earendil-works/pi-coding-agent@$VERSION\"\npi --version",
+    },
+];
+
+const NPM: &str = include_str!("../../../guest/tools/npm.sh");
+
+const CLEANUP: &str = "rm -rf ~/.npm ~/.cache ~/.claude/downloads ~/.codex/tmp";
+
+/// Left out: what belongs to one VM (names, ids, DNS), mount points and caches.
+const EXPORT: &str = "cd /run/pocket/disk/root/upper && tar --numeric-owner --xattrs \
+    '--xattrs-include=*' --xattrs-exclude=trusted.overlay.origin \
+    --xattrs-exclude=trusted.overlay.impure --xattrs-exclude=trusted.overlay.uuid --acls \
+    --warning=no-file-changed --anchored \
+    --exclude=./etc/hostname --exclude=./etc/hosts --exclude=./etc/machine-id \
+    --exclude=./etc/resolv.conf --exclude=./run --exclude=./tmp --exclude=./proc \
+    --exclude=./sys --exclude=./dev --exclude=./work \
+    --exclude=./root/.npm --exclude=./root/.cache --exclude=./var/lib/apt/lists \
+    --exclude=./var/cache/apt/archives -cf - . ; [ $? -le 1 ]";
+
+/// What goes into the layer.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Choice {
+    /// `name` or `name@version`.
+    pub agents: Vec<String>,
+}
+
+impl Choice {
+    pub fn is_empty(&self) -> bool {
+        self.agents.is_empty()
+    }
+
+    fn agents(&self) -> R<Vec<(&'static Agent, &str)>> {
+        let mut out: Vec<(&'static Agent, &str)> = vec![];
+        for a in &self.agents {
+            let (name, version) = a.split_once('@').unwrap_or((a, "latest"));
+            let agent = AGENTS.iter().find(|x| x.name == name).ok_or_else(|| {
+                err(ErrorCode::BadRequest, format!("unknown agent {name:?}")).hint(format!(
+                    "available: {}",
+                    AGENTS.iter().map(|a| a.name).collect::<Vec<_>>().join(", ")
+                ))
+            })?;
+            let ok = !version.is_empty()
+                && version.len() <= 64
+                && version
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b));
+            if !ok {
+                return Err(err(
+                    ErrorCode::BadRequest,
+                    format!("invalid version in {a:?}"),
+                ));
+            }
+            if !out.iter().any(|(x, _)| x.name == name) {
+                out.push((agent, version));
+            }
+        }
+        // The order they were ticked in must not make a new layer.
+        out.sort_by_key(|(a, _)| a.name);
+        Ok(out)
+    }
+
+    /// The layer's key: its content on `base` for `account`. The shell is left out: it is
+    /// set at every boot, so changing it needs no new layer.
+    fn key(&self, base: &str, account: &Account) -> R<String> {
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        for part in [
+            FORMAT,
+            base,
+            &format!(
+                "{}:{}:{}:{}",
+                account.name, account.uid, account.gid, account.home
+            ),
+            NPM,
+            CLEANUP,
+            EXPORT,
+        ] {
+            h.update(part.as_bytes());
+            h.update(b"\0");
+        }
+        for (a, version) in self.agents()? {
+            h.update(format!("{}\0{version}\0{}\0", a.name, a.install).as_bytes());
+        }
+        Ok(pocket_image::oci::hex(&h.finalize()))
+    }
+}
+
+/// The digest of the layer new VMs get, `None` when nothing was chosen.
+pub fn current_digest() -> Option<String> {
+    let choice = crate::config::tools_choice();
+    if choice.is_empty() {
+        return None;
+    }
+    let base = presets::current_digest(presets::BASE)?;
+    let key = choice.key(&base, &crate::account::host()?).ok()?;
+    Some(format!("sha256:{key}"))
+}
+
+/// The layer for the current choice on `base`, built now if it is missing.
+pub async fn ensure(
+    d: &Arc<Daemon>,
+    base: &Image,
+    progress: &(dyn Fn(&str) + Send + Sync),
+) -> R<Option<Image>> {
+    let choice = crate::config::tools_choice();
+    if choice.is_empty() {
+        return Ok(None);
+    }
+    let Some(account) = crate::account::host() else {
+        tracing::warn!("no usable host account: VMs run without the chosen tools");
+        return Ok(None);
+    };
+    let agents = choice.agents()?;
+    let key = choice.key(&base.digest, &account)?;
+    let digest = format!("sha256:{key}");
+    if let Some(i) = presets::find_version(d, NAME, &digest)? {
+        return Ok(Some(i));
+    }
+    let _one = d.builds.lock().await;
+    if let Some(i) = presets::find_version(d, NAME, &digest)? {
+        return Ok(Some(i));
+    }
+    let scripts: Vec<(String, String, &str)> = agents
+        .iter()
+        .map(|(a, version)| {
+            (
+                format!("installing {}", a.label),
+                format!("{NPM}\n{}", a.install),
+                *version,
+            )
+        })
+        .collect();
+    let mut steps: Vec<Step> = scripts
+        .iter()
+        .map(|(what, script, version)| Step {
+            what,
+            script,
+            env: vec![("VERSION".into(), version.to_string())],
+            as_user: true,
+        })
+        .collect();
+    steps.push(Step {
+        what: "cleaning up",
+        script: CLEANUP,
+        env: vec![],
+        as_user: true,
+    });
+    let layers = Layers {
+        base: base.clone(),
+        tools: None,
+    };
+    let image = presets::build_into_store(
+        d,
+        NAME,
+        &key,
+        Recipe {
+            layers: &layers,
+            account: Some(account),
+            steps,
+            export: EXPORT,
+        },
+        progress,
+    )
+    .await?;
+    Ok(Some(image))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn choice(a: &[&str]) -> Choice {
+        Choice {
+            agents: a.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn sam() -> Account {
+        Account {
+            name: "sam".into(),
+            uid: 1000,
+            gid: 1000,
+            home: "/home/sam".into(),
+            shell: "bash".into(),
+        }
+    }
+
+    #[test]
+    fn the_key_covers_what_changes_the_content() {
+        let k = |c: &Choice, base: &str, a: &Account| c.key(base, a).unwrap();
+        let c = choice(&["mu", "pi"]);
+        let first = k(&c, "b1", &sam());
+        assert_eq!(first, k(&choice(&["pi", "mu", "mu"]), "b1", &sam()));
+        assert_ne!(first, k(&c, "b2", &sam()), "base");
+        assert_ne!(first, k(&choice(&["mu"]), "b1", &sam()), "agents");
+        assert_ne!(first, k(&choice(&["mu@0.5.2", "pi"]), "b1", &sam()));
+        let mut other = sam();
+        other.uid = 1001;
+        assert_ne!(first, k(&c, "b1", &other), "account");
+        let mut fish = sam();
+        fish.shell = "fish".into();
+        assert_eq!(first, k(&c, "b1", &fish), "the shell needs no new layer");
+    }
+
+    #[test]
+    fn versions_cannot_carry_shell_or_npm_syntax() {
+        for bad in [
+            "nope",
+            "mu@",
+            "mu@1 2",
+            "mu@$(id)",
+            "mu@../x",
+            "mu@npm:evil",
+        ] {
+            assert!(choice(&[bad]).key("b", &sam()).is_err(), "{bad}");
+        }
+    }
+}

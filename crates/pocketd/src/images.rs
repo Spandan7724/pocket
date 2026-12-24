@@ -1,12 +1,11 @@
-//! Built preset image versions and their removal (D29). A new build gets a new file; older
-//! versions stay only while something needs that exact image: a pocket whose VM state refers
-//! to it (running, paused, hibernated) or a saved template. Stopped pockets boot whatever
-//! version is current, so they hold nothing.
+//! Built image versions (base and tools layers) and their removal (D29, V24). A new build
+//! gets a new file; older versions stay while a pocket was made on them, in whatever state
+//! it is, or a saved template needs them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use pocket_proto::rpc::{GcReport, ImageInfo, PocketState};
+use pocket_proto::rpc::{GcReport, ImageInfo, PocketKind};
 use pocket_store::{PocketRecord, TemplateRecord};
 
 use crate::daemon::{Daemon, R};
@@ -89,28 +88,78 @@ fn scan(d: &Daemon) -> R<Vec<Version>> {
 }
 
 /// Versions something still needs, with who needs them.
-fn pins(pockets: &[PocketRecord], templates: &[TemplateRecord]) -> BTreeMap<String, Vec<String>> {
+///
+/// `versions` are those on disk and `newest_v1` the one a pocket from before v2 falls back
+/// to when its own is already gone (`presets::layers_of`).
+fn pins(
+    pockets: &[PocketRecord],
+    templates: &[TemplateRecord],
+    versions: &[Version],
+    newest_v1: Option<&str>,
+) -> BTreeMap<String, Vec<String>> {
     let mut m: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut pin = |digest: &str, who: String| {
+        m.entry(presets::version(digest).into())
+            .or_default()
+            .push(who)
+    };
     for p in pockets {
-        if p.info.state != PocketState::Stopped {
-            m.entry(presets::version(&p.info.image_digest).into())
-                .or_default()
-                .push(format!("pocket {}", p.info.name));
+        let who = format!("pocket {}", p.info.name);
+        let own = presets::version(&p.info.image_digest);
+        let base = match newest_v1 {
+            Some(v1)
+                if p.info.kind == PocketKind::Legacy
+                    && !versions.iter().any(|v| v.version == own) =>
+            {
+                v1
+            }
+            _ => &p.info.image_digest,
+        };
+        pin(base, who.clone());
+        if let Some(t) = &p.info.tools_digest {
+            pin(t, who);
         }
     }
     for t in templates.iter().filter(|t| t.kind == "saved") {
-        m.entry(presets::version(&t.image_digest).into())
-            .or_default()
-            .push(format!(
-                "template {}",
-                t.name.clone().unwrap_or_else(|| t.key.clone())
-            ));
+        let who = format!(
+            "template {}",
+            t.name.clone().unwrap_or_else(|| t.key.clone())
+        );
+        if let Some(tools) = tools_of(t) {
+            pin(&tools, who.clone());
+        }
+        pin(&t.image_digest, who);
     }
     m
 }
 
+fn tools_of(t: &TemplateRecord) -> Option<String> {
+    serde_json::from_str::<crate::templates::TemplateMeta>(&t.meta_json)
+        .ok()?
+        .tools_digest
+}
+
+fn current_pins(
+    d: &Daemon,
+    versions: &[Version],
+    templates: &[TemplateRecord],
+) -> R<BTreeMap<String, Vec<String>>> {
+    let v1 = presets::newest_v1(d)?.map(|i| i.digest);
+    Ok(pins(
+        &d.db(|s| s.pockets())?,
+        templates,
+        versions,
+        v1.as_deref(),
+    ))
+}
+
 fn is_current(v: &Version) -> bool {
-    presets::current_digest(&v.preset).is_some_and(|c| presets::version(&c) == v.version)
+    let current = if v.preset == crate::tools::NAME {
+        crate::tools::current_digest()
+    } else {
+        presets::current_digest(&v.preset)
+    };
+    current.is_some_and(|c| presets::version(&c) == v.version)
 }
 
 /// What a collection removes. Shared-cache versions only go when asked for (`pocket gc`):
@@ -142,14 +191,14 @@ fn info(v: &Version, pins: &BTreeMap<String, Vec<String>>) -> ImageInfo {
 
 pub fn list(d: &Daemon) -> R<Vec<ImageInfo>> {
     let versions = scan(d)?;
-    let pins = pins(&d.db(|s| s.pockets())?, &d.db(|s| s.templates())?);
+    let pins = current_pins(d, &versions, &d.db(|s| s.templates())?)?;
     Ok(versions.iter().map(|v| info(v, &pins)).collect())
 }
 
 pub fn gc(d: &Daemon, dry_run: bool, include_shared: bool, only: Option<&[String]>) -> R<GcReport> {
     let versions = scan(d)?;
     let templates = d.db(|s| s.templates())?;
-    let pins = pins(&d.db(|s| s.pockets())?, &templates);
+    let pins = current_pins(d, &versions, &templates)?;
     let mut report = GcReport {
         dry_run,
         removed: vec![],
@@ -189,10 +238,11 @@ pub fn gc(d: &Daemon, dry_run: bool, include_shared: bool, only: Option<&[String
         }
     }
     // Base and project templates are caches keyed by the image; without it they are dead.
-    for t in templates
-        .iter()
-        .filter(|t| t.kind != "saved" && gone.contains(presets::version(&t.image_digest)))
-    {
+    for t in templates.iter().filter(|t| {
+        t.kind != "saved"
+            && (gone.contains(presets::version(&t.image_digest))
+                || tools_of(t).is_some_and(|t| gone.contains(presets::version(&t))))
+    }) {
         if !dry_run {
             let _ = std::fs::remove_dir_all(crate::templates::dir(d, &t.key));
             let _ = d.db(|s| s.delete_template(&t.key));
@@ -226,7 +276,7 @@ pub fn spawn_auto(d: &std::sync::Arc<Daemon>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pocket_proto::rpc::PocketInfo;
+    use pocket_proto::rpc::{PocketInfo, PocketState};
 
     fn ver(preset: &str, version: &str, shared: bool) -> Version {
         Version {
@@ -244,9 +294,11 @@ mod tests {
             info: PocketInfo {
                 id: name.into(),
                 name: name.into(),
+                kind: PocketKind::Folder,
                 state,
                 preset: "base".into(),
                 image_digest: digest.into(),
+                tools_digest: None,
                 repo_path: None,
                 base_ref: None,
                 branch: None,
@@ -308,6 +360,7 @@ mod tests {
             ver("base", "4444444444444444", false),
             ver("base", "5555555555555555", true),
             ver("claude", "6666666666666666", false),
+            ver("base", "7777777777777777", false),
         ];
         let pockets = vec![
             pocket(
@@ -320,12 +373,13 @@ mod tests {
         ];
         let templates = vec![
             template("saved", Some("mine"), "sha256:3333333333333333dddd"),
-            template("base", None, "sha256:4444444444444444eeee"),
+            template("base", None, "sha256:7777777777777777eeee"),
         ];
-        let pins = pins(&pockets, &templates);
+        let pins = pins(&pockets, &templates, &versions, None);
         assert_eq!(pins["1111111111111111"], vec!["pocket hib"]);
         assert_eq!(pins["3333333333333333"], vec!["template mine"]);
-        assert!(!pins.contains_key("4444444444444444"));
+        // V24: a stopped pocket boots its own version again, so it needs it too.
+        assert_eq!(pins["4444444444444444"], vec!["pocket off"]);
 
         let gone = |include_shared| {
             plan(&versions, &pins, include_shared)
@@ -333,12 +387,59 @@ mod tests {
                 .map(|v| v.version.clone())
                 .collect::<Vec<_>>()
         };
-        // A stopped pocket boots the current version, a base template is a cache, and a
-        // preset this build no longer has (claude, before D19) has no current version.
-        assert_eq!(gone(false), vec!["4444444444444444", "6666666666666666"]);
+        // A base template is only a cache, and a preset this build no longer has (claude,
+        // before D19) has no current version.
+        assert_eq!(gone(false), vec!["6666666666666666", "7777777777777777"]);
         assert_eq!(
             gone(true),
-            vec!["4444444444444444", "5555555555555555", "6666666666666666"]
+            vec!["5555555555555555", "6666666666666666", "7777777777777777"]
         );
+    }
+
+    #[test]
+    fn tools_layers_stay_while_a_pocket_or_template_uses_them() {
+        let versions = vec![
+            ver("tools", "1111111111111111", false),
+            ver("tools", "2222222222222222", false),
+            ver("tools", "3333333333333333", false),
+        ];
+        let mut p = pocket("app", PocketState::Stopped, "sha256:aaaaaaaaaaaaaaaa");
+        p.info.tools_digest = Some("sha256:1111111111111111aa".into());
+        let mut t = template("saved", Some("mine"), "sha256:aaaaaaaaaaaaaaaa");
+        t.meta_json = serde_json::json!({
+            "key": "k", "kind": "saved", "preset": "base", "image_digest": "sha256:aa",
+            "tools_digest": "sha256:2222222222222222bb",
+            "shape": { "vcpus": 1, "memory_mib": 1, "disk_bytes": 1 },
+            "fingerprint": { "cpu_model": "", "cpu_flags_hash": "", "host_kernel": "",
+                             "vmm_version": "" },
+            "backend": "", "vsock_cid": 3, "built_at": 0
+        })
+        .to_string();
+        let pins = pins(&[p], &[t], &versions, None);
+        let gone: Vec<_> = plan(&versions, &pins, true)
+            .iter()
+            .map(|v| v.version.as_str())
+            .collect();
+        assert_eq!(gone, vec!["3333333333333333"]);
+    }
+
+    #[test]
+    fn a_pocket_from_before_v2_keeps_the_image_it_will_boot() {
+        let versions = vec![
+            ver("base", "1111111111111111", false),
+            ver("base", "2222222222222222", false),
+        ];
+        let mut own = pocket("own", PocketState::Stopped, "sha256:1111111111111111aa");
+        own.info.kind = PocketKind::Legacy;
+        let mut lost = pocket("lost", PocketState::Stopped, "sha256:9999999999999999aa");
+        lost.info.kind = PocketKind::Legacy;
+        let p = pins(
+            &[own, lost],
+            &[],
+            &versions,
+            Some("sha256:2222222222222222bb"),
+        );
+        assert_eq!(p["1111111111111111"], vec!["pocket own"]);
+        assert_eq!(p["2222222222222222"], vec!["pocket lost"]);
     }
 }

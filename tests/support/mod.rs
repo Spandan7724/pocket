@@ -9,6 +9,7 @@ pub mod fake;
 pub mod guest;
 pub mod pty;
 pub mod registry;
+pub mod tar;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -102,6 +103,8 @@ pub struct VmOpts {
     /// Root is always the system image; the base image goes on pmem unless `base_blk`.
     pub base_blk: bool,
     pub pocket_disk: Option<PathBuf>,
+    /// Second read-only layer, on pmem after the base.
+    pub tools: Option<PathBuf>,
     pub extra_cmdline: String,
     pub serial: bool,
 }
@@ -113,6 +116,7 @@ impl Default for VmOpts {
             vcpus: 2,
             base_blk: false,
             pocket_disk: None,
+            tools: None,
             extra_cmdline: String::new(),
             serial: true,
         }
@@ -153,6 +157,10 @@ impl TestVm {
                 read_only: false,
             });
             cmdline.push_str(&format!(" pocket.disk={dev}"));
+        }
+        if let Some(t) = &o.tools {
+            cmdline.push_str(&format!(" pocket.tools=/dev/pmem{}", pmem.len()));
+            pmem.push(t.clone());
         }
         if o.serial {
             cmdline.push_str(" loglevel=7");

@@ -182,6 +182,17 @@ pub fn accept(listener: &File) -> io::Result<File> {
     }
 }
 
+/// Whether a write to `fd` would go through right now.
+pub fn writable(fd: RawFd) -> bool {
+    let mut p = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd, no waiting.
+    unsafe { libc::poll(&mut p, 1, 0) == 1 && p.revents & libc::POLLOUT != 0 }
+}
+
 pub fn shutdown_write(f: &File) {
     // SAFETY: shutdown on an open socket.
     unsafe { libc::shutdown(f.as_raw_fd(), libc::SHUT_WR) };

@@ -63,7 +63,10 @@ fn sealed_guest_refuses_everything_until_the_restore_hook() {
     );
     let u = &vm.vsock_uds;
     let mut ctl = Control::connect(u, Duration::from_secs(10));
-    assert_eq!(ctl.request(HostReq::Seal), Ok(Reply::Done));
+    assert_eq!(
+        ctl.request(HostReq::Seal { account: None }),
+        Ok(Reply::Done)
+    );
     let refused = [
         HostReq::SessionCreate {
             name: "s".into(),
@@ -92,6 +95,7 @@ fn sealed_guest_refuses_everything_until_the_restore_hook() {
             proxy_port: 0,
             machine_id: "0".repeat(32),
             net_mode: pocket_proto::guest::NetMode::Proxy,
+            account: None,
         },
     ];
     for req in refused {

@@ -496,6 +496,7 @@ fn glyph(state: &str) -> &'static str {
 /// A `NewPocket` with every option at its default (scripts, bench, dashboard).
 fn default_new(name: Option<String>, preset: Option<String>, repo: Option<PathBuf>) -> NewPocket {
     NewPocket {
+        kind: Default::default(),
         name,
         preset,
         repo,
@@ -878,6 +879,7 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
                 repo_root(&cwd).map(|r| r.canonicalize().unwrap_or(r))
             };
             let req = NewPocket {
+                kind: Default::default(),
                 name,
                 preset,
                 repo,
