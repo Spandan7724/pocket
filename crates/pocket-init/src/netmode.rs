@@ -49,6 +49,16 @@ fn tun() -> io::Result<()> {
     Ok(())
 }
 
+/// Many images have a link here, to a file of a service that does not run.
+fn resolv_conf(text: &str) -> io::Result<()> {
+    const PATH: &str = "/etc/resolv.conf";
+    std::fs::create_dir_all("/etc")?;
+    if std::fs::symlink_metadata(PATH).is_ok_and(|m| m.is_symlink()) {
+        std::fs::remove_file(PATH)?;
+    }
+    std::fs::write(PATH, text)
+}
+
 static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
 pub fn start_transparent() -> io::Result<()> {
@@ -58,10 +68,7 @@ pub fn start_transparent() -> io::Result<()> {
     tun()?;
     netlink::configure(TUN, Ipv4Addr::new(10, 77, 0, 2), 24, None)?;
     netlink::redirect_output(TUN, TRANSPARENT_PORT, 53)?;
-    std::fs::write(
-        "/etc/resolv.conf",
-        "nameserver 127.0.0.1\noptions ndots:0 attempts:2\n",
-    )?;
+    resolv_conf("nameserver 127.0.0.1\noptions ndots:0 attempts:2\n")?;
     let tcp = TcpListener::bind((Ipv4Addr::UNSPECIFIED, TRANSPARENT_PORT))?;
     std::thread::spawn(move || {
         for c in tcp.incoming().flatten() {
@@ -85,7 +92,7 @@ pub fn start_full() -> io::Result<()> {
     }
     let (addr, via) = (Ipv4Addr::new(10, 0, 2, 15), Ipv4Addr::new(10, 0, 2, 2));
     netlink::configure("eth0", addr, 24, Some(via))?;
-    std::fs::write("/etc/resolv.conf", "nameserver 10.0.2.3\n")?;
+    resolv_conf("nameserver 10.0.2.3\n")?;
     log!("full networking on eth0 (passt): not filtered by the pocket proxy");
     Ok(())
 }

@@ -150,11 +150,12 @@ pub fn proxy_ctx(
 }
 
 /// Whether `ip` is this machine or in its home network. Private ranges are refused anyway, but
-/// a server's own address, and every IPv6 address at home, can be public.
+/// a server's own address, every IPv6 address at home and an office network can be public.
 fn this_machine(ip: IpAddr) -> Option<&'static str> {
     interfaces()
         .into_iter()
         .find_map(|(own, bits)| near(ip, own, bits))
+        .or_else(|| crate::routes::own_network(ip))
 }
 
 fn near(ip: IpAddr, own: IpAddr, bits: u32) -> Option<&'static str> {
@@ -165,6 +166,10 @@ fn near(ip: IpAddr, own: IpAddr, bits: u32) -> Option<&'static str> {
         (IpAddr::V6(a), IpAddr::V6(b)) if bits > 0 => {
             let shift = 128 - bits.min(128);
             (u128::from(a) >> shift == u128::from(b) >> shift).then_some("in your own network")
+        }
+        (IpAddr::V4(a), IpAddr::V4(b)) if bits > 0 => {
+            let shift = 32 - bits.min(32);
+            (u32::from(a) >> shift == u32::from(b) >> shift).then_some("in your own network")
         }
         _ => None,
     }
@@ -342,7 +347,7 @@ mod tests {
         assert!(v6("2a02:1234:5:6::10") && v6("2a02:1234:5:6:ffff::1"));
         assert!(!v6("2a02:1234:5:7::1") && !v6("93.184.215.14"));
         let v4 = |a: &str| near(ip(a), ip("93.184.215.14"), 24).is_some();
-        assert!(v4("93.184.215.14") && !v4("93.184.215.15"));
+        assert!(v4("93.184.215.14") && v4("93.184.215.15") && !v4("93.184.216.1"));
         assert!(near(ip("2a00::1"), ip("2a02::1"), 0).is_none());
     }
 }

@@ -615,6 +615,33 @@ async fn a_connection_without_a_word_does_not_stay_open() {
     let mut b = [0u8; 256];
     assert!(client.read(&mut b).await.unwrap() > 0);
     tokio::time::pause();
+    let start = tokio::time::Instant::now();
     let hour = std::time::Duration::from_secs(3600);
     tokio::time::timeout(hour, task).await.unwrap().unwrap();
+    assert!(start.elapsed().as_secs() >= 300);
+}
+
+/// A port check: connects, says nothing, hangs up. The server never notices.
+#[tokio::test]
+async fn a_client_that_left_without_a_word_is_let_go_soon() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let to = l.local_addr().unwrap();
+    let held = tokio::spawn(async move { (l.accept().await.unwrap(), l) });
+    let mut h = harness(Policy::profile("open").unwrap()).await;
+    let seen = Mutex::new(vec![]);
+    Arc::get_mut(&mut h.ctx).unwrap().connector = Arc::new(Redirect { to, seen });
+    let (mut client, server) = duplex(1 << 16);
+    let task = tokio::spawn(serve(server, h.ctx.clone()));
+    client
+        .write_all(b"CONNECT allowed.test:9000 HTTP/1.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut b = [0u8; 256];
+    assert!(client.read(&mut b).await.unwrap() > 0);
+    let _held = held.await.unwrap();
+    drop(client);
+    tokio::time::pause();
+    let soon = std::time::Duration::from_secs(15);
+    tokio::time::timeout(soon, task).await.unwrap().unwrap();
+    assert_eq!(h.log.lock().unwrap().last().unwrap().reason, "allowed");
 }

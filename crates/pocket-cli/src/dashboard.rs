@@ -69,14 +69,14 @@ fn load_prefs() -> Option<NewSpec> {
         preset: v["preset"].as_str()?.to_string(),
         cpus: v["cpus"].as_u64().map(|c| c as u8),
         memory: v["memory"].as_str().map(String::from),
-        net: v["net"].as_str().unwrap_or("open").to_string(),
+        net: pocket_tui::app::AUTO.into(),
         agent: v["agent"].as_str().map(String::from),
     })
 }
 
 fn save_prefs(p: &NewSpec) {
     let v = serde_json::json!({
-        "preset": p.preset, "cpus": p.cpus, "memory": p.memory, "net": p.net, "agent": p.agent,
+        "preset": p.preset, "cpus": p.cpus, "memory": p.memory, "agent": p.agent,
     });
     let path = prefs_path();
     if let Some(d) = path.parent() {
@@ -554,12 +554,20 @@ fn new_request(spec: NewSpec) -> Result<NewPocket> {
     let mut req = crate::default_new(spec.name, Some(spec.preset), repo);
     req.cpus = spec.cpus;
     req.memory_mib = memory_mib;
-    req.net_profile = Some(spec.net);
+    let full = Some("full".to_string());
+    req.net_profile = (spec.net != pocket_tui::app::AUTO).then_some(spec.net);
+    let asked_for_full = req.net_profile == full;
     req.command = command;
     if let Some(r) = req.repo.clone()
         && let Some((_, p)) = crate::project::load(&r)?
     {
         crate::project::apply(&p, &r, &mut req, false)?;
+    }
+    if !asked_for_full && [&req.net_mode, &req.net_profile].contains(&&full) {
+        return Err(CliError::usage(
+            "pocket.toml asks for the full network, which is NOT filtered and reaches your home network",
+        )
+        .hint("pick a network in the form: `full` to allow it, or another one"));
     }
     Ok(req)
 }
@@ -605,5 +613,36 @@ pub fn run() -> Result<u8> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_form_follows_the_projects_network() {
+        let dir = std::env::temp_dir().join(format!("pocket-form-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ask = |file: &str, net: &str| {
+            std::fs::write(dir.join("pocket.toml"), format!("version = 1\n{file}")).unwrap();
+            new_request(NewSpec {
+                repo: Some(dir.to_string_lossy().into_owned()),
+                preset: "base".into(),
+                net: net.into(),
+                ..Default::default()
+            })
+            .map(|r| r.net_profile)
+            .map_err(|e| e.message)
+        };
+        let strict = "[network]\nprofile = \"strict\"\n";
+        assert_eq!(ask(strict, "auto"), Ok(Some("strict".into())));
+        assert_eq!(ask(strict, "open"), Ok(Some("open".into())));
+        assert_eq!(ask("", "auto"), Ok(None));
+        let full = "[network]\nprofile = \"full\"\n";
+        assert!(ask(full, "auto").unwrap_err().contains("NOT filtered"));
+        assert_eq!(ask(full, "dev"), Ok(Some("dev".into())));
+        assert_eq!(ask(full, "full"), Ok(Some("full".into())));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

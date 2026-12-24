@@ -37,14 +37,28 @@ pub fn image(dir: &Path, files: &[(&str, &str)]) -> Content {
         .output()
         .unwrap();
     assert!(tar.status.success());
-    let layer = tar.stdout;
-    let config = br#"{"config":{"Env":["GREETING=hello"],"WorkingDir":"/srv"}}"#.to_vec();
+    let config = r#"{"config":{"Env":["GREETING=hello"],"WorkingDir":"/srv"}}"#;
+    layered(vec![tar.stdout], config)
+}
+
+/// An image of gzipped tar archives, the lowest first.
+pub fn layered(layers: Vec<Vec<u8>>, config: &str) -> Content {
+    let config = config.as_bytes().to_vec();
+    let list: Vec<String> = layers
+        .iter()
+        .map(|l| {
+            format!(
+                r#"{{"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip","digest":"{}","size":{}}}"#,
+                digest(l),
+                l.len()
+            )
+        })
+        .collect();
     let manifest = format!(
-        r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"{}","size":{}}},"layers":[{{"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip","digest":"{}","size":{}}}]}}"#,
+        r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"{}","size":{}}},"layers":[{}]}}"#,
         digest(&config),
         config.len(),
-        digest(&layer),
-        layer.len()
+        list.join(",")
     )
     .into_bytes();
     let index = format!(
@@ -55,8 +69,9 @@ pub fn image(dir: &Path, files: &[(&str, &str)]) -> Content {
     )
     .into_bytes();
     let (i, m) = (digest(&index), digest(&manifest));
-    let objects = [config, layer, manifest, index]
+    let objects = [config, manifest, index]
         .into_iter()
+        .chain(layers)
         .map(|b| (digest(&b), b))
         .collect();
     Content {

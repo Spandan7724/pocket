@@ -381,7 +381,12 @@ pub async fn pull(
                 size_bytes,
             })
         })?;
-        return Ok(img);
+        return held(d, img.path, &img.digest).ok_or_else(|| {
+            err(
+                ErrorCode::Image,
+                format!("{r} was removed just now; try again"),
+            )
+        });
     }
     if let Ok(img) = resolve(d, name) {
         progress(&format!("{name} is up to date"));

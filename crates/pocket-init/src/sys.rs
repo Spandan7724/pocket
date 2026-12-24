@@ -193,6 +193,11 @@ pub fn writable(fd: RawFd) -> bool {
     unsafe { libc::poll(&mut p, 1, 0) == 1 && p.revents & libc::POLLOUT != 0 }
 }
 
+pub fn shutdown_both(f: &File) {
+    // SAFETY: shutdown on an open socket.
+    unsafe { libc::shutdown(f.as_raw_fd(), libc::SHUT_RDWR) };
+}
+
 pub fn shutdown_write(f: &File) {
     // SAFETY: shutdown on an open socket.
     unsafe { libc::shutdown(f.as_raw_fd(), libc::SHUT_WR) };

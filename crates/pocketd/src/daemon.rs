@@ -581,10 +581,14 @@ impl Daemon {
             req.net_profile = None;
             req.net_mode = Some("full".into());
         }
-        let profile = req
-            .net_profile
-            .clone()
-            .unwrap_or_else(|| DEFAULT_PROFILE.into());
+        let profile = req.net_profile.clone().unwrap_or_else(|| {
+            if req.allow.is_empty() {
+                return DEFAULT_PROFILE.into();
+            }
+            // A list of sites means nothing when every site is allowed.
+            progress("network: only the `dev` sites and those you allow; `--net open` for all");
+            "dev".into()
+        });
         net::policy_for(&profile, &req.allow)?;
         for d in &req.deny {
             pocket_net::policy::Rule::parse(d)
@@ -1120,6 +1124,16 @@ impl Daemon {
         if configure {
             let transparent = meta.net_mode.as_deref() == Some("transparent");
             let mut env = guest_env(transparent && rec.info.net_profile == DEFAULT_PROFILE);
+            let info = &rec.info;
+            let image_env = if info.preset.starts_with(presets::REGISTRY) {
+                let image = presets::resolve_version(self, &info.preset, &info.image_digest)?;
+                pocket_image::oci::image_env(&image.path)
+            } else {
+                vec![]
+            };
+            let image_path = image_env.iter().find(|(k, _)| k == "PATH");
+            let image_path = image_path.map(|(_, v)| v.clone());
+            env.splice(0..0, image_env);
             env.extend(provision::guest_env(&hooks));
             if meta.ssh_agent {
                 env.push(("SSH_AUTH_SOCK".into(), "/run/pocket/ssh-agent.sock".into()));
@@ -1154,6 +1168,9 @@ impl Daemon {
                 }
             };
             crate::share::mount_all(&guest, &meta.shares).await?;
+            if let Some(p) = image_path {
+                provision::login_path(&guest, &p).await?;
+            }
             provision::provision(self, &guest, rec, &mut meta, &hooks).await?;
             let mj = serde_json::to_string(&meta).unwrap();
             self.db(|s| {

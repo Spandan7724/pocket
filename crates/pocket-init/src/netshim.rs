@@ -4,7 +4,9 @@
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use pocket_proto::frame::send;
 use pocket_proto::guest::{PROXY_PORT, ProxyOpen};
@@ -41,28 +43,43 @@ fn forward(tcp: TcpStream) -> io::Result<()> {
     forward_with(tcp, ProxyOpen::HttpProxy)
 }
 
+/// How long a server may take to answer a client that closed its side without asking.
+const ANSWER_WAIT: Duration = Duration::from_secs(10);
+
 /// One TCP connection to the host proxy port, opened with `open`.
 pub fn forward_with(tcp: TcpStream, open: ProxyOpen) -> io::Result<()> {
     tcp.set_nodelay(true)?;
     let host = sys::vsock_connect(libc::VMADDR_CID_HOST, PROXY_PORT)?;
     send(&mut &host, &open).map_err(io::Error::other)?;
     let (tcp2, host2) = (tcp.try_clone()?, host.try_clone()?);
+    let answered = Arc::new(AtomicBool::new(false));
+    let seen = answered.clone();
     let up = std::thread::spawn(move || {
-        copy(&tcp2, &host2);
+        let asked = AtomicBool::new(false);
+        copy(&tcp2, &host2, &asked);
         sys::shutdown_write(&host2);
+        // The host does not see this end of a stream. A client that left without a word, such
+        // as a port check, would hold the connection open on both sides.
+        if !asked.load(Relaxed) {
+            std::thread::sleep(ANSWER_WAIT);
+            if !seen.load(Relaxed) {
+                sys::shutdown_both(&host2);
+            }
+        }
     });
-    copy(&host, &tcp);
+    copy(&host, &tcp, &answered);
     let _ = tcp.shutdown(std::net::Shutdown::Write);
     let _ = up.join();
     Ok(())
 }
 
-fn copy(mut from: impl Read, to: impl AsWrite) {
+fn copy(mut from: impl Read, to: impl AsWrite, any: &AtomicBool) {
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         match from.read(&mut buf) {
             Ok(0) | Err(_) => return,
             Ok(n) => {
+                any.store(true, Relaxed);
                 if to.write_all_to(&buf[..n]).is_err() {
                     return;
                 }

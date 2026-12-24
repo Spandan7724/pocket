@@ -113,6 +113,21 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE pockets ADD COLUMN tools_digest TEXT;
     UPDATE pockets SET preset = 'v1' WHERE preset = 'base';
     UPDATE images SET name = 'v1' WHERE name = 'base';",
+    // 5: two names in a registry can lead to the same image
+    "CREATE TABLE images_v5 (
+        name TEXT NOT NULL,
+        digest TEXT NOT NULL,
+        path TEXT NOT NULL,
+        source TEXT NOT NULL,
+        built_at INTEGER NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        PRIMARY KEY (name, digest)
+    );
+    INSERT INTO images_v5 (name, digest, path, source, built_at, size_bytes)
+        SELECT name, digest, path, source, built_at, size_bytes FROM images;
+    DROP TABLE images;
+    ALTER TABLE images_v5 RENAME TO images;
+    CREATE INDEX images_digest ON images(digest);",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -892,7 +907,14 @@ mod tests {
         };
         s.put_image(&newer).unwrap();
         assert_eq!(s.image("sha256:1").unwrap(), Some(img.clone()));
-        assert_eq!(s.images().unwrap(), vec![img, newer]);
+        assert_eq!(s.images().unwrap(), vec![img.clone(), newer.clone()]);
+        let alias = ImageRecord {
+            name: "z".into(),
+            ..newer.clone()
+        };
+        s.put_image(&alias).unwrap();
+        s.put_image(&alias).unwrap();
+        assert_eq!(s.images().unwrap(), vec![img, newer, alias]);
         s.delete_image("sha256:1").unwrap();
         assert_eq!(s.image("sha256:1").unwrap(), None);
         s.set_image_digest("id-a", "sha256:2").unwrap();

@@ -439,6 +439,8 @@ const LONG_LIVED: Duration = Duration::from_secs(10);
 /// A connection on which neither side has said anything is closed after this long: it would
 /// keep the VM from ever counting as idle.
 const SILENT: Duration = Duration::from_secs(300);
+/// How long a server may take to answer a client that closed its side without asking.
+const ANSWER_WAIT: Duration = Duration::from_secs(10);
 
 /// Runs `f`, and logs `entry` as still open if it takes long: seen while it lasts, not only
 /// once it ends.
@@ -570,9 +572,10 @@ where
         if n == 0 && by_guest {
             // The client may only be done sending: pass on what the server still says.
             let _ = up.shutdown().await;
-            while let Ok(Ok(n @ 1..)) =
-                tokio::time::timeout(SILENT, up.read(&mut from_server)).await
+            let mut wait = ANSWER_WAIT;
+            while let Ok(Ok(n @ 1..)) = tokio::time::timeout(wait, up.read(&mut from_server)).await
             {
+                wait = SILENT;
                 if guest.write_all(&from_server[..n]).await.is_err() {
                     break;
                 }

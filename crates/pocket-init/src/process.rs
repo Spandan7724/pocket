@@ -59,6 +59,10 @@ pub fn spawn(
         cmd.env("TERM", "xterm-256color");
     }
     for (k, v) in GLOBAL_ENV.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        // Python stops at a bundle that is not there; without the variable it uses its own.
+        if k == "REQUESTS_CA_BUNDLE" && !std::path::Path::new(v).exists() {
+            continue;
+        }
         cmd.env(k, v);
     }
     for (k, v) in env {

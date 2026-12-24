@@ -183,6 +183,45 @@ struct Manifest {
     manifests: Vec<Descriptor>,
     #[serde(default)]
     layers: Vec<Descriptor>,
+    #[serde(default)]
+    config: Option<Descriptor>,
+}
+
+#[derive(Deserialize, Default)]
+struct ImageConfig {
+    #[serde(default)]
+    config: Option<Settings>,
+}
+
+#[derive(Deserialize, Default)]
+struct Settings {
+    #[serde(rename = "Env", default)]
+    env: Option<Vec<String>>,
+}
+
+const MAX_CONFIG: u64 = 4 << 20;
+
+/// Where the variables an image sets (`ENV`) are kept, next to the image itself.
+pub fn env_path(image: &Path) -> PathBuf {
+    image.with_extension("env")
+}
+
+/// The variables an image sets, such as a `PATH` with its own programs. Who and where the
+/// user is stays pocket's to say.
+pub fn image_env(image: &Path) -> Vec<(String, String)> {
+    let text = fs::read(env_path(image)).unwrap_or_default();
+    let all: Vec<String> = serde_json::from_slice(&text).unwrap_or_default();
+    all.iter()
+        .filter_map(|v| v.split_once('='))
+        .filter(|(k, v)| {
+            k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && k.bytes().next().is_some_and(|b| !b.is_ascii_digit())
+                && !v.contains(['\0', '\n'])
+                && !["HOME", "USER", "LOGNAME", "SHELL", "TERM"].contains(k)
+        })
+        .take(256)
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
 }
 
 pub fn oci_arch() -> &'static str {
@@ -617,6 +656,19 @@ impl ImageStore {
         let lock = out.with_extension("lock");
         let lock = File::create(&lock).map_err(io_err(lock.display().to_string()))?;
         lock.lock().map_err(io_err("lock the image"))?;
+        let env = env_path(&out);
+        if !env.exists()
+            && let Some(c) = m.config.as_ref().filter(|c| c.size <= MAX_CONFIG)
+        {
+            let blob = self.blobs_dir.join(digest_hex(&c.digest)?);
+            reg.blob(c, &blob)?;
+            let text = fs::read(&blob).map_err(io_err(blob.display().to_string()))?;
+            let _ = fs::remove_file(&blob);
+            let c: ImageConfig = serde_json::from_slice(&text).unwrap_or_default();
+            let vars = c.config.and_then(|c| c.env).unwrap_or_default();
+            fs::write(&env, serde_json::to_vec(&vars).unwrap_or_default())
+                .map_err(io_err(env.display().to_string()))?;
+        }
         if out.exists() {
             return Ok(PulledImage {
                 digest,

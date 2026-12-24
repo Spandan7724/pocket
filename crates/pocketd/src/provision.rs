@@ -67,15 +67,39 @@ chmod 644 /etc/pocket/ca.crt
 key=$(sed -n 2p /etc/pocket/ca.crt)
 add() { if [ -f "$1" ] && ! grep -qF "$key" "$1"; then { echo; cat /etc/pocket/ca.crt; } >> "$1"; fi; }
 for b in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
-  [ -L "$b" ] || add "$b"
+  add "$(readlink -f "$b" 2>/dev/null || echo "$b")"
 done
-if [ -d /usr/local/share/ca-certificates ]; then cp /etc/pocket/ca.crt /usr/local/share/ca-certificates/pocket-ca.crt; fi
+# For certificate packages installed or updated later: Debian and Alpine, then Red Hat.
+mkdir -p /usr/local/share/ca-certificates
+cp /etc/pocket/ca.crt /usr/local/share/ca-certificates/pocket-ca.crt
+if [ -d /etc/pki ]; then
+  mkdir -p /etc/pki/ca-trust/source/anchors
+  cp /etc/pocket/ca.crt /etc/pki/ca-trust/source/anchors/pocket-ca.crt
+  if [ -f /etc/pki/tls/certs/ca-bundle.crt ] && [ ! -e /etc/ssl/certs/ca-certificates.crt ]; then
+    mkdir -p /etc/ssl/certs
+    ln -sf /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/certs/ca-certificates.crt
+  fi
+fi
 for f in /usr/lib/python3/dist-packages/certifi/cacert.pem /usr/lib/python3/dist-packages/pip/_vendor/certifi/cacert.pem \
          /usr/local/lib/python3*/dist-packages/certifi/cacert.pem /usr/lib/python3*/site-packages/certifi/cacert.pem \
          /usr/local/lib/python3*/site-packages/certifi/cacert.pem /etc/ssl/certs/java/cacerts.pem; do
   add "$f"
 done
 "#;
+
+/// Login shells build their own `PATH`; this puts an image's own programs back into it.
+pub async fn login_path(guest: &GuestConn, path: &str) -> R<()> {
+    let quoted = path.replace('\'', r"'\''");
+    sh(
+        guest,
+        None,
+        "mkdir -p /etc/profile.d && cat > /etc/profile.d/pocket-image.sh",
+        format!("PATH='{quoted}':\"$PATH\"\nexport PATH\n").into_bytes(),
+        "keep the image's PATH",
+    )
+    .await
+    .map(|_| ())
+}
 
 /// System git config: tokens come from the env placeholders; SSH remotes of the common
 /// forges go over HTTPS through the proxy (unless SSH agent forwarding is on).

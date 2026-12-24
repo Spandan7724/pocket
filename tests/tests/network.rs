@@ -6,7 +6,7 @@ use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
 use pocket_tests::cli::Env;
-use pocket_tests::kvm_or_skip;
+use pocket_tests::{kvm_or_skip, registry};
 
 /// debian:stable-slim for amd64 and arm64, pinned so that a cached copy needs no network.
 const DEBIAN: &str =
@@ -292,4 +292,98 @@ fn every_connection_is_logged_and_strict_stays_strict() {
             .all(|e| e["verdict"] == "Denied" || e["host"] == "api.anthropic.com"),
         "{l:#?}"
     );
+}
+
+#[test]
+fn a_port_check_does_not_keep_the_vm_awake() {
+    let Some(a) = kvm_or_skip() else { return };
+    // Accepts, says nothing and never hangs up.
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || l.incoming().flatten().collect::<Vec<_>>());
+    let env = Env::new("silent", a.system.parent().unwrap()).set(
+        "POCKETD_TEST_UPSTREAM",
+        &format!("silent.test=127.0.0.1:{port}"),
+    );
+    let vm = format!("silent-{}", std::process::id());
+    new(&env, &vm, ("--preset", "test"), &[]);
+    env.pocket(&["exec", &vm, "--", "nc", "-z", "silent.test", "9000"]);
+    let end = Instant::now() + Duration::from_secs(40);
+    while !log(&env, &vm)
+        .iter()
+        .any(|e| e["host"] == "silent.test" && e["kind"] != "dns" && e["reason"] == "allowed")
+    {
+        assert!(Instant::now() < end, "{:#?}", log(&env, &vm));
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// An image as many are: a `PATH` of its own, a link for `resolv.conf`, no certificates.
+#[test]
+fn an_image_from_a_registry_works_as_it_was_meant() {
+    let Some(a) = kvm_or_skip() else { return };
+    let assets = a.system.parent().unwrap();
+    let env = Env::new("made", assets).set("POCKET_PRESET_CACHE", "");
+    let root = env.root.join("layer");
+    for d in ["etc/ssl/certs", "opt/tool/bin"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    let link = root.join("etc/resolv.conf");
+    std::os::unix::fs::symlink("../run/systemd/resolve/stub-resolv.conf", link).unwrap();
+    std::fs::write(root.join("etc/ssl/certs/.wh.ca-certificates.crt"), "").unwrap();
+    let tool = root.join("opt/tool/bin/tool");
+    std::fs::write(&tool, "#!/bin/sh\necho tool $GREETING\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let layer = std::process::Command::new("tar")
+        .arg("-C")
+        .arg(&root)
+        .args(["--owner=0", "--group=0", "-czf", "-", "."])
+        .output()
+        .unwrap()
+        .stdout;
+    let base = std::fs::read(assets.join("cache/alpine-minirootfs.tar.gz")).unwrap();
+    let config = r#"{"config":{"Env":["PATH=/opt/tool/bin:/usr/sbin:/usr/bin:/sbin:/bin","GREETING=it's here","HOME=/nowhere"]}}"#;
+    let reg = registry::start(
+        registry::layered(vec![base, layer], config),
+        registry::Mood::Fine,
+    );
+    let name = |tag: &str| format!("{}/made/up:{tag}", reg.host());
+    let vm = |n: &str| format!("made{n}-{}", std::process::id());
+    new(&env, &vm("1"), ("--image", &name("one")), &[]);
+    let sh = |s: &str| env.ok(&["exec", &vm("1"), "--", "sh", "-c", s]);
+    assert_eq!(sh("tool"), "tool it's here\n");
+    assert_eq!(sh("sh -lc tool"), "tool it's here\n");
+    assert_eq!(sh("echo $HOME $REQUESTS_CA_BUNDLE"), "/root\n");
+    assert!(sh("cat /etc/resolv.conf").contains("nameserver 127.0.0.1"));
+    sh("test -s /usr/local/share/ca-certificates/pocket-ca.crt");
+
+    // A second name for the same image: both stay known, without asking the registry again.
+    new(&env, &vm("2"), ("--image", &name("two")), &[]);
+    let asked = reg.hits();
+    new(
+        &env,
+        &vm("3"),
+        ("--image", &name("one")),
+        &["--allow", "example.com"],
+    );
+    new(&env, &vm("4"), ("--image", &name("two")), &[]);
+    assert_eq!(reg.hits(), asked);
+    let list = env.json(&["images"]);
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), 1, "{list:?}");
+    let shown = list[0]["preset"].as_str().unwrap();
+    assert!(
+        shown.contains(&name("one")) && shown.contains(&name("two")),
+        "{shown}"
+    );
+
+    // A list of allowed sites is not silently the whole web.
+    let info = env.json(&["ls"]);
+    let info = info.as_array().unwrap();
+    let profile = |n: &str| {
+        let i = info.iter().find(|i| i["name"] == vm(n)).unwrap();
+        i["net_profile"].as_str().unwrap().to_string()
+    };
+    assert_eq!((profile("3"), profile("4")), ("dev".into(), "open".into()));
 }

@@ -42,6 +42,9 @@ pub struct Shown {
     pub conflicts: usize,
 }
 
+/// The network choice that follows the project's `pocket.toml`.
+pub const AUTO: &str = "auto";
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NewSpec {
     pub name: Option<String>,
@@ -274,7 +277,7 @@ impl App {
             loaded: false,
             prefs: NewSpec {
                 preset: "base".into(),
-                net: "open".into(),
+                net: AUTO.into(),
                 ..Default::default()
             },
             stat: HashMap::new(),
@@ -1067,8 +1070,8 @@ impl App {
                 Field {
                     label: "Network",
                     value: p.net.clone(),
-                    choices: vec!["open", "dev", "strict", "offline", "full"],
-                    hint: "full = unfiltered NIC (not policed)",
+                    choices: vec![AUTO, "open", "dev", "strict", "offline", "full"],
+                    hint: "auto = pocket.toml or open; full = unfiltered",
                 },
                 Field {
                     label: "Start",
@@ -1089,7 +1092,7 @@ impl App {
             preset: some(v(2)).unwrap_or_else(|| "base".into()),
             cpus: v(3).parse().ok(),
             memory: some(v(4)),
-            net: some(v(5)).unwrap_or_else(|| "open".into()),
+            net: some(v(5)).unwrap_or_else(|| AUTO.into()),
             agent: some(v(6)).filter(|a| a != "shell"),
         }
     }
@@ -1321,6 +1324,8 @@ impl App {
                         self.prefs = NewSpec {
                             name: None,
                             repo: None,
+                            // A choice for one project must not override the next one's file.
+                            net: AUTO.into(),
                             ..spec.clone()
                         };
                         self.set_status(

@@ -78,17 +78,24 @@ fn scan(d: &Daemon) -> R<Vec<Version>> {
             v.built_at = Some(r.built_at);
         }
     }
-    let pulled = recs
-        .iter()
-        .filter(|r| r.name.starts_with(presets::REGISTRY));
-    out.extend(pulled.filter(|r| r.path.exists()).map(|r| Version {
-        preset: r.name.clone(),
-        version: presets::version(&r.digest).into(),
-        path: r.path.clone(),
-        size_bytes: r.size_bytes,
-        built_at: Some(r.built_at),
-        shared: true,
-    }));
+    let mut pulled: BTreeMap<&Path, Version> = BTreeMap::new();
+    for r in &recs {
+        if !r.name.starts_with(presets::REGISTRY) || !r.path.exists() {
+            continue;
+        }
+        pulled
+            .entry(&r.path)
+            .and_modify(|v| v.preset = format!("{}, {}", v.preset, r.source))
+            .or_insert_with(|| Version {
+                preset: r.name.clone(),
+                version: presets::version(&r.digest).into(),
+                path: r.path.clone(),
+                size_bytes: r.size_bytes,
+                built_at: Some(r.built_at),
+                shared: true,
+            });
+    }
+    out.extend(pulled.into_values());
     out.sort_by(|a, b| {
         (&a.preset, a.built_at.unwrap_or(0), &a.path).cmp(&(
             &b.preset,
@@ -230,6 +237,7 @@ pub fn gc(d: &Daemon, dry_run: bool, include_shared: bool, only: Option<&[String
         .filter(|v| !held.contains_key(&v.version))
     {
         if !dry_run {
+            let _ = std::fs::remove_file(pocket_image::oci::env_path(&v.path));
             match std::fs::remove_file(&v.path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

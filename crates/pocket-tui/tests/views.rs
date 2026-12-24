@@ -148,7 +148,8 @@ fn palette_and_wizard_flows() {
     for _ in 0..5 {
         app.key(k(KeyCode::Down));
     }
-    // open → dev → strict
+    // auto → open → dev → strict
+    app.key(k(KeyCode::Right));
     app.key(k(KeyCode::Right));
     app.key(k(KeyCode::Right));
     let (cmds, _) = app.key(k(KeyCode::Enter));

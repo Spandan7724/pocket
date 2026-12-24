@@ -21,6 +21,7 @@ mod presets;
 mod project;
 mod provision;
 mod review;
+mod routes;
 mod rpc;
 mod secrets;
 mod share;

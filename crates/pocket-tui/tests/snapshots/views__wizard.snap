@@ -19,8 +19,8 @@ expression: "scenes::text(&buf)"
 │                       │             ← → to change                                            │                       │
 │                       │ Memory      ‹ 2G ›                                                   │                       │
 │                       │             a ceiling; untouched memory costs nothing                │                       │
-│                       │ Network     ‹ open ›                                                 │                       │
-│                       │             full = unfiltered NIC (not policed)                      │                       │
+│                       │ Network     ‹ auto ›                                                 │                       │
+│                       │             auto = pocket.toml or open; full = unfiltered            │                       │
 │                       │ Start       ‹ shell ›                                                │                       │
 │                       │             first session                                            │                       │
 │                       │                                                                      │                       │
