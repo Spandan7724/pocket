@@ -19,7 +19,7 @@ expression: "scenes::text(&buf)"
 │                       │             ← → to change                                            │                       │
 │                       │ Memory      ‹ 2G ›                                                   │                       │
 │                       │             a ceiling; untouched memory costs nothing                │                       │
-│                       │ Network     ‹ dev ›                                                  │                       │
+│                       │ Network     ‹ open ›                                                 │                       │
 │                       │             full = unfiltered NIC (not policed)                      │                       │
 │                       │ Start       ‹ shell ›                                                │                       │
 │                       │             first session                                            │                       │
