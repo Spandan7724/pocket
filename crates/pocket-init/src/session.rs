@@ -304,7 +304,7 @@ pub fn attach(name: &str, size: PtySize, replay: bool, token: &[u8], conn: File)
         let (tx, rx) = sync_channel(CLIENT_QUEUE + backlog + 1);
         if replay {
             let (a, b) = st.scrollback.as_slices();
-            let all = [a, b].concat();
+            let all = crate::replay::without_queries(&[a, b].concat());
             for chunk in all.chunks(CHUNK) {
                 let _ = tx.try_send(AttachOut::Data(chunk.to_vec()));
             }

@@ -116,6 +116,12 @@ fn new_attach_type_detach_reattach_rm() {
     let mut q = attach_pty(&env, &name, 40, 120);
     q.wait_screen(|s| s.contains("hello-42"), T);
     let m = q.mark();
+    // A program that asks its terminal something right after attaching gets the answer.
+    q.write(b"stty raw -echo; printf '\\033[6n'; a=$(dd bs=1 count=6 2>/dev/null | cut -c2-); stty sane; echo \"got<$a>\"\r");
+    assert!(q.wait_bytes(b"\x1b[6n", m, T), "{:?}", q.text_since(0));
+    q.write(b"\x1b[7;7R");
+    q.wait_for("got<[7;7R>", m, T);
+    let m = q.mark();
     q.write(b"echo $MARK; stty size\r");
     q.wait_for("still-here", m, T);
     q.wait_for("40 120", m, T);

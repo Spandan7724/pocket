@@ -220,10 +220,18 @@ fn a_detached_session_answers_the_device_attributes_query() {
         )
     };
     create(&mut ctl, "alone", &["/bin/sh", "-c", &ask("/tmp/alone")]).unwrap();
+    let read = |ctl: &mut Control, f: &str| pocket_tests::guest::sh(ctl, u, &format!("cat {f}"));
+    // Attaching earlier would make this terminal the one that has to answer.
+    let deadline = std::time::Instant::now() + T;
+    while !list(&mut ctl)[0].tail.contains("$ ") {
+        assert!(std::time::Instant::now() < deadline, "{:?}", list(&mut ctl));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(read(&mut ctl, "/tmp/alone"), "\x1b[?1;2c");
+    // The replay does not ask this terminal again.
     let mut at = Attach::open(&mut ctl, u, "alone", SIZE, true).unwrap();
     at.wait_for("asked", 0, T);
-    let read = |ctl: &mut Control, f: &str| pocket_tests::guest::sh(ctl, u, &format!("cat {f}"));
-    assert_eq!(read(&mut ctl, "/tmp/alone"), "\x1b[?1;2c");
+    assert!(!at.seen.windows(3).any(|w| w == b"\x1b[c"));
 
     // Attached: the query goes to the terminal, and only its answer comes back.
     let mark = at.seen.len();
@@ -232,4 +240,7 @@ fn a_detached_session_answers_the_device_attributes_query() {
     at.type_str("\x1b[?62c");
     at.wait_for("asked", at.seen.len(), T);
     assert_eq!(read(&mut ctl, "/tmp/attached"), "\x1b[?62c");
+    let mut late = Attach::open(&mut ctl, u, "alone", SIZE, true).unwrap();
+    late.wait_for("asked", 0, T);
+    assert!(!late.seen.windows(3).any(|w| w == b"\x1b[c"));
 }

@@ -11,6 +11,7 @@ mod notify;
 mod ports;
 mod process;
 mod reaper;
+mod replay;
 mod session;
 mod shutdown;
 mod sys;
