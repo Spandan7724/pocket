@@ -12,6 +12,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 pocket-proto = { path = "../crates/pocket-proto" }
 pocket-net = { path = "../crates/pocket-net" }
+pocket-git = { path = "../crates/pocket-git" }
 
 [[bin]]
 name = "guest_decoders"
@@ -30,6 +31,13 @@ bench = false
 [[bin]]
 name = "proxy_parsers"
 path = "fuzz_targets/proxy_parsers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tree_parser"
+path = "fuzz_targets/tree_parser.rs"
 test = false
 doc = false
 bench = false
