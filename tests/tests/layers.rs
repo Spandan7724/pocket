@@ -264,7 +264,10 @@ fn two_vms_share_one_tools_layer_and_update_apart() {
     let env = pocket_tests::downloads::cached(env);
     // Saving a half-edited config during the long build costs neither the VM nor the layer.
     let config = env.root.join("config/pocket/config.toml");
-    let good = std::fs::read(&config).unwrap();
+    // Not the default, to tell what was used.
+    let good = std::fs::read_to_string(&config).unwrap();
+    let good = good.replace("cpus = 2", "cpus = 3");
+    std::fs::write(&config, &good).unwrap();
     std::thread::scope(|s| {
         let first = s.spawn(|| env.ok(&["new", "one", "--no-repo", "--detach"]));
         while !env.log().contains("build-tools") {
@@ -274,6 +277,8 @@ fn two_vms_share_one_tools_layer_and_update_apart() {
         std::fs::write(&config, "[tools\nagents = [").unwrap();
         first.join().unwrap();
     });
+    // What was chosen before still holds for it.
+    assert_eq!(inside(&env, "one", "nproc"), "3");
     let o = env.pocket(&["new", "two", "--no-repo", "--detach"]);
     let text = String::from_utf8_lossy(&o.stderr);
     assert!(

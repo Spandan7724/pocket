@@ -93,7 +93,7 @@ pub async fn deliver(
     if !meta.agent_logins {
         return Ok(());
     }
-    let choice = crate::config::login_choice().map_err(|e| err(ErrorCode::BadRequest, e))?;
+    let choice = crate::config::logins_to_give().map_err(|e| err(ErrorCode::BadRequest, e))?;
     let user = meta.user.clone();
     let user = user.as_deref();
     for agent in super::AGENTS {

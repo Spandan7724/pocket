@@ -285,7 +285,14 @@ pub struct Wanted {
 }
 
 pub fn wanted(rec: &PocketRecord, meta: &Meta) -> Wanted {
-    let default = config::vm_size();
+    // Nothing changes because of a file that cannot be read.
+    let Some(default) = config::vm_size() else {
+        return Wanted {
+            cpus: rec.info.vcpus,
+            memory_mib: rec.info.memory_mib,
+            shell: None,
+        };
+    };
     Wanted {
         cpus: match meta.own_cpus {
             Some(n) => n,
