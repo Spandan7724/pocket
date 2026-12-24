@@ -620,6 +620,12 @@ fn folders_that_are_no_project_and_very_large_ones() {
     assert!(new(&app, &[]).status.success());
     let ls = env.ok(&["exec", "g", "--", "sh", "-c", "pwd; ls -A"]);
     assert_eq!(ls, format!("{}\na.txt\n", app.display()));
+    // Nor is that repository readable from inside.
+    put(&home, "private.txt", "private\n");
+    git(&home, &["add", "private.txt"]);
+    git(&home, &["commit", "-qm", "dotfiles"]);
+    let o = env.pocket(&["exec", "g", "--", "git", "ls-remote", "pocket://host"]);
+    assert!(!o.status.success() && o.stdout.is_empty(), "{o:?}");
     env.ok(&["rm", "-f", "g"]);
 
     let big = env.root.join("big");

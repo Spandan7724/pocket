@@ -192,8 +192,11 @@ pub fn listen(
             });
         }
     }));
-    // Folders without git have nothing to clone.
-    let repo = rec.info.repo_path.as_deref();
+    // Only a repository of the folder itself: one around it, such as a home kept in git, is not
+    // the VM's to read.
+    let repo = rec.info.repo_path.as_deref().filter(|r| {
+        pocket_git::repo_info(r).is_ok_and(|g| g.toplevel.canonicalize().is_ok_and(|t| t == *r))
+    });
     if let Some(repo) = repo.and_then(|r| pocket_git::git_dir(r).ok()) {
         let l = bind(&host_listener_path(vsock_uds, GIT_PORT))?;
         let name = rec.info.name.clone();
