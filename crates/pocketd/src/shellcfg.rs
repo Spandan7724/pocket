@@ -43,12 +43,24 @@ fn paths(shell: &str) -> &'static [&'static str] {
 /// Not settings: what was typed, and caches.
 fn skipped(rel: &str) -> bool {
     let name = rel.rsplit('/').next().unwrap_or(rel);
-    name.contains("history")
-        || name.starts_with(".zcompdump")
+    name.starts_with(".zcompdump")
         || name.ends_with(".zwc")
         || rel
             .split('/')
             .any(|p| [".git", "cache", "log"].contains(&p))
+}
+
+/// What was typed: a file called so, or anything in a folder called so. Plugins are, too
+/// (`zsh-history-substring-search/`), but theirs are scripts.
+fn history(rel: &str) -> bool {
+    const SCRIPTS: [&str; 6] = [".zsh", ".sh", ".bash", ".fish", ".zsh-theme", ".plugin"];
+    let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+    let typed = |n: &str| n.contains("history") || n.contains("histfile");
+    let kept = |d: &str| ["history", "histories"].contains(&d.trim_start_matches('.'));
+    let script = SCRIPTS
+        .iter()
+        .any(|s| name.len() > s.len() && name.ends_with(s));
+    !script && (typed(name) || dir.split('/').any(|d| kept(d) || d.ends_with("_history")))
 }
 
 /// Other people's code, kept in the settings folder. Only the shape of a value counts there:
@@ -109,7 +121,11 @@ fn walk(home: &Path, rel: &str, known: &[String], total: &mut usize, out: &mut V
         }
         return;
     }
-    if !meta.is_file() || meta.len() > MAX_FILE || *total + meta.len() as usize > MAX_TOTAL {
+    if history(rel)
+        || !meta.is_file()
+        || meta.len() > MAX_FILE
+        || *total + meta.len() as usize > MAX_TOTAL
+    {
         return;
     }
     // Compiled or otherwise not text: its content cannot be checked.
@@ -570,6 +586,41 @@ set -g fish_key_bindings fish_vi_key_bindings
             out,
             "if true; then\n  true # pocket left out: A_TOKEN\nfi\n"
         );
+    }
+
+    #[test]
+    fn plugins_called_history_are_not_history() {
+        let omz = ".oh-my-zsh/custom/plugins/zsh-history-substring-search";
+        for script in [
+            &*format!("{omz}/zsh-history-substring-search.zsh"),
+            &format!("{omz}/zsh-history-substring-search.plugin.zsh"),
+            ".oh-my-zsh/plugins/history/history.plugin.zsh",
+            ".oh-my-zsh/lib/history.zsh",
+            ".config/fish/functions/history.fish",
+        ] {
+            assert!(!history(script) && !skipped(script), "{script}");
+        }
+        for typed in [
+            ".zsh_history",
+            ".zsh_history.bak",
+            ".config/fish/fish_history",
+            ".config/zsh/.histfile",
+            ".config/zsh/.zhistory",
+            ".config/zsh/history",
+            ".config/zsh/history/2026-12",
+            ".config/zsh/.history",
+        ] {
+            assert!(history(typed), "{typed}");
+        }
+        // The folder of such a plugin is looked into.
+        let d = std::env::temp_dir().join(format!("pocket-shellhist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let own = d.join(omz);
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join("zsh-history-substring-search.zsh"), "x=1\n").unwrap();
+        let got: Vec<String> = files(&d, "zsh", &[]).into_iter().map(|f| f.path).collect();
+        assert_eq!(got, [format!("{omz}/zsh-history-substring-search.zsh")]);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
