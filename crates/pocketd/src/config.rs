@@ -49,22 +49,22 @@ fn path() -> std::path::PathBuf {
         .join("pocket/config.toml")
 }
 
-/// `None` when there is no config file or it does not parse.
-fn read() -> Option<toml_edit::DocumentMut> {
+/// `None` when there is no config file.
+fn read() -> Result<Option<toml_edit::DocumentMut>, String> {
     let path = path();
-    let text = std::fs::read_to_string(&path).ok()?;
-    match text.parse::<toml_edit::DocumentMut>() {
-        Ok(doc) => Some(doc),
-        Err(e) => {
-            tracing::warn!("{}: {e}; using defaults", path.display());
-            None
-        }
-    }
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    text.parse()
+        .map(Some)
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// `[tools]`, read when needed: `pocket config` may change it while the daemon runs.
-pub fn tools_choice() -> crate::tools::Choice {
-    read().map(|d| tools_from(&d)).unwrap_or_default()
+pub fn tools_choice() -> Result<crate::tools::Choice, String> {
+    Ok(read()?.map(|d| tools_from(&d)).unwrap_or_default())
 }
 
 fn tools_from(doc: &toml_edit::DocumentMut) -> crate::tools::Choice {
@@ -87,8 +87,10 @@ fn tools_from(doc: &toml_edit::DocumentMut) -> crate::tools::Choice {
 impl DaemonConfig {
     pub fn load() -> DaemonConfig {
         let mut c = DaemonConfig::default();
-        if let Some(doc) = read() {
-            c.apply_toml(&doc);
+        match read() {
+            Ok(Some(doc)) => c.apply_toml(&doc),
+            Ok(None) => {}
+            Err(e) => tracing::warn!("{e}; using defaults"),
         }
         c.apply_env(|k| std::env::var(k).ok());
         c

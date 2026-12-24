@@ -155,6 +155,10 @@ fn current_pins(
 
 fn is_current(v: &Version) -> bool {
     let current = if v.preset == crate::tools::NAME {
+        // A config that does not parse for a moment must not cost the layer.
+        if crate::config::tools_choice().is_err() {
+            return true;
+        }
         crate::tools::current_digest()
     } else {
         presets::current_digest(&v.preset)
@@ -206,9 +210,12 @@ pub fn gc(d: &Daemon, dry_run: bool, include_shared: bool, only: Option<&[String
         freed_bytes: 0,
     };
     let mut gone = BTreeSet::new();
+    // Until the files are gone: a lookup takes this lock before it checks for the file.
+    let held = d.holds.lock();
     for v in plan(&versions, &pins, include_shared)
         .into_iter()
         .filter(|v| only.is_none_or(|o| o.contains(&v.version)))
+        .filter(|v| !held.contains_key(&v.version))
     {
         if !dry_run {
             match std::fs::remove_file(&v.path) {
@@ -230,6 +237,7 @@ pub fn gc(d: &Daemon, dry_run: bool, include_shared: bool, only: Option<&[String
         report.freed_bytes += v.size_bytes;
         report.removed.push(info(v, &pins));
     }
+    drop(held);
     if !dry_run {
         for r in d.db(|s| s.images())? {
             if !r.path.exists() {

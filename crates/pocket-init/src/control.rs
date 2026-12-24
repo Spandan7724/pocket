@@ -298,6 +298,10 @@ fn handle(id: u64, req: HostReq) -> Result<Reply, GuestError> {
                 set_identity(host, &mid)?;
             }
             SEALED.store(true, Ordering::SeqCst);
+            // The disk must stand on its own: when the memory cannot be restored later
+            // (kernel or pocket updated), the VM boots from it.
+            // SAFETY: plain syscall.
+            unsafe { libc::sync() };
             log!("sealed for a snapshot; waiting for the restore hook");
             Ok(Reply::Done)
         }

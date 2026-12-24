@@ -126,6 +126,7 @@ pub struct Daemon {
     activity: Mutex<HashMap<String, Arc<Activity>>>,
     /// Images are built one at a time: two commands wanting the same one build it once.
     pub builds: tokio::sync::Mutex<()>,
+    pub holds: Arc<presets::Holds>,
     pub pool: crate::pool::Pool,
     pub config: crate::config::DaemonConfig,
     pub events: broadcast::Sender<(u64, Event)>,
@@ -278,6 +279,7 @@ impl Daemon {
             tls: std::sync::OnceLock::new(),
             activity: Mutex::new(HashMap::new()),
             builds: Default::default(),
+            holds: Default::default(),
             pool: Default::default(),
             config: crate::config::DaemonConfig::load(),
         })
@@ -524,6 +526,13 @@ impl Daemon {
             Some(n) => Some(crate::templates::saved(self, n)?),
             None => None,
         };
+        let (saved, saved_memory) = saved.unzip();
+        // Another kernel or pocket version since: start from its files, as a hibernated
+        // pocket does.
+        let saved_disk = saved
+            .as_ref()
+            .filter(|_| saved_memory == Some(false))
+            .map(|t| t.disk());
         if let Some(t) = &saved {
             // A saved template fixes the image and the VM shape; setup is already in it.
             req.preset = Some(t.meta.preset.clone());
@@ -699,6 +708,7 @@ impl Daemon {
                 || saved.is_some()
                 || (project_key.is_none() && template.as_ref().is_some_and(|(p, _)| p.exists()));
             let snap = match project_snap.or(saved) {
+                _ if saved_disk.is_some() => None,
                 Some(t) => Some(t),
                 None => snapshot_eligible
                     .then(|| crate::templates::find(self, &base_key))
@@ -726,6 +736,10 @@ impl Daemon {
                 m.snapshot_template = Some(t.meta.key.clone());
                 self.save_meta(&id, &m)?;
                 let _ = self.db(|s| s.touch_template(&t.meta.key, now_ms()));
+            } else if let Some(disk) = &saved_disk {
+                progress("the template's memory is from another pocket or kernel version: starting from its files");
+                pocket_image::disk::clone_disk(disk, &dir.join("disk.raw"))
+                    .map_err(|e| err(ErrorCode::HostSetup, e.to_string()))?;
             } else if let (true, Some((tpl, key))) = (from_template, &template) {
                 // D24 disk template (pockets that cannot use snapshots).
                 let mode = pocket_image::disk::clone_disk(tpl, &dir.join("disk.raw"))
@@ -757,6 +771,17 @@ impl Daemon {
                 (None, None) => Launch::Cold,
             };
             let live = self.boot(&rec, &layers, launch).await?;
+            if saved_disk.is_some() {
+                // The restore hook does this for clones with memory.
+                crate::provision::sh(
+                    &live.guest,
+                    None,
+                    "rm -f /etc/ssh/ssh_host_*",
+                    vec![],
+                    "remove the template's SSH host keys",
+                )
+                .await?;
+            }
             if let Some(info) = &repo {
                 let branch = if from_template {
                     progress("updating the template's repository");
@@ -1289,14 +1314,17 @@ impl Daemon {
         }
         tracing::info!("{}: setup done in {:.1?}", live.name, started.elapsed());
         // Nothing pocket-specific (placeholders, copied agent config) goes into the template.
-        let _ = crate::provision::sh(
-            &live.guest,
-            None,
-            "rm -rf /home/*/.codex/auth.json /root/.codex/auth.json /tmp/pocket-paste; sync",
-            vec![],
-            "clean the template",
-        )
-        .await;
+        // As the user: homes are wherever the host has them.
+        for user in [live.user.as_deref(), None] {
+            crate::provision::sh(
+                &live.guest,
+                user,
+                "rm -rf \"$HOME/.codex/auth.json\" /tmp/pocket-paste; sync",
+                vec![],
+                "clean the template",
+            )
+            .await?;
+        }
         if let Some((pkey, shape, layers, preset)) = snapshot {
             let rec = self.find(&live.name)?;
             match crate::templates::snapshot_pocket(

@@ -1,6 +1,7 @@
 //! Preset images (CONTRACTS.md §5 Presets): resolution, and building them in a builder
 //! pocket (`guest/presets/*.sh`).
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,6 +44,57 @@ pub const TEST_PRESET: &str = "test";
 pub struct Image {
     pub path: PathBuf,
     pub digest: String,
+    /// Keeps the file while this value lives; a pocket's record does so afterwards.
+    _hold: Option<Arc<Hold>>,
+}
+
+/// Image versions being used by something that has no record yet (a pocket or a template
+/// in the making). Removal holds the lock, so it cannot run between a lookup and its hold.
+#[derive(Debug, Default)]
+pub struct Holds(std::sync::Mutex<BTreeMap<String, usize>>);
+
+#[derive(Debug)]
+struct Hold {
+    of: Arc<Holds>,
+    version: String,
+}
+
+impl Holds {
+    fn hold(self: &Arc<Self>, digest: &str) -> Arc<Hold> {
+        let version = version(digest).to_string();
+        *self.lock().entry(version.clone()).or_default() += 1;
+        Arc::new(Hold {
+            of: self.clone(),
+            version,
+        })
+    }
+
+    /// Versions in use; nothing can be looked up while the guard is held.
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, usize>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let mut m = self.of.lock();
+        if let Some(n) = m.get_mut(&self.version) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.version);
+            }
+        }
+    }
+}
+
+/// `path` as version `digest` if it is there, held from before the check.
+fn held(d: &Daemon, path: PathBuf, digest: &str) -> Option<Image> {
+    let hold = d.holds.hold(digest);
+    path.exists().then(|| Image {
+        path,
+        digest: digest.into(),
+        _hold: Some(hold),
+    })
 }
 
 /// The read-only layers of a VM. It always boots on the ones it was made with (V24).
@@ -134,6 +186,7 @@ pub fn resolve(d: &Daemon, name: &str) -> R<Image> {
         return Ok(Image {
             path,
             digest: format!("sha256:{}", stamp.trim()),
+            _hold: None,
         });
     }
     let Some(p) = find(name) else {
@@ -216,10 +269,7 @@ pub fn newest_v1(d: &Daemon) -> R<Option<Image>> {
         .into_iter()
         .filter(|i| i.name == V1 && i.path.exists())
         .max_by_key(|i| i.built_at)
-        .map(|i| Image {
-            path: i.path,
-            digest: i.digest,
-        }))
+        .and_then(|i| held(d, i.path, &i.digest)))
 }
 
 /// A specific built version of a preset: the one a pocket or a saved template was made
@@ -237,13 +287,10 @@ pub fn resolve_version(d: &Daemon, name: &str, digest: &str) -> R<Image> {
 }
 
 pub fn find_version(d: &Daemon, name: &str, digest: &str) -> R<Option<Image>> {
-    if let Some(img) = d.db(|s| s.image(digest))?
-        && img.path.exists()
+    if let Some(rec) = d.db(|s| s.image(digest))?
+        && let Some(img) = held(d, rec.path, digest)
     {
-        return Ok(Some(Image {
-            path: img.path,
-            digest: digest.into(),
-        }));
+        return Ok(Some(img));
     }
     let k = digest.strip_prefix("sha256:").unwrap_or(digest);
     // v1's image kept its file names.
@@ -255,11 +302,8 @@ pub fn find_version(d: &Daemon, name: &str, digest: &str) -> R<Option<Image>> {
     .into_iter()
     .flatten()
     {
-        if path.exists() {
-            return Ok(Some(Image {
-                path,
-                digest: digest.into(),
-            }));
+        if let Some(img) = held(d, path, digest) {
+            return Ok(Some(img));
         }
     }
     Ok(None)
@@ -307,6 +351,7 @@ pub async fn pull(
         Image {
             path: img.path,
             digest: img.digest,
+            _hold: None,
         }
     };
     let layers = Layers {
@@ -344,7 +389,7 @@ pub async fn pull(
 
 /// The base is shared between people: this machine's pocket CA must not stay trusted in it,
 /// nor may identities be shared.
-const SCRUB: &str = r#"set -e
+pub const SCRUB: &str = r#"set -e
 key=$(sed -n 2p /etc/pocket/ca.crt)
 for f in $(grep -rlF "$key" /etc/ssl /etc/pki /usr/lib/python3 /usr/local/lib/python3* /etc/ca-certificates 2>/dev/null || true); do
     [ -L "$f" ] && continue
@@ -400,6 +445,8 @@ pub async fn build_into_store(
     build(d, name, recipe, &out, progress).await?;
     let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
     let digest = format!("sha256:{key}");
+    let image = held(d, out.clone(), &digest)
+        .ok_or_else(|| err(ErrorCode::Image, format!("{} vanished", out.display())))?;
     d.db(|s| {
         s.put_image(&ImageRecord {
             name: name.into(),
@@ -415,7 +462,7 @@ pub async fn build_into_store(
         size as f64 / 1048576.0
     ));
     crate::images::auto(d);
-    Ok(Image { path: out, digest })
+    Ok(image)
 }
 
 async fn build(
@@ -545,4 +592,24 @@ async fn build(
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(d.paths.pocket_runtime(&id));
     result
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::*;
+
+    #[test]
+    fn a_version_is_held_until_the_last_user_is_done() {
+        let h = Arc::new(Holds::default());
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        let v = version(&digest).to_string();
+        let a = h.hold(&digest);
+        let b = h.hold(&digest);
+        let c = b.clone();
+        drop(a);
+        drop(b);
+        assert!(h.lock().contains_key(&v));
+        drop(c);
+        assert!(h.lock().is_empty());
+    }
 }

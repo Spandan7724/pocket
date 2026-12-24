@@ -94,7 +94,8 @@ pub fn valid_user_name(n: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
 }
 
-/// A directory that can hold a home: absolute, plain, and on the VM's disk.
+/// A directory that can hold a home: absolute, plain, on the VM's disk and not in the
+/// project's `/work`.
 pub fn valid_home(p: &str) -> bool {
     p.len() > 1
         && p.len() <= 1024
@@ -102,7 +103,8 @@ pub fn valid_home(p: &str) -> bool {
         && !p.ends_with('/')
         && !p.chars().any(|c| c.is_control() || c == ':')
         && p[1..].split('/').all(|c| !["", ".", ".."].contains(&c))
-        && !["dev", "proc", "sys", "run", "tmp"].contains(&p[1..].split('/').next().unwrap_or(""))
+        && !["dev", "proc", "sys", "run", "tmp", "work"]
+            .contains(&p[1..].split('/').next().unwrap_or(""))
 }
 
 impl Account {
@@ -913,6 +915,7 @@ mod tests {
             "/home/../etc",
             "/home//x",
             "/home/x:/bin/sh",
+            "/work/x",
             "/home/x\n",
             "/tmp/x",
             "/run/x",

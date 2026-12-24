@@ -87,11 +87,16 @@ fn git_script(github: bool, rewrite_ssh: bool) -> String {
              '!f() { test \"$1\" = get && echo username=x-access-token && echo \"password=${GH_TOKEN:-$GITHUB_TOKEN}\"; }; f'\n",
         );
     }
-    if rewrite_ssh {
-        for h in ["github.com", "gitlab.com", "bitbucket.org", "codeberg.org"] {
+    for h in ["github.com", "gitlab.com", "bitbucket.org", "codeberg.org"] {
+        if rewrite_ssh {
             s.push_str(&format!(
                 "git config --system --replace-all url.https://{h}/.insteadOf git@{h}: '^git@{h}:$'\n\
                  git config --system --replace-all url.https://{h}/.insteadOf ssh://git@{h}/ '^ssh://git@{h}/$'\n"
+            ));
+        } else {
+            // A template may have been made from a VM without agent forwarding.
+            s.push_str(&format!(
+                "git config --system --unset-all url.https://{h}/.insteadOf '^(ssh://)?git@{h}[:/]$' || true\n"
             ));
         }
     }

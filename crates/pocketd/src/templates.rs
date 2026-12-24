@@ -40,6 +40,9 @@ pub struct TemplateMeta {
     #[serde(default)]
     pub tools_digest: Option<String>,
     pub shape: Shape,
+    /// The guest protocol its running pocket-init speaks; 0 = saved before v2.
+    #[serde(default)]
+    pub guest_proto: u32,
     pub fingerprint: HostFingerprint,
     pub backend: String,
     pub vsock_cid: u32,
@@ -160,10 +163,20 @@ pub fn dir(d: &Daemon, key: &str) -> PathBuf {
 
 /// The ready template for `key`, if any.
 pub fn find(d: &Daemon, key: &str) -> Option<Template> {
+    read(d, key).filter(|t| restorable(d, &t.meta))
+}
+
+fn read(d: &Daemon, key: &str) -> Option<Template> {
     let dir = dir(d, key);
     let meta: TemplateMeta =
         serde_json::from_slice(&std::fs::read(dir.join("meta.json")).ok()?).ok()?;
-    (meta.key == key && meta.fingerprint == fingerprint(d)).then_some(Template { dir, meta })
+    (meta.key == key).then_some(Template { dir, meta })
+}
+
+/// Whether its memory can run here: same CPU, kernel and VMM, and a pocket-init this
+/// daemon can talk to.
+fn restorable(d: &Daemon, m: &TemplateMeta) -> bool {
+    m.fingerprint == fingerprint(d) && m.guest_proto == pocket_proto::guest::PROTO_VERSION
 }
 
 pub fn templates_enabled() -> bool {
@@ -388,6 +401,7 @@ async fn build(
         let _ = d.backend.stop(&vm, StopMode::Kill).await;
         snap?;
         let meta = TemplateMeta {
+            guest_proto: pocket_proto::guest::PROTO_VERSION,
             key: key.to_string(),
             kind: "base".into(),
             preset: preset.to_string(),
@@ -605,6 +619,7 @@ pub async fn snapshot_pocket(
         }
     };
     let meta = TemplateMeta {
+        guest_proto: pocket_proto::guest::PROTO_VERSION,
         key: key.to_string(),
         kind: kind.to_string(),
         preset: preset.to_string(),
@@ -741,7 +756,8 @@ pub async fn save(d: &Arc<Daemon>, pocket: &str, name: &str) -> R<pocket_proto::
 }
 
 /// A saved template by name.
-pub fn saved(d: &Daemon, name: &str) -> R<Template> {
+/// A saved template and whether its memory is still usable; its disk always is.
+pub fn saved(d: &Daemon, name: &str) -> R<(Template, bool)> {
     let rec = d
         .db(|s| s.templates())?
         .into_iter()
@@ -754,11 +770,18 @@ pub fn saved(d: &Daemon, name: &str) -> R<Template> {
             )
             .hint("`pocket templates` lists them; `pocket save P --as NAME` makes one")
         })?;
-    find(d, &rec.key).ok_or_else(|| {
-        err(
-            ErrorCode::InvalidState,
-            format!("template {name} no longer matches this host, kernel or VMM"),
-        )
-        .hint("save it again from a running pocket")
-    })
+    let mut t = read(d, &rec.key)
+        .filter(|t| t.disk().exists())
+        .ok_or_else(|| {
+            err(
+                ErrorCode::InvalidState,
+                format!("the files of template {name} are damaged or missing"),
+            )
+            .hint("save it again from a running pocket")
+        })?;
+    if t.meta.guest_proto == 0 && t.meta.preset == crate::presets::BASE {
+        t.meta.preset = crate::presets::V1.into();
+    }
+    let usable = restorable(d, &t.meta);
+    Ok((t, usable))
 }

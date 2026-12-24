@@ -177,10 +177,6 @@ pub async fn run(
     progress: &(dyn Fn(&str) + Send + Sync),
 ) -> R<String> {
     let runs = runs.clamp(1, 200) as usize;
-    let layers = Layers {
-        base: crate::presets::resolve(d, preset)?,
-        tools: None,
-    };
     let shape = Shape {
         vcpus: crate::daemon::DEFAULT_CPUS,
         memory_mib: memory_mib
@@ -199,6 +195,12 @@ pub async fn run(
     .await?;
     let tpl: Template =
         templates::find(d, &info.key).ok_or_else(|| err(ErrorCode::Vmm, "template vanished"))?;
+    let layers = crate::presets::layers(
+        d,
+        preset,
+        &tpl.meta.image_digest,
+        tpl.meta.tools_digest.as_deref(),
+    )?;
 
     progress(&format!("cold boot ×{runs}"));
     let mut cold_ms = vec![];

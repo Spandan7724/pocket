@@ -330,6 +330,39 @@ fn pause_hibernate_resume_keep_state() {
     assert_eq!(env.ok(&["exec", "hib", "--", "echo", "up"]).trim(), "up");
 }
 
+/// After a kernel or pocket update the saved memory is useless. The VM then boots its disk,
+/// which must hold everything written before it slept, down to the last moment.
+#[test]
+fn unusable_hibernation_memory_costs_no_files() {
+    let Some(a) = kvm_or_skip() else { return };
+    let env = Env::new("hibbad", a.system.parent().unwrap());
+    env.ok(&["new", "hib", "--preset", "test", "--no-repo", "--detach"]);
+    let id = env.json(&["ls"])[0]["id"].as_str().unwrap().to_string();
+    env.ok(&[
+        "exec",
+        "hib",
+        "--",
+        "sh",
+        "-c",
+        "echo saved > /work/last; echo root > /etc/last",
+    ]);
+    env.ok(&["hibernate", "hib"]);
+    let dir = env.root.join("data/pocket/pockets").join(&id);
+    let mut broken = 0;
+    for d in std::fs::read_dir(&dir).unwrap().flatten() {
+        if d.path().is_dir() {
+            for f in std::fs::read_dir(d.path()).unwrap().flatten() {
+                std::fs::write(f.path(), "not a snapshot").unwrap();
+                broken += 1;
+            }
+        }
+    }
+    assert!(broken > 0, "no hibernation files in {}", dir.display());
+    let got = env.ok(&["exec", "hib", "--", "cat", "/work/last", "/etc/last"]);
+    assert_eq!(got, "saved\nroot\n");
+    assert!(env.log().contains("booting the disk"));
+}
+
 /// The idle manager pauses then hibernates an idle pocket, and never touches a pocket
 /// whose agent is busy (output, or CPU without output) or that has a client attached.
 #[test]

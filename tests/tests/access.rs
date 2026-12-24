@@ -229,6 +229,35 @@ fn saved_templates_restore_memory_with_a_new_identity() {
     );
     assert_eq!(sh(&b, "hostname"), b);
     assert_ne!(sh(&b, "cat /etc/machine-id"), sh(&a, "cat /etc/machine-id"));
+    // Saved by another pocket version: its memory cannot be used any more, its files can.
+    let key = t["templates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "mytpl")
+        .unwrap()["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let meta = env
+        .root
+        .join("data/pocket/templates")
+        .join(format!("snap-{key}"))
+        .join("meta.json");
+    let mut m: serde_json::Value = serde_json::from_slice(&std::fs::read(&meta).unwrap()).unwrap();
+    m["guest_proto"] = 6.into();
+    std::fs::write(&meta, m.to_string()).unwrap();
+    let c = format!("sv-c{id}");
+    let o = env.pocket(&["new", &c, "--template", "mytpl", "--no-repo", "--detach"]);
+    let text = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        o.status.success() && text.contains("starting from its files"),
+        "{text}"
+    );
+    assert_eq!(
+        sh(&c, "cat /work/state; ls /dev/shm; hostname"),
+        format!("configured\n{c}")
+    );
     // The original kept running and still works.
     assert_eq!(sh(&a, "cat /dev/shm/m"), "in-memory");
     let o = env.pocket(&["new", "--template", "nosuch", "--no-repo", "--detach"]);

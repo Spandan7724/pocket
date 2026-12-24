@@ -199,6 +199,9 @@ fn inside(env: &Env, vm: &str, script: &str) -> String {
         .to_string()
 }
 
+const POCKET_CAS: &str = "openssl storeutl -noout -text -certs \
+    /etc/ssl/certs/ca-certificates.crt | grep 'Subject:' | grep -ic pocket";
+
 /// A preset cache of its own, sharing the built base where the filesystem can.
 fn own_cache(assets: &Path, tag: &str) -> PathBuf {
     let dir = assets.join(format!("cache-{tag}-{}", std::process::id()));
@@ -245,9 +248,7 @@ fn the_account_inside_is_the_hosts() {
     let same_uid = format!("awk -F: '$3 == {uid}' /etc/passwd | wc -l");
     assert_eq!(inside(&env, "acct", &same_uid), "1");
     // The base is shared: only this machine's pocket CA may be trusted in it.
-    let cas = "openssl storeutl -noout -text -certs /etc/ssl/certs/ca-certificates.crt \
-               | grep 'Subject:' | grep -ic pocket";
-    assert_eq!(inside(&env, "acct", cas), "1");
+    assert_eq!(inside(&env, "acct", POCKET_CAS), "1");
 }
 
 #[test]
@@ -257,8 +258,27 @@ fn two_vms_share_one_tools_layer_and_update_apart() {
     let cache = own_cache(&assets, "tools");
     let env = Env::new("tools", &assets)
         .set("POCKET_PRESET_CACHE", cache.to_str().unwrap())
+        .with_templates(0)
         .with_agents(&["mu@0.5.2", "pi@1.10.0"]);
-    env.ok(&["new", "one", "--no-repo", "--detach"]);
+    // Saving a half-edited config during the long build costs neither the VM nor the layer.
+    let config = env.root.join("config/pocket/config.toml");
+    let good = std::fs::read(&config).unwrap();
+    std::thread::scope(|s| {
+        let first = s.spawn(|| env.ok(&["new", "one", "--no-repo", "--detach"]));
+        while !env.log().contains("build-tools") {
+            assert!(!first.is_finished(), "no builder VM was seen");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::fs::write(&config, "[tools\nagents = [").unwrap();
+        first.join().unwrap();
+    });
+    let o = env.pocket(&["new", "two", "--no-repo", "--detach"]);
+    let text = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        !o.status.success() && text.contains("config.toml"),
+        "{text}"
+    );
+    std::fs::write(&config, good).unwrap();
     env.ok(&["new", "two", "--no-repo", "--detach"]);
     let images = tools_images(&cache);
     assert_eq!(images.len(), 1, "{images:?}");
@@ -295,6 +315,20 @@ fn two_vms_share_one_tools_layer_and_update_apart() {
     assert_eq!(inside(&env, "one", "mu --version"), new);
     env.ok(&["new", "three", "--no-repo", "--detach"]);
     assert_eq!(inside(&env, "three", versions), old);
+    env.ok(&["bench", "--preset", "base", "--runs", "1", "--density", "0"]);
+    drop(env);
+
+    // Another pocket installation finds the layer in the shared cache: nothing of the
+    // machine that built it may come along, neither its CA nor the git settings it added.
+    let env = Env::new("tools2", &assets)
+        .set("POCKET_PRESET_CACHE", cache.to_str().unwrap())
+        .with_agents(&["pi@1.10.0", "mu@0.5.2"]);
+    env.ok(&["new", "far", "--no-repo", "--detach", "--ssh-agent"]);
+    assert_eq!(tools_images(&cache), images);
+    assert_eq!(inside(&env, "far", versions), old);
+    assert_eq!(inside(&env, "far", POCKET_CAS), "1");
+    let rewrites = "git config --system --get-regexp 'url.*insteadof' | wc -l";
+    assert_eq!(inside(&env, "far", rewrites), "0");
     drop(env);
     std::fs::remove_dir_all(cache).unwrap();
 }

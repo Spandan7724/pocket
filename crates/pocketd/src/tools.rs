@@ -53,13 +53,13 @@ const NPM: &str = include_str!("../../../guest/tools/npm.sh");
 
 const CLEANUP: &str = "rm -rf ~/.npm ~/.cache ~/.claude/downloads ~/.codex/tmp";
 
-/// Left out: what belongs to one VM (names, ids, DNS), mount points and caches.
+/// Left out: what belongs to one VM (names, ids, DNS, git settings pocket adds at boot), mount points and caches.
 const EXPORT: &str = "cd /run/pocket/disk/root/upper && tar --numeric-owner --xattrs \
     '--xattrs-include=*' --xattrs-exclude=trusted.overlay.origin \
     --xattrs-exclude=trusted.overlay.impure --xattrs-exclude=trusted.overlay.uuid --acls \
     --warning=no-file-changed --anchored \
     --exclude=./etc/hostname --exclude=./etc/hosts --exclude=./etc/machine-id \
-    --exclude=./etc/resolv.conf --exclude=./run --exclude=./tmp --exclude=./proc \
+    --exclude=./etc/resolv.conf --exclude=./etc/gitconfig --exclude=./run --exclude=./tmp --exclude=./proc \
     --exclude=./sys --exclude=./dev --exclude=./work \
     --exclude=./root/.npm --exclude=./root/.cache --exclude=./var/lib/apt/lists \
     --exclude=./var/cache/apt/archives -cf - . ; [ $? -le 1 ]";
@@ -120,6 +120,7 @@ impl Choice {
             ),
             NPM,
             CLEANUP,
+            presets::SCRUB,
             EXPORT,
         ] {
             h.update(part.as_bytes());
@@ -132,9 +133,10 @@ impl Choice {
     }
 }
 
-/// The digest of the layer new VMs get, `None` when nothing was chosen.
+/// The digest of the layer new VMs get, `None` when nothing was chosen (or the config
+/// cannot be read).
 pub fn current_digest() -> Option<String> {
-    let choice = crate::config::tools_choice();
+    let choice = crate::config::tools_choice().ok()?;
     if choice.is_empty() {
         return None;
     }
@@ -149,7 +151,10 @@ pub async fn ensure(
     base: &Image,
     progress: &(dyn Fn(&str) + Send + Sync),
 ) -> R<Option<Image>> {
-    let choice = crate::config::tools_choice();
+    let choice = crate::config::tools_choice().map_err(|e| {
+        err(ErrorCode::BadRequest, e)
+            .hint("fix the file; new VMs would silently miss the tools chosen in it")
+    })?;
     if choice.is_empty() {
         return Ok(None);
     }
@@ -191,6 +196,13 @@ pub async fn ensure(
         script: CLEANUP,
         env: vec![],
         as_user: true,
+    });
+    // The layer may be used with another pocket CA later, like the base.
+    steps.push(Step {
+        what: "removing traces of the builder",
+        script: presets::SCRUB,
+        env: vec![],
+        as_user: false,
     });
     let layers = Layers {
         base: base.clone(),
