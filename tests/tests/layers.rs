@@ -22,6 +22,7 @@ fn configure(ctl: &mut Control, account: Option<Account>) -> Option<String> {
         machine_id: "ab".repeat(16),
         net_mode: NetMode::Proxy,
         account,
+        project: None,
     });
     match r {
         Ok(Reply::Configured { user }) => user,

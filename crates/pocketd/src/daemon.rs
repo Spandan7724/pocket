@@ -145,6 +145,9 @@ pub struct Meta {
     /// The account to create inside; `None` keeps the image's own user.
     #[serde(default)]
     pub account: Option<pocket_proto::guest::Account>,
+    /// Where the project appears inside; `None` is `/work`, as before v2.
+    #[serde(default)]
+    pub project_path: Option<String>,
     #[serde(default)]
     pub allow: Vec<String>,
     #[serde(default)]
@@ -1094,6 +1097,7 @@ impl Daemon {
                         _ => pocket_proto::guest::NetMode::Proxy,
                     },
                     account: meta.account.clone(),
+                    project: meta.project_path.clone(),
                 })
                 .await
                 .map_err(|e| err(ErrorCode::Guest, format!("configure guest: {e}")))?;

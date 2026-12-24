@@ -10,6 +10,7 @@ mod netshim;
 mod notify;
 mod ports;
 mod process;
+mod project;
 mod reaper;
 mod replay;
 mod session;

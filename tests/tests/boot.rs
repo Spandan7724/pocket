@@ -117,6 +117,7 @@ fn boots_as_pid1_with_overlay_root_and_reports_ready() {
         machine_id: "00112233445566778899aabbccddeeff".into(),
         net_mode: pocket_proto::guest::NetMode::Proxy,
         account: None,
+        project: None,
     });
     assert_eq!(r, Ok(Reply::Configured { user: None }));
     assert_eq!(sh(&mut ctl, u, "hostname").trim(), "configured");

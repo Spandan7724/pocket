@@ -149,12 +149,16 @@ fn handle(id: u64, req: HostReq) -> Result<Reply, GuestError> {
             machine_id,
             net_mode,
             account,
+            project,
         } => {
             sealed()?;
             let user = match &account {
                 Some(a) => Some(crate::users::ensure_account(a).map_err(io_err("create account"))?),
                 None => crate::users::lookup(FALLBACK_USER).map(|u| u.name),
             };
+            if let Some(p) = &project {
+                crate::project::mount(p, user.as_deref()).map_err(io_err("project folder"))?;
+            }
             set_identity(&hostname, &machine_id)?;
             sys::add_entropy(&rng_seed).map_err(io_err("rng seed"))?;
             if time_unix_nanos > 0 {

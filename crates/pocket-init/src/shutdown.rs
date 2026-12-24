@@ -63,7 +63,9 @@ pub fn shutdown(timeout_ms: u32) -> Result<(), String> {
     unsafe { libc::sync() };
     let mut errs = vec![];
     let old_home = std::path::Path::new(DISK).join("home").is_dir();
-    for m in ["/tmp", "/home", "/work"] {
+    // Before `/tmp`: a project can lie in it.
+    let project = crate::project::mounted();
+    for m in [project.as_deref().unwrap_or("/work"), "/tmp", "/home"] {
         if m == "/home" && !old_home {
             continue;
         }

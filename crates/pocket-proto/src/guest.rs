@@ -15,7 +15,7 @@ use crate::frame::Validate;
 use crate::{ProtoError, invalid};
 
 /// Bump on every change to the types in this module.
-pub const PROTO_VERSION: u32 = 7;
+pub const PROTO_VERSION: u32 = 8;
 
 pub const CONTROL_PORT: u32 = 1024;
 pub const STREAM_PORT: u32 = 1025;
@@ -107,6 +107,31 @@ pub fn valid_home(p: &str) -> bool {
             .contains(&p[1..].split('/').next().unwrap_or(""))
 }
 
+/// A path where the project can appear in the VM: absolute, plain, and not where the system
+/// itself lives. Projects elsewhere appear at `/work/<name>`.
+pub fn valid_project(p: &str) -> bool {
+    let Some(rest) = p.strip_prefix('/') else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    let plain = p.len() <= 1024
+        && !p.chars().any(char::is_control)
+        && parts
+            .iter()
+            .all(|c| !["", ".", ".."].contains(c) && c.len() <= 255);
+    let system = [
+        "bin", "boot", "dev", "etc", "lib", "lib32", "lib64", "libx32", "proc", "root", "run",
+        "sbin", "sys", "usr",
+    ];
+    // Folders the VM has itself; a project lies in them, never over them.
+    let shared = ["home", "media", "mnt", "opt", "srv", "tmp", "var", "work"];
+    let var = |sub: &str| ["home", "tmp"].contains(&sub) && parts.len() > 2;
+    plain
+        && !system.contains(&parts[0])
+        && (parts.len() > 1 || !shared.contains(&parts[0]))
+        && (parts[0] != "var" || var(parts[1]))
+}
+
 impl Account {
     pub fn valid(&self) -> bool {
         valid_user_name(&self.name)
@@ -141,6 +166,8 @@ pub enum HostReq {
         /// The account sessions run as, created when missing; `None` keeps the image's own
         /// (`dev` if it has one, else root).
         account: Option<Account>,
+        /// Where the project appears, see [`valid_project`]; `None` keeps it at `/work`.
+        project: Option<String>,
     },
     /// The request id doubles as the exec id for [`StreamOpen::ExecIo`]. `user` is a
     /// guest account name (`None` = root).
@@ -564,11 +591,16 @@ impl Validate for HostMsg {
                 env: e,
                 machine_id,
                 account,
+                project,
                 ..
             } => {
                 check(
                     account.as_ref().is_none_or(Account::valid),
                     "invalid account",
+                )?;
+                check(
+                    project.as_deref().is_none_or(valid_project),
+                    "invalid project path",
                 )?;
                 check(valid_hostname(hostname), "invalid hostname")?;
                 check(valid_machine_id(machine_id), "invalid machine id")?;
@@ -880,6 +912,48 @@ mod tests {
     }
 
     #[test]
+    fn projects_never_cover_the_system() {
+        for ok in [
+            "/home/sam/web",
+            "/home/sam/a b/ü",
+            "/data",
+            "/data/x",
+            "/tmp/x",
+            "/opt/x",
+            "/srv/www",
+            "/var/home/sam/x",
+            "/work/x",
+            "/mnt/disk",
+        ] {
+            assert!(valid_project(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "/",
+            "x",
+            "/home",
+            "/tmp",
+            "/opt",
+            "/var",
+            "/var/home",
+            "/var/lib/x",
+            "/work",
+            "/etc/x",
+            "/usr/local/x",
+            "/root/x",
+            "/run/x",
+            "/proc/1",
+            "/home/sam/../x",
+            "/home//x",
+            "/home/sam/",
+            "/home/./x",
+            "/home/a\nb",
+        ] {
+            assert!(!valid_project(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn accounts_cannot_smuggle_passwd_fields() {
         let ok = Account {
             name: "sam.doe-1".into(),
@@ -948,6 +1022,7 @@ mod tests {
                     home: "/home/sam".into(),
                     shell: "fish".into(),
                 }),
+                project: Some("/home/sam/code/web app".into()),
             },
             HostReq::Seal { account: None },
             HostReq::Exec {
