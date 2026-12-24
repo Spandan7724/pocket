@@ -19,34 +19,70 @@ const ALONE: &[&str] = &[
     "boot::boot_time_to_ready",
 ];
 
-/// What these need in the temporary folder, in MiB: they save the memory of a VM of the default
-/// size. Three at once overran the 80% of a tmpfs that systemd grants one user.
-const LARGE: &[(&str, u64)] = &[
+/// Peaks in MiB: files in the temporary folder, and those together with the memory of the VMs
+/// (the folder is often a tmpfs).
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct Need {
+    tmp: u64,
+    memory: u64,
+}
+
+const fn need(tmp: u64, memory: u64) -> Need {
+    Need { tmp, memory }
+}
+
+/// Measured. Three that save a VM's memory at once overran the part of a tmpfs that one user
+/// gets; the two with logins together took 16 GB.
+const LARGE: &[(&str, Need)] = &[
     (
-        "files_more::a_secret_follows_the_include_list_into_and_out_of_new_vms",
-        4300,
+        "logins::chatgpt_logins_work_renew_and_stay_outside",
+        need(750, 9500),
     ),
-    (
-        "files_more::a_saved_template_without_a_project_starts_in_its_files",
-        4300,
-    ),
+    ("logins::api_keys_work_and_stay_outside", need(750, 7800)),
     (
         "layers::two_vms_share_one_tools_layer_and_update_apart",
-        4300,
+        need(4300, 6200),
     ),
     (
         "setup::every_agent_updates_itself_and_languages_are_there",
-        3000,
+        need(3000, 6100),
     ),
-    ("hostport::one_host_port_and_only_while_it_is_open", 2200),
-    ("speed::unusable_hibernation_memory_costs_no_files", 2100),
+    (
+        "files_more::a_secret_follows_the_include_list_into_and_out_of_new_vms",
+        need(4300, 4600),
+    ),
+    (
+        "files_more::a_saved_template_without_a_project_starts_in_its_files",
+        need(4300, 4600),
+    ),
     (
         "egress::package_managers_work_through_the_dev_profile",
-        1600,
+        need(1600, 3800),
+    ),
+    (
+        "hostport::one_host_port_and_only_while_it_is_open",
+        need(2200, 2600),
+    ),
+    (
+        "tui::base_has_the_common_tools_and_the_tools_layer_every_agent",
+        need(750, 2600),
+    ),
+    ("usability::sidekernel_checklist", need(750, 2400)),
+    (
+        "speed::unusable_hibernation_memory_costs_no_files",
+        need(2100, 2300),
+    ),
+    (
+        "secrets::credentials_are_injected_and_never_enter_the_guest",
+        need(750, 1900),
+    ),
+    (
+        "speed::project_setup_becomes_a_snapshot_template",
+        need(750, 1100),
     ),
 ];
 /// Enough for any other test.
-const USUAL: u64 = 750;
+const USUAL: Need = need(750, 750);
 
 struct Test {
     binary: PathBuf,
@@ -56,11 +92,11 @@ struct Test {
 }
 
 impl Test {
-    fn space(&self) -> u64 {
+    fn need(&self) -> Need {
         LARGE
             .iter()
             .find(|(id, _)| *id == self.id)
-            .map_or(USUAL, |(_, mib)| *mib)
+            .map_or(USUAL, |(_, n)| *n)
     }
 }
 
@@ -68,27 +104,33 @@ impl Test {
 struct Queue {
     waiting: Vec<Test>,
     running: usize,
-    space: u64,
+    used: Need,
 }
 
 impl Queue {
     /// The first test there is room for; with nothing running, the first in any case.
-    fn take(&mut self, room: u64) -> Option<Test> {
-        let fits = |t: &Test| self.running == 0 || self.space + t.space() <= room;
+    fn take(&mut self, room: Need) -> Option<Test> {
+        let fits = |t: &Test| {
+            let n = t.need();
+            self.running == 0
+                || (self.used.tmp + n.tmp <= room.tmp && self.used.memory + n.memory <= room.memory)
+        };
         let t = self.waiting.remove(self.waiting.iter().position(fits)?);
         self.running += 1;
-        self.space += t.space();
+        self.used.tmp += t.need().tmp;
+        self.used.memory += t.need().memory;
         Some(t)
     }
 
     fn done(&mut self, t: &Test) {
         self.running -= 1;
-        self.space -= t.space();
+        self.used.tmp -= t.need().tmp;
+        self.used.memory -= t.need().memory;
     }
 }
 
 /// MiB from `df --output=fstype,size,used,avail -B1M`.
-fn room(df: &str) -> Option<u64> {
+fn tmp_room(df: &str) -> Option<u64> {
     let mut f = df.lines().last()?.split_whitespace();
     let kind = f.next()?;
     let mut n = f.map(|v| v.parse::<u64>().ok());
@@ -99,12 +141,16 @@ fn room(df: &str) -> Option<u64> {
     })
 }
 
-/// Four at a time on 4 CPUs beat two (132 s against 193 s). Eight took 11 GB, in VMs and in a
-/// tmpfs `/tmp`. Free memory counts, not all of it: a developer's machine has more to do.
-fn default_jobs(cpus: usize, free_gib: usize) -> usize {
-    cpus.min(free_gib / 2).clamp(2, 8)
+/// 85% of the free memory: a developer's machine has more to do.
+fn memory_room(meminfo: &str) -> Option<u64> {
+    let line = meminfo
+        .lines()
+        .find_map(|l| l.strip_prefix("MemAvailable:"))?;
+    let kib: u64 = line.split_whitespace().next()?.parse().ok()?;
+    Some(kib / 1024 * 85 / 100)
 }
 
+/// Four at a time on 4 CPUs beat two (132 s against 193 s).
 fn jobs() -> Result<usize> {
     if let Ok(n) = std::env::var("POCKET_TEST_JOBS") {
         return match n.parse() {
@@ -113,12 +159,7 @@ fn jobs() -> Result<usize> {
         };
     }
     let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let kib = fs::read_to_string("/proc/meminfo")?
-        .lines()
-        .find_map(|l| l.strip_prefix("MemAvailable:")?.split_whitespace().next())
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0);
-    Ok(default_jobs(cpus, kib >> 20))
+    Ok(cpus.clamp(2, 8))
 }
 
 /// (test file, binary) for every test target of `pocket-tests`.
@@ -150,11 +191,13 @@ pub fn run(env: &[(&str, &Path)]) -> Result {
             .args(["--output=fstype,size,used,avail", "-B1M"])
             .arg(&tmp),
     )?;
-    let Some(room) = room(&df) else {
-        bail!("df {}: unexpected output: {df}", tmp.display());
+    let meminfo = fs::read_to_string("/proc/meminfo")?;
+    let (Some(space), Some(memory)) = (tmp_room(&df), memory_room(&meminfo)) else {
+        bail!("cannot tell how much room there is: {df}{meminfo}");
     };
+    let room = need(space, memory);
     step(&format!(
-        "integration tests (KVM), up to {jobs} at a time in {room} MiB of {}",
+        "integration tests (KVM), up to {jobs} at a time in {memory} MiB of memory and {space} MiB of {}",
         tmp.display()
     ));
     let built = output(
@@ -228,7 +271,7 @@ pub fn run(env: &[(&str, &Path)]) -> Result {
     let queue = Mutex::new(Queue {
         waiting: pool,
         running: 0,
-        space: 0,
+        used: Need::default(),
     });
     let freed = Condvar::new();
     std::thread::scope(|s| {
@@ -284,43 +327,56 @@ mod tests {
         ids.iter().map(test).collect()
     }
 
-    #[test]
-    fn tests_that_need_much_space_wait_for_each_other() {
-        let mut q = Queue {
-            waiting: tests(&[LARGE[0].0, LARGE[1].0, LARGE[2].0, "a::small", "a::other"]),
+    fn queue(ids: &[&str]) -> Queue {
+        Queue {
+            waiting: tests(ids),
             running: 0,
-            space: 0,
-        };
-        let first = q.take(8000).unwrap();
-        assert_eq!(first.id, LARGE[0].0);
-        assert_eq!(q.take(8000).unwrap().id, "a::small");
-        assert_eq!(q.take(8000).unwrap().id, "a::other");
-        assert!(q.take(8000).is_none());
+            used: Need::default(),
+        }
+    }
+
+    #[test]
+    fn tests_that_need_much_wait_for_each_other() {
+        let [a, b, c] = ["files_more::a_sec", "files_more::a_sav", "layers::two"]
+            .map(|p| LARGE.iter().find(|(id, _)| id.starts_with(p)).unwrap().0);
+        let mut q = queue(&[a, b, c, "a::small", "a::other"]);
+        let room = need(8000, 100_000);
+        let first = q.take(room).unwrap();
+        assert_eq!(first.id, a);
+        assert_eq!(q.take(room).unwrap().id, "a::small");
+        assert_eq!(q.take(room).unwrap().id, "a::other");
+        assert!(q.take(room).is_none());
         q.done(&first);
-        assert_eq!(q.take(8000).unwrap().id, LARGE[1].0);
-        assert!(q.take(8000).is_none());
-        // Too little space for even one: it is tried, not waited for forever.
+        assert_eq!(q.take(room).unwrap().id, b);
+        assert!(q.take(room).is_none());
+        // Too little for even one: it is tried, not waited for forever.
         q.running = 0;
-        assert_eq!(q.take(10).unwrap().id, LARGE[2].0);
+        assert_eq!(q.take(need(10, 10)).unwrap().id, c);
+    }
+
+    #[test]
+    fn memory_is_shared_out_like_the_folder() {
+        let (a, b) = (LARGE[0].0, LARGE[1].0);
+        let mut q = queue(&[a, b, "a::small"]);
+        let room = need(100_000, 12_000);
+        let first = q.take(room).unwrap();
+        assert_eq!(q.take(room).unwrap().id, "a::small");
+        assert!(q.take(room).is_none());
+        q.done(&first);
+        assert_eq!(q.take(room).unwrap().id, b);
+        assert_eq!(q.used.memory, LARGE[1].1.memory + USUAL.memory);
+        let info = "MemTotal: 32000000 kB\nMemAvailable:   20480000 kB\n";
+        assert_eq!(memory_room(info), Some(17_000));
+        assert_eq!(memory_room("MemTotal: 1 kB"), None);
     }
 
     #[test]
     fn one_user_gets_a_part_of_a_tmpfs() {
-        let df = |l: &str| room(&format!("Type  1M-blocks  Used Avail\n{l}\n"));
+        let df = |l: &str| tmp_room(&format!("Type  1M-blocks  Used Avail\n{l}\n"));
         assert_eq!(df("tmpfs 15896 4373 11524"), Some(8343));
         assert_eq!(df("tmpfs 15896 13000 2896"), Some(0));
         assert_eq!(df("ext4 72000 58000 14000"), Some(14000));
         assert_eq!(df("tmpfs - - -"), None);
-    }
-
-    #[test]
-    fn as_many_at_a_time_as_the_machine_takes() {
-        assert_eq!(default_jobs(32, 18), 8);
-        assert_eq!(default_jobs(32, 12), 6);
-        assert_eq!(default_jobs(4, 14), 4);
-        assert_eq!(default_jobs(4, 5), 2);
-        assert_eq!(default_jobs(2, 1), 2);
-        assert_eq!(default_jobs(128, 512), 8);
     }
 
     #[test]
