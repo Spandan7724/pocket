@@ -22,7 +22,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use pocket_proto::rpc::{
-    Check, NetEntry, NewPocket, Pick, PocketInfo, Request, Response, Topic, Verdict,
+    Check, NetEntry, NewPocket, PocketInfo, Request, Response, ReviewOf, Topic, Verdict,
 };
 
 use crate::client::Client;
@@ -51,9 +51,15 @@ enum Cmd {
         name: Option<String>,
         #[arg(long)]
         preset: Option<String>,
-        /// Repository to clone in (default: the repo containing the current directory).
+        /// Project folder to copy in (default: the repository around the current directory).
         #[arg(long, conflicts_with = "no_repo")]
         repo: Option<PathBuf>,
+        /// A secret file of the project (such as .env) its pockets may have, from now on.
+        #[arg(long, conflicts_with = "no_repo")]
+        include: Vec<String>,
+        /// Copy the project without asking, even if it is very large.
+        #[arg(long, short)]
+        yes: bool,
         #[arg(long)]
         no_repo: bool,
         #[arg(long)]
@@ -243,7 +249,7 @@ enum Cmd {
     Apply {
         pocket: String,
         /// Take the last apply back.
-        #[arg(long, conflicts_with_all = ["mine", "vm", "both", "mode"])]
+        #[arg(long, conflicts_with_all = ["pick", "mode"])]
         undo: bool,
         /// Where both sides changed the same thing, keep yours.
         #[arg(long, group = "pick")]
@@ -254,6 +260,9 @@ enum Cmd {
         /// … keep both, between conflict markers.
         #[arg(long, group = "pick")]
         both: bool,
+        /// Bring the pocket's commits, too, onto the current branch.
+        #[arg(long, conflicts_with = "undo")]
+        commits: bool,
         /// Don't ask before writing.
         #[arg(long, short)]
         yes: bool,
@@ -287,11 +296,26 @@ enum Cmd {
         #[arg(long)]
         base: Option<String>,
     },
-    /// Bring the host's latest base branch into the pocket.
+    /// Bring your edits of the folder into the pocket. Asks where you both changed the same thing.
     Sync {
         pocket: String,
-        /// Rebase the pocket branch instead of merging.
-        #[arg(long)]
+        /// Where both sides changed the same thing, take yours.
+        #[arg(long, group = "pick")]
+        mine: bool,
+        /// … keep the pocket's.
+        #[arg(long, group = "pick")]
+        vm: bool,
+        /// … keep both, between conflict markers.
+        #[arg(long, group = "pick")]
+        both: bool,
+        /// Don't ask before writing.
+        #[arg(long, short)]
+        yes: bool,
+        /// Instead: merge the commits of the branch the pocket started from.
+        #[arg(long, conflicts_with = "pick")]
+        commits: bool,
+        /// With --commits: rebase the pocket's branch on them.
+        #[arg(long, requires = "commits")]
         rebase: bool,
     },
     /// Pending requests that need you: blocked destinations, ssh signatures.
@@ -390,6 +414,13 @@ enum ConfigCmd {
         #[arg(long, short)]
         yes: bool,
     },
+    /// Secret files of this project that its pockets may have. Without a path: list them.
+    Include {
+        path: Vec<PathBuf>,
+        /// Keep these files out again.
+        #[arg(long)]
+        remove: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -441,21 +472,97 @@ fn repo_root(start: &Path) -> Option<PathBuf> {
     }
 }
 
-/// `.` = the most recent pocket for the current directory's repository.
+fn pockets(c: &mut Client) -> Result<Vec<PocketInfo>> {
+    match c.request(Request::List)? {
+        Response::Pockets(l) => Ok(l),
+        _ => Err(CliError::new("internal", 70, "unexpected reply")),
+    }
+}
+
+/// The repository around `cwd`. One that covers the whole home is not a project.
+fn repo_here(cwd: &Path) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").and_then(|h| Path::new(&h).canonicalize().ok());
+    let root = repo_root(cwd)?;
+    let root = root.canonicalize().unwrap_or(root);
+    home.is_none_or(|h| !h.starts_with(&root)).then_some(root)
+}
+
+/// The project folder around the current directory: a folder that has a pocket, a repository,
+/// or else the directory itself.
+fn project_folder(pockets: &[PocketInfo]) -> Result<PathBuf> {
+    let cwd = std::env::current_dir()
+        .and_then(|d| d.canonicalize())
+        .map_err(|e| CliError::io("current directory", e))?;
+    Ok(pockets
+        .iter()
+        .filter_map(|p| p.repo_path.clone())
+        .filter(|p| cwd.starts_with(p))
+        .chain(repo_here(&cwd))
+        .max_by_key(|p| p.components().count())
+        .unwrap_or(cwd))
+}
+
+fn include(c: &mut Client, paths: Vec<PathBuf>, remove: bool, j: bool) -> Result<u8> {
+    let cwd = std::env::current_dir()
+        .and_then(|d| d.canonicalize())
+        .map_err(|e| CliError::io("current directory", e))?;
+    let folder = project_folder(&pockets(c)?)?;
+    let mut names = vec![];
+    for p in &paths {
+        let full = cwd.join(p);
+        // The parent only: the file may be a link, or gone.
+        let full = match (full.parent().map(Path::canonicalize), full.file_name()) {
+            (Some(Ok(d)), Some(n)) => d.join(n),
+            _ => full.clone(),
+        };
+        let rel = full.strip_prefix(&folder).ok().and_then(Path::to_str);
+        names.push(rel.map(String::from).ok_or_else(|| {
+            CliError::usage(format!("{} is not in {}", p.display(), folder.display()))
+        })?);
+    }
+    let changed = !names.is_empty();
+    let (add, gone) = if remove {
+        (vec![], names)
+    } else {
+        (names, vec![])
+    };
+    let r = c.request(Request::Include {
+        folder: folder.clone(),
+        add,
+        remove: gone,
+    })?;
+    let Response::Paths(list) = r else {
+        return Err(CliError::new("internal", 70, "unexpected reply"));
+    };
+    if j {
+        json(&list);
+        return Ok(0);
+    }
+    if list.is_empty() {
+        println!(
+            "no secret files of {} go into its pockets",
+            folder.display()
+        );
+    } else {
+        println!("pockets of {} may have:", folder.display());
+        for p in list {
+            println!("  {p}");
+        }
+        println!("Anything in a pocket can read these files and send them away.");
+    }
+    if changed {
+        println!("New pockets follow this; an existing one after `pocket sync NAME`.");
+    }
+    Ok(0)
+}
+
+/// `.` = the most recent pocket for the current directory's project.
 fn resolve_pocket(c: &mut Client, p: &str) -> Result<String> {
     if p != "." {
         return Ok(p.to_string());
     }
-    let cwd = std::env::current_dir().map_err(|e| CliError::io("current directory", e))?;
-    let root = repo_root(&cwd).ok_or_else(|| {
-        CliError::usage(
-            "`.` means the pocket of the current repository, but this is not a git repository",
-        )
-    })?;
-    let root = root.canonicalize().unwrap_or(root);
-    let Response::Pockets(list) = c.request(Request::List)? else {
-        return Err(CliError::new("internal", 70, "unexpected reply"));
-    };
+    let list = pockets(c)?;
+    let root = project_folder(&list)?;
     list.into_iter()
         .filter(|p| p.repo_path.as_deref() == Some(root.as_path()))
         .max_by_key(|p| p.created_at)
@@ -527,6 +634,8 @@ fn default_new(name: Option<String>, preset: Option<String>, repo: Option<PathBu
         term: std::env::var("TERM").ok(),
         secrets: None,
         copy_secrets: vec![],
+        large: false,
+        include: vec![],
         sync_config: true,
         ssh_agent: false,
         auto_forward: true,
@@ -666,6 +775,12 @@ fn progress_printer(json: bool) -> impl FnMut(&str) {
     let tty = term::is_tty(2);
     move |stage: &str| {
         if json {
+            return;
+        }
+        // Not a stage that passes: something to read.
+        if let Some(note) = stage.strip_prefix("note: ") {
+            let clear = if tty { "\r\x1b[2K" } else { "" };
+            eprintln!("{clear}{note}");
             return;
         }
         if tty {
@@ -812,6 +927,8 @@ fn run(cli: Cli) -> Result<u8> {
 fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
     match cmd {
         Cmd::New {
+            yes,
+            include,
             name,
             preset,
             repo,
@@ -891,9 +1008,11 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
             } else {
                 let cwd =
                     std::env::current_dir().map_err(|e| CliError::io("current directory", e))?;
-                repo_root(&cwd).map(|r| r.canonicalize().unwrap_or(r))
+                repo_here(&cwd)
             };
-            let req = NewPocket {
+            let mut req = NewPocket {
+                large: yes,
+                include,
                 kind: Default::default(),
                 name,
                 preset,
@@ -946,7 +1065,6 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
                      LAN. Only the host's loopback stays out of reach."
                 );
             }
-            let mut req = req;
             if let Some(repo) = req.repo.clone()
                 && let Some((path, p)) = project::load(&repo)?
             {
@@ -959,8 +1077,17 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
                 }
             }
             let started = std::time::Instant::now();
-            let r = c.request_with(Request::NewPocket(req), progress_printer(j));
+            let mut r = c.request_with(Request::NewPocket(req.clone()), progress_printer(j));
             end_progress();
+            if let Err(e) = &r
+                && e.code == "needs_yes"
+                && !j
+                && confirm(&format!("{}. Go on?", e.message))
+            {
+                req.large = true;
+                r = c.request_with(Request::NewPocket(req), progress_printer(j));
+                end_progress();
+            }
             let Response::Pocket(p) = r? else {
                 return Err(CliError::new("internal", 70, "unexpected reply"));
             };
@@ -1603,6 +1730,7 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
             mine,
             vm,
             both,
+            commits,
             yes,
             squash: false,
             merge: false,
@@ -1610,13 +1738,12 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
             ..
         } => {
             let p = resolve_pocket(c, &pocket)?;
-            let pick = match (mine, vm, both) {
-                (true, ..) => Some(Pick::Mine),
-                (_, true, _) => Some(Pick::Vm),
-                (.., true) => Some(Pick::Both),
-                _ => None,
+            let want = if commits {
+                ReviewOf::Commits
+            } else {
+                ReviewOf::Apply
             };
-            review::apply(c, &p, pick, yes, j)
+            review::apply(c, &p, want, review::pick(mine, vm, both), yes, j)
         }
         Cmd::Apply {
             pocket,
@@ -1665,7 +1792,20 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
                 j,
             )
         }
-        Cmd::Sync { pocket, rebase } => {
+        Cmd::Sync {
+            pocket,
+            mine,
+            vm,
+            both,
+            yes,
+            commits: false,
+            ..
+        } => {
+            let p = resolve_pocket(c, &pocket)?;
+            let pick = review::pick(mine, vm, both);
+            review::apply(c, &p, ReviewOf::Sync, pick, yes, j)
+        }
+        Cmd::Sync { pocket, rebase, .. } => {
             let p = resolve_pocket(c, &pocket)?;
             text_reply(c.request(Request::Sync { pocket: p, rebase })?, j)
         }
@@ -1813,6 +1953,9 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
             from_gh,
         } => secrets::login(c, &provider, name, from_codex, from_gh, j),
         Cmd::Secrets { cmd } => secrets::secrets(c, cmd, j),
+        Cmd::Config {
+            cmd: ConfigCmd::Include { path, remove },
+        } => include(c, path, remove, j),
         Cmd::Config {
             cmd: ConfigCmd::Pull { pocket, yes },
         } => config_pull(c, &pocket, yes, j),

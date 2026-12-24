@@ -3,7 +3,7 @@
 
 use std::io::{BufRead, IsTerminal, Write};
 
-use pocket_proto::rpc::{FileStatus, FolderReview, Pick, Request, Response};
+use pocket_proto::rpc::{FileStatus, FolderReview, Pick, Request, Response, ReviewOf};
 
 use crate::client::Client;
 use crate::error::{CliError, Result};
@@ -21,10 +21,19 @@ fn paint(on: bool, code: &str, s: &str) -> String {
     }
 }
 
-fn ask_daemon(c: &mut Client, pocket: &str, diff: bool) -> Result<FolderReview> {
+pub fn pick(mine: bool, vm: bool, both: bool) -> Option<Pick> {
+    match (mine, vm, both) {
+        (true, ..) => Some(Pick::Mine),
+        (_, true, _) => Some(Pick::Vm),
+        (.., true) => Some(Pick::Both),
+        _ => None,
+    }
+}
+
+pub fn of(c: &mut Client, pocket: &str, want: ReviewOf) -> Result<FolderReview> {
     match c.request(Request::Review {
         pocket: pocket.into(),
-        diff,
+        want,
     })? {
         Response::Review(r) => Ok(r),
         _ => Err(CliError::new("internal", 70, "unexpected reply")),
@@ -32,7 +41,7 @@ fn ask_daemon(c: &mut Client, pocket: &str, diff: bool) -> Result<FolderReview> 
 }
 
 pub fn diff(c: &mut Client, pocket: &str, json: bool) -> Result<u8> {
-    let r = ask_daemon(c, pocket, true)?;
+    let r = of(c, pocket, ReviewOf::Diff)?;
     if json {
         println!("{}", serde_json::to_string(&r).unwrap());
         return Ok(0);
@@ -93,6 +102,9 @@ fn notes(r: &FolderReview) {
 
 fn list(r: &FolderReview) {
     let on = color();
+    for (id, subject) in &r.commits {
+        println!("  {} {id} {subject}", paint(on, "36", "commit  "));
+    }
     for c in &r.changes {
         let (mark, code) = match c.status {
             FileStatus::New => ("new     ", "32"),
@@ -104,6 +116,24 @@ fn list(r: &FolderReview) {
     for c in &r.conflicts {
         println!("  {} {}  {}", paint(on, "1;35", "conflict"), c.path, c.why);
     }
+}
+
+/// The changes as plain lines, for the dashboard's question.
+pub fn summary(r: &FolderReview) -> String {
+    let mut out = vec![];
+    for c in &r.changes {
+        let mark = match c.status {
+            FileStatus::New => "new",
+            FileStatus::Changed => "changed",
+            FileStatus::Deleted => "deleted",
+        };
+        let runs = c.runs.as_ref().map(|w| format!("  ! {w}"));
+        out.push(format!("{mark:<8} {}{}", c.path, runs.unwrap_or_default()));
+    }
+    for c in &r.conflicts {
+        out.push(format!("conflict {}  {}", c.path, c.why));
+    }
+    out.join("\n")
 }
 
 fn line() -> Option<String> {
@@ -123,21 +153,29 @@ fn ask(question: &str) -> Option<String> {
 pub fn apply(
     c: &mut Client,
     pocket: &str,
+    want: ReviewOf,
     pick: Option<Pick>,
     yes: bool,
     json: bool,
 ) -> Result<u8> {
-    let r = ask_daemon(c, pocket, false)?;
+    let r = of(c, pocket, want)?;
     let asking = !json && !yes && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     if !json {
-        if r.changes.is_empty() && r.conflicts.is_empty() {
-            println!("nothing to apply: {} is up to date", r.folder.display());
+        let none = r.changes.is_empty() && r.conflicts.is_empty() && r.commits.is_empty();
+        let folder = r.folder.display();
+        match want {
+            ReviewOf::Sync if none => println!("nothing to bring in: {pocket} is up to date"),
+            _ if none => println!("nothing to apply: {folder} is up to date"),
+            ReviewOf::Sync => println!("{folder} → {pocket}"),
+            _ => println!("{pocket} → {folder}"),
+        }
+        list(&r);
+        if want != ReviewOf::Sync {
             notes(&r);
+        }
+        if none {
             return Ok(0);
         }
-        println!("{pocket} → {}", r.folder.display());
-        list(&r);
-        notes(&r);
         println!();
     }
     let stop = || {
@@ -184,7 +222,12 @@ pub fn apply(
     if asking {
         let n = r.changes.len() + r.conflicts.len();
         let files = if n == 1 { "file" } else { "files" };
-        match ask(&format!("Write {n} {files}? [Y/n]")).as_deref() {
+        let to = if want == ReviewOf::Sync {
+            pocket
+        } else {
+            "your folder"
+        };
+        match ask(&format!("Write {n} {files} to {to}? [Y/n]")).as_deref() {
             Some("" | "y" | "yes") => {}
             _ => return stop(),
         }
@@ -192,6 +235,7 @@ pub fn apply(
     let done = c.request(Request::ApplyFiles {
         pocket: pocket.into(),
         token: r.token.clone(),
+        want,
         picks,
     })?;
     let Response::Text { text, .. } = done else {

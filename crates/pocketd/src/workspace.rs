@@ -54,9 +54,34 @@ async fn run(live: &Live, argv: &[&str], stdin: Option<Vec<u8>>, what: &str) -> 
 }
 
 /// The host folder of a VM: a git work tree, or any other folder.
+#[derive(Clone)]
 pub struct Folder {
     pub path: PathBuf,
     pub git: Option<RepoInfo>,
+}
+
+/// Folders that are never a project (V33).
+fn protected(p: &Path) -> Option<&'static str> {
+    let homes = [
+        std::env::var_os("HOME").map(PathBuf::from),
+        crate::account::home(),
+    ];
+    protected_by(p, &homes.into_iter().flatten().collect::<Vec<_>>())
+}
+
+fn protected_by(p: &Path, homes: &[PathBuf]) -> Option<&'static str> {
+    if p.parent().is_none() {
+        return Some("the whole system");
+    }
+    homes
+        .iter()
+        .map(|h| h.canonicalize().unwrap_or_else(|_| h.clone()))
+        .filter(|h| h.parent().is_some())
+        .find_map(|h| match h.strip_prefix(p) {
+            Ok(r) if r.as_os_str().is_empty() => Some("your home folder"),
+            Ok(_) => Some("a folder that holds your home folder"),
+            Err(_) => None,
+        })
 }
 
 pub fn resolve(p: &Path) -> R<Folder> {
@@ -68,7 +93,23 @@ pub fn resolve(p: &Path) -> R<Folder> {
     if !path.is_dir() {
         return Err(fail(std::io::ErrorKind::NotADirectory.into()));
     }
-    let git = pocket_git::repo_info(&path).ok();
+    if let Some(what) = protected(&path) {
+        return Err(err(
+            ErrorCode::BadRequest,
+            format!(
+                "{} is {what}; a VM gets a copy of one project folder",
+                path.display()
+            ),
+        )
+        .hint("run it in a project's folder, or use --no-repo for a VM without files"));
+    }
+    // Inside a repository that covers the whole home, such as one for dotfiles, the folder
+    // itself is the project.
+    let git = pocket_git::repo_info(&path).ok().filter(|g| {
+        g.toplevel
+            .canonicalize()
+            .is_ok_and(|t| protected(&t).is_none())
+    });
     let path = match &git {
         Some(g) => g.toplevel.canonicalize().map_err(fail)?,
         None => path,
@@ -199,4 +240,17 @@ async fn finish(live: &Live, info: &RepoInfo) -> R<()> {
     };
     set("user.name", &info.user_name).await?;
     set("user.email", &info.user_email).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_and_everything_above_it_are_no_projects() {
+        let homes = [PathBuf::from("/nowhere/homes/sam"), PathBuf::from("/")];
+        let no = |p: &str| protected_by(Path::new(p), &homes).is_some();
+        assert!(no("/") && no("/nowhere") && no("/nowhere/homes") && no("/nowhere/homes/sam"));
+        assert!(!no("/nowhere/homes/sam/app") && !no("/nowhere/homes/sa") && !no("/srv/app"));
+    }
 }

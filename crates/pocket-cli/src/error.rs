@@ -72,6 +72,7 @@ impl From<RpcError> for CliError {
             ErrorCode::Guest => "guest",
             ErrorCode::Image => "image",
             ErrorCode::Workspace => "workspace",
+            ErrorCode::NeedsYes => "needs_yes",
             ErrorCode::Internal => "internal",
         };
         CliError {

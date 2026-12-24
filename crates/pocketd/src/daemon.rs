@@ -524,6 +524,16 @@ impl Daemon {
             Some(p) => Some(workspace::resolve(p)?),
             None => None,
         };
+        if let Some(f) = &folder {
+            crate::project::include(self, &f.path, &req.include, &[])?;
+            if !req.large {
+                let d = self.clone();
+                let f = f.clone();
+                tokio::task::spawn_blocking(move || crate::project::check_size(&d, &f))
+                    .await
+                    .map_err(|e| err(ErrorCode::Internal, e.to_string()))??;
+            }
+        }
         let repo = folder.as_ref().and_then(|f| f.git.clone());
         let project_path = folder
             .as_ref()
@@ -813,7 +823,7 @@ impl Daemon {
                     workspace::refresh_index(&live).await?;
                 }
                 if let Some(text) = crate::project::left_out(&left) {
-                    progress(&text);
+                    progress(&format!("note: {text}"));
                 }
             }
             if let (false, Some((tpl, key)), Some(setup)) = (from_template, &template, &req.setup) {

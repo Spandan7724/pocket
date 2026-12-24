@@ -327,7 +327,7 @@ fn review_loop_escape_tests_guardrails_and_ssh_rewrite() {
     git(&repo, &["add", "d.txt"]);
     git(&repo, &["commit", "-qm", "host change"]);
     sh("git stash -q -u");
-    let out = env.ok(&["sync", &n]);
+    let out = env.ok(&["sync", &n, "--commits"]);
     eprintln!("{out}");
     assert_eq!(sh("cat d.txt").trim(), "from host");
 

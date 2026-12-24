@@ -27,6 +27,9 @@ pub enum WriteError {
     Io { path: String, source: io::Error },
     #[error(transparent)]
     Git(#[from] GitError),
+    /// Nothing was changed.
+    #[error("{0}")]
+    NotNow(String),
     #[error("journal: {0}")]
     Journal(String),
     /// The write failed and was taken back, but a file was edited twice during it: the

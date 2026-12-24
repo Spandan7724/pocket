@@ -450,3 +450,257 @@ python3 /tmp/tree.py"#
     assert!(!env.pocket(&["apply", &vm]).status.success());
     assert_eq!(env.ok(&["exec", &vm, "--", "echo", "alive"]), "alive\n");
 }
+
+#[test]
+fn host_edits_reach_a_running_vm() {
+    let Some(a) = kvm_or_skip() else { return };
+    let env = Env::new("sync", a.system.parent().unwrap());
+    for of in ALL {
+        let dir = folder(&env.root, of);
+        put(&dir, "shared.txt", SHARED);
+        let vm = format!("sync-{of:?}-{}", std::process::id()).to_lowercase();
+        new_vm(&env, &vm, &dir);
+        let sh = |script: &str| env.ok(&["exec", &vm, "--", "sh", "-ec", script]);
+        assert!(env.ok(&["sync", &vm]).contains("up to date"));
+
+        put(&dir, "shared.txt", &SHARED.replace("one", "ONE host"));
+        put(&dir, "from host/new.txt", "new\n");
+        put(&dir, ".env", "KEY=still-here\n");
+        sh("sed -i s/nine/NINE/ shared.txt; echo own > own.txt; echo KEY=vm > .env");
+        let before = content(&dir);
+        env.ok(&["sync", &vm]);
+        assert_eq!(
+            content(&dir),
+            before,
+            "{of:?}: sync changed the host folder"
+        );
+        let both = SHARED.replace("one", "ONE host").replace("nine", "NINE");
+        assert_eq!(sh("cat shared.txt"), both, "{of:?}");
+        assert_eq!(
+            sh("cat 'from host/new.txt' own.txt .env"),
+            "new\nown\nKEY=vm\n"
+        );
+        // What came from the host is not offered back to it.
+        let out = env.ok(&["apply", &vm]);
+        assert!(
+            out.contains("own.txt") && !out.contains("new.txt"),
+            "{of:?}: {out}"
+        );
+        assert_eq!(read(&dir, "shared.txt"), both);
+
+        // The same line on both sides is a question here, too.
+        put(&dir, "shared.txt", &both.replace("five", "5 host"));
+        sh("sed -i 's/five/5 vm/' shared.txt");
+        let o = env.pocket(&["sync", &vm]);
+        assert_eq!(o.status.code(), Some(5));
+        assert!(sh("cat shared.txt").contains("5 vm"));
+        env.ok(&["sync", "--mine", &vm]);
+        assert_eq!(sh("cat shared.txt"), both.replace("five", "5 host"));
+        assert!(env.ok(&["apply", &vm]).contains("nothing to apply"));
+
+        // Something the VM made and never told about is not overwritten.
+        sh("echo '*.log' >> .gitignore; echo vm > here.log");
+        put(&dir, "here.log", "host\n");
+        let o = env.pocket(&["sync", &vm]);
+        if !o.status.success() {
+            assert!(String::from_utf8_lossy(&o.stderr).contains("here.log"));
+        }
+        assert_eq!(sh("cat here.log"), "vm\n", "{of:?}");
+        env.ok(&["rm", "-f", &vm]);
+    }
+}
+
+#[test]
+fn commits_come_along_when_asked() {
+    let Some(a) = kvm_or_skip() else { return };
+    let env = Env::new("commits", a.system.parent().unwrap());
+    for of in [Of::Git, Of::Worktree] {
+        let dir = folder(&env.root, of);
+        git(&dir, &["config", "user.name", "Sam"]);
+        git(&dir, &["config", "user.email", "sam@example.com"]);
+        let vm = format!("commits-{of:?}-{}", std::process::id()).to_lowercase();
+        new_vm(&env, &vm, &dir);
+        let sh = |script: &str| env.ok(&["exec", &vm, "--", "sh", "-ec", script]);
+        let log = || git(&dir, &["log", "--reverse", "--format=%s"]);
+        let status = || git(&dir, &["status", "--porcelain"]);
+        let (before, status_before) = (content(&dir), status());
+        let branch = git(&dir, &["symbolic-ref", "HEAD"]);
+
+        // Two commits, one with the user's own edit in it, and an edit that is not committed.
+        sh("echo b > b.txt; git add b.txt; git commit -qm 'add b'
+            git add README.md; git commit -qm 'readme'; echo later > later.txt");
+        let out = env.ok(&["apply", "--commits", &vm]);
+        assert!(
+            out.contains("add b") && out.contains("2 commits"),
+            "{of:?}: {out}"
+        );
+        assert_eq!(log(), "first\nadd b\nreadme");
+        assert_eq!(git(&dir, &["symbolic-ref", "HEAD"]), branch);
+        assert_eq!(read(&dir, "b.txt"), "b\n");
+        assert_eq!(read(&dir, "README.md"), "hello\nnot committed\n");
+        let st = status();
+        assert!(
+            st.contains("?? later.txt") && !st.contains("README"),
+            "{of:?}: {st}"
+        );
+        assert!(
+            st.contains("D gone.txt"),
+            "{of:?}: the user's edit is gone: {st}"
+        );
+        let again = env.ok(&["apply", "--commits", &vm]);
+        assert!(again.contains("nothing to apply"), "{of:?}: {again}");
+
+        env.ok(&["apply", "--undo", &vm]);
+        assert_eq!(
+            (content(&dir), status()),
+            (before.clone(), status_before.clone())
+        );
+        assert_eq!(log(), "first");
+
+        // The host has a new commit: the VM's go on top, and staged work stops it.
+        put(&dir, "host.txt", "host\n");
+        git(&dir, &["add", "host.txt"]);
+        let o = env.pocket(&["apply", "--commits", &vm]);
+        assert_eq!(o.status.code(), Some(5));
+        assert!(String::from_utf8_lossy(&o.stderr).contains("staged"));
+        git(&dir, &["commit", "-qm", "host"]);
+        env.ok(&["apply", "--commits", &vm]);
+        assert_eq!(log(), "first\nhost\nadd b\nreadme");
+        assert_eq!(
+            (read(&dir, "b.txt"), read(&dir, "host.txt")),
+            ("b\n".into(), "host\n".into())
+        );
+        assert!(!status().contains("host.txt") && !status().contains(" b.txt"));
+
+        // After a commit of the user's own, undo leaves everything alone.
+        git(&dir, &["commit", "-qm", "more", "--allow-empty"]);
+        let now = content(&dir);
+        let o = env.pocket(&["apply", "--undo", &vm]);
+        assert_eq!(o.status.code(), Some(5));
+        assert_eq!((content(&dir), log().ends_with("more")), (now, true));
+        env.ok(&["rm", "-f", &vm]);
+    }
+}
+
+#[test]
+fn folders_that_are_no_project_and_very_large_ones() {
+    let Some(a) = kvm_or_skip() else { return };
+    let env = Env::new("guard", a.system.parent().unwrap());
+    let home = env.root.join("home");
+    let new = |dir: &Path, more: &[&str]| {
+        let d = dir.to_str().unwrap();
+        let args = [
+            &["new", "g", "--preset", "base", "--detach", "--repo", d],
+            more,
+        ]
+        .concat();
+        env.pocket(&args)
+    };
+    for d in [Path::new("/"), &home, &env.root, Path::new("/home")] {
+        let o = new(d, &["--yes"]);
+        assert_eq!(o.status.code(), Some(2), "{d:?}");
+        let said = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(
+            said.contains("home folder") || said.contains("whole system"),
+            "{said}"
+        );
+    }
+    // A repository over the whole home does not make the home the project.
+    git(&home, &["init", "-q"]);
+    let app = home.join("app");
+    put(&app, "a.txt", "a\n");
+    assert!(new(&app, &[]).status.success());
+    let ls = env.ok(&["exec", "g", "--", "sh", "-c", "pwd; ls -A"]);
+    assert_eq!(ls, format!("{}\na.txt\n", app.display()));
+    env.ok(&["rm", "-f", "g"]);
+
+    let big = env.root.join("big");
+    std::fs::create_dir_all(&big).unwrap();
+    let f = std::fs::File::create(big.join("data.bin")).unwrap();
+    f.set_len((2 << 30) + 1).unwrap();
+    let o = new(&big, &[]);
+    assert_eq!(o.status.code(), Some(5));
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(
+        said.contains("is large") && said.contains("--yes"),
+        "{said}"
+    );
+    std::fs::remove_file(big.join("data.bin")).unwrap();
+    for n in 0..50_001 {
+        std::fs::File::create(big.join(format!("{n}"))).unwrap();
+    }
+    // Asked in a terminal; "n" is the default and creates nothing.
+    let mut c = env.cmd("pocket");
+    c.args(["new", "g", "--preset", "base", "--detach", "--repo"])
+        .arg(&big);
+    let mut t = Pty::spawn(c, 40, 100);
+    t.wait_for("[y/N]", 0, Duration::from_secs(30));
+    t.write(b"\n");
+    assert!(!t.wait_exit(Duration::from_secs(20)).success());
+    assert!(env.ok(&["ls"]).lines().all(|l| !l.starts_with("g ")));
+    assert!(new(&big, &["--yes"]).status.success());
+    assert_eq!(
+        env.ok(&["exec", "g", "--", "sh", "-c", "ls | wc -l"])
+            .trim(),
+        "50001"
+    );
+}
+
+#[test]
+fn a_secret_file_can_be_included_per_project() {
+    let Some(a) = kvm_or_skip() else { return };
+    let env = Env::new("include", a.system.parent().unwrap());
+    for of in [Of::Git, Of::Plain] {
+        let dir = folder(&env.root, of);
+        put(&dir, ".gitignore", "*.log\n.env\n");
+        let vm = format!("inc-{of:?}-{}", std::process::id()).to_lowercase();
+        let said = new_vm(&env, &vm, &dir);
+        assert!(
+            said.contains(".env") && said.contains("pocket config include"),
+            "{said}"
+        );
+        let config = |args: &[&str]| {
+            let mut c = env.cmd("pocket");
+            c.args(["config", "include"])
+                .args(args)
+                .current_dir(dir.join("src"));
+            c.output().unwrap()
+        };
+        assert!(!config(&["../nothing-here"]).status.success());
+        assert!(!config(&["../../outside"]).status.success());
+        let o = config(&["../.env"]);
+        assert!(o.status.success(), "{o:?}");
+        assert!(String::from_utf8_lossy(&o.stdout).contains(".env"));
+
+        // An existing VM gets it with a sync, a new one at once; other secrets still stay.
+        let has = |vm: &str| {
+            env.ok(&[
+                "exec",
+                vm,
+                "--",
+                "sh",
+                "-c",
+                "cat .env; ls certs 2>&1 | wc -c",
+            ])
+        };
+        env.ok(&["sync", &vm]);
+        assert!(has(&vm).starts_with("KEY=host-secret"), "{of:?}");
+        let second = format!("{vm}-b");
+        let said = new_vm(&env, &second, &dir);
+        assert!(
+            !said.contains(".env") && said.contains("certs/server.key"),
+            "{said}"
+        );
+        assert!(has(&second).starts_with("KEY=host-secret"));
+        env.ok(&["exec", &second, "--", "sh", "-c", "echo KEY=changed > .env"]);
+        assert!(env.ok(&["apply", &second]).contains(".env"));
+        assert_eq!(read(&dir, ".env"), "KEY=changed\n");
+
+        // Out again: the host's file is safe from the VM once more.
+        assert!(config(&["--remove", "../.env"]).status.success());
+        env.ok(&["exec", &second, "--", "sh", "-c", "echo KEY=again > .env"]);
+        env.ok(&["apply", &second]);
+        assert_eq!(read(&dir, ".env"), "KEY=changed\n");
+        env.ok(&["rm", "-f", &vm, &second]);
+    }
+}

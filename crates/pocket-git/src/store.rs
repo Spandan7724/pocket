@@ -507,6 +507,44 @@ impl Store {
         Ok(s)
     }
 
+    /// Secret files that the ignore rules hide from [`Self::scan`], so that they can be named.
+    /// Folders ignored as a whole are not searched.
+    pub fn ignored_secrets(
+        &self,
+        folder: &Path,
+        is_git: bool,
+        include: &BTreeSet<RelPath>,
+    ) -> Result<Vec<LeftOut>, GitError> {
+        const LIST: &[&str] = &[
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+        ];
+        let out = if is_git {
+            crate::run(folder, LIST)?
+        } else {
+            let mut c = self.git();
+            c.env("GIT_WORK_TREE", folder)
+                .env("GIT_INDEX_FILE", self.dir.join("no-index"))
+                .current_dir(folder)
+                .args(LIST);
+            self.out("ls-files", &mut c)?
+        };
+        Ok(out
+            .split(|b| *b == 0)
+            .filter(|p| !p.ends_with(b"/"))
+            .filter_map(RelPath::new)
+            .filter(|p| !include.contains(p) && is_secret(p, &folder.join(p.as_path())))
+            .map(|p| LeftOut {
+                raw: p.bytes().to_vec(),
+                why: Skipped::Secret,
+            })
+            .collect())
+    }
+
     fn list_plain(
         &self,
         folder: &Path,

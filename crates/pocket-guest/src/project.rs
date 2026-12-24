@@ -121,7 +121,7 @@ impl Here {
             Ok(()) => {}
             Err(WriteError::Changed(l)) => {
                 for p in l {
-                    println!("{p}");
+                    eprintln!("{p}");
                 }
                 return Ok(ExitCode::from(CHANGED));
             }

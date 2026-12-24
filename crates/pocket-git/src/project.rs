@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::GitError;
+use crate::commits::Moved;
 use crate::files::{Entry, Files, RelPath, printable};
 use crate::merge::{Conflict, Merged, Pick, merge, resolve};
 use crate::rules;
@@ -68,12 +69,13 @@ pub struct Review {
 impl Review {
     /// What applying would change in the folder, without the open questions.
     pub fn changes(&self) -> Vec<Changed> {
+        self.without_open(differences(&self.ours, &self.merged.files))
+    }
+
+    fn without_open(&self, l: Vec<Changed>) -> Vec<Changed> {
         let asked: BTreeSet<&RelPath> = self.merged.conflicts.iter().map(|c| &c.path).collect();
         let open = |p: &RelPath| asked.contains(p) || p.parents().any(|d| asked.contains(&d));
-        differences(&self.ours, &self.merged.files)
-            .into_iter()
-            .filter(|c| !open(&c.path))
-            .collect()
+        l.into_iter().filter(|c| !open(&c.path)).collect()
     }
 
     pub fn conflicts(&self) -> &[Conflict] {
@@ -99,7 +101,18 @@ struct Undo {
     vm: String,
     /// The agreed state before the apply.
     base: Option<String>,
+    /// Set by `--commits`.
+    #[serde(default)]
+    moved: Option<Moved>,
     journal: Journal,
+}
+
+/// What an undo took back.
+#[derive(Debug)]
+pub struct Undone {
+    pub vm: String,
+    pub paths: Vec<RelPath>,
+    pub moved: Option<Moved>,
 }
 
 fn valid_vm(vm: &str) -> bool {
@@ -139,7 +152,15 @@ impl Project {
         let scan = self
             .store
             .scan(&self.folder, self.is_git, &all, &self.include)?;
-        let s = self.store.snapshot(&self.folder, scan)?;
+        let mut s = self.store.snapshot(&self.folder, scan)?;
+        let ignored = self
+            .store
+            .ignored_secrets(&self.folder, self.is_git, &self.include)?;
+        s.left_out.extend(
+            ignored
+                .into_iter()
+                .filter(|l| l.path().is_some_and(|p| !base.contains_key(&p))),
+        );
         let mut files = s.files;
         // Left out now but agreed on before: unknown here, not deleted.
         for l in &s.left_out {
@@ -245,18 +266,20 @@ impl Project {
     }
 
     /// Writes the reviewed changes into the folder, all or none, and moves the agreed state
-    /// forward. Returns what changed.
+    /// forward. With `moved` the VM's commits come along: HEAD moves once the files are there.
+    /// Returns what changed.
     pub fn apply(
         &self,
         vm: &str,
         r: &Review,
+        moved: Option<&Moved>,
         pick: impl FnMut(&Conflict) -> Pick,
     ) -> Result<Vec<Changed>, WriteError> {
         self.recover()?;
         let result = resolve(&r.merged, pick);
         let changes = differences(&r.ours, &result);
         let before = self.store.get_ref(&Self::base_ref(vm)?)?;
-        if !changes.is_empty() {
+        if !changes.is_empty() || moved.is_some() {
             let n = self.undo_numbers()?.last().map_or(1, |n| n + 1);
             // Keeps the old and new contents from being collected.
             for (what, files) in [("old", &r.ours), ("new", &result)] {
@@ -272,9 +295,21 @@ impl Project {
                     &Undo {
                         vm: vm.to_string(),
                         base: before.clone(),
+                        moved: moved.cloned(),
                         journal: j.clone(),
                     },
                 )
+            });
+            let written = written.and_then(|()| match moved {
+                None => Ok(()),
+                Some(m) => crate::commits::forward(&self.folder, m).map_err(|e| {
+                    let back = folder.plan_undo(&self.store, &j, &format!("b{id}"));
+                    let back = back.and_then(|mut b| folder.write(&self.store, &mut b, |_| Ok(())));
+                    match back {
+                        Ok(()) => WriteError::Git(e),
+                        Err(b) => WriteError::Journal(format!("{e}; and taking it back: {b}")),
+                    }
+                }),
             });
             if let Err(e) = written {
                 self.forget_undo(n);
@@ -289,19 +324,55 @@ impl Project {
         Ok(changes)
     }
 
+    /// What bringing the host's files into the VM would change there.
+    pub fn changes_in_vm(&self, r: &Review) -> Vec<Changed> {
+        r.without_open(differences(&r.incoming.files, &r.merged.files))
+    }
+
+    /// The files the VM should hold after a sync, as a commit for its store. `tree` is what it
+    /// holds now; what the review held back stays there as it is.
+    pub fn for_vm(
+        &self,
+        r: &Review,
+        tree: &str,
+        pick: impl FnMut(&Conflict) -> Pick,
+    ) -> Result<(String, Vec<Changed>), GitError> {
+        let now = self.store.list(tree)?.files;
+        let mut to = now.clone();
+        let mut changes = differences(&r.incoming.files, &resolve(&r.merged, pick));
+        changes.retain(|c| now.get(&c.path) == c.old.as_ref());
+        for c in &changes {
+            match &c.new {
+                Some(e) => to.insert(c.path.clone(), e.clone()),
+                None => to.remove(&c.path),
+            };
+        }
+        let c = self.store.commit(&self.store.write_tree(&to)?, None)?;
+        Ok((c, changes))
+    }
+
     /// Takes the last apply back and returns the VM it came from and the restored paths.
     /// `None` if there is nothing to undo.
-    pub fn undo(&self) -> Result<Option<(String, Vec<RelPath>)>, WriteError> {
+    pub fn undo(&self) -> Result<Option<Undone>, WriteError> {
         self.recover()?;
         let Some(n) = self.undo_numbers()?.pop() else {
             return Ok(None);
         };
         let u = self.load_undo(n)?;
+        let back_to = match &u.moved {
+            Some(m) => crate::commits::must_go_back(&self.folder, m)
+                .map_err(|e| WriteError::NotNow(e.to_string()))?
+                .then_some(m),
+            None => None,
+        };
         let folder = self.open()?;
         let id = format!("u{n}-{}", std::process::id());
         let mut back = folder.plan_undo(&self.store, &u.journal, &id)?;
         let file = self.store.dir().join("undoing.json");
         folder.write(&self.store, &mut back, |j| write_file(&file, j))?;
+        if let Some(m) = back_to {
+            crate::commits::back(&self.folder, m)?;
+        }
         let name = Self::base_ref(&u.vm)?;
         match &u.base {
             Some(b) => self.store.set_ref(&name, b)?,
@@ -310,7 +381,11 @@ impl Project {
         self.forget_undo(n);
         let _ = std::fs::remove_file(&file);
         let paths = back.changes.into_iter().map(|c| c.path).collect();
-        Ok(Some((u.vm, paths)))
+        Ok(Some(Undone {
+            vm: u.vm,
+            paths,
+            moved: u.moved,
+        }))
     }
 
     /// Takes back a write that was cut off by a crash. Returns names of saved edits.
@@ -502,14 +577,14 @@ mod tests {
             let names: Vec<String> = r.changes().iter().map(|c| c.path.to_string()).collect();
             assert_eq!(names, ["a.txt", "new/x.txt"]);
             assert!(r.conflicts().is_empty());
-            l.p.apply("v1", &r, |_| unreachable!()).unwrap();
+            l.p.apply("v1", &r, None, |_| unreachable!()).unwrap();
             assert_eq!(l.host("a.txt"), "host\n2\n3\n4\n5\n6\n7\nvm\n");
             assert_eq!(l.host(".env"), "KEY=host");
 
             // Applying again finds nothing, and the host's own line is not undone.
             let r = l.review();
             assert_eq!(r.changes(), []);
-            assert_eq!(l.p.apply("v1", &r, |_| unreachable!()).unwrap(), []);
+            assert_eq!(l.p.apply("v1", &r, None, |_| unreachable!()).unwrap(), []);
 
             // The same line on both sides is asked about.
             put(&l.vm, "b.txt", "vm\n");
@@ -517,7 +592,7 @@ mod tests {
             let r = l.review();
             assert_eq!(r.conflicts().len(), 1);
             assert_eq!(r.changes(), []);
-            l.p.apply("v1", &r, |_| Pick::Ours).unwrap();
+            l.p.apply("v1", &r, None, |_| Pick::Ours).unwrap();
             assert_eq!(l.host("b.txt"), "host\n");
             // Answered once, not asked again.
             assert!(l.review().conflicts().is_empty());
@@ -529,14 +604,14 @@ mod tests {
         both("undo", |l| {
             assert!(l.p.undo().unwrap().is_none());
             put(&l.vm, "b.txt", "one\n");
-            l.p.apply("v1", &l.review(), |_| Pick::Ours).unwrap();
+            l.p.apply("v1", &l.review(), None, |_| Pick::Ours).unwrap();
             put(&l.vm, "b.txt", "two\n");
             std::fs::remove_file(l.vm.join("a.txt")).unwrap();
-            l.p.apply("v1", &l.review(), |_| Pick::Ours).unwrap();
+            l.p.apply("v1", &l.review(), None, |_| Pick::Ours).unwrap();
             assert!(!l.p.folder.join("a.txt").exists());
 
-            let (vm, paths) = l.p.undo().unwrap().unwrap();
-            assert_eq!((vm.as_str(), paths.len()), ("v1", 2));
+            let u = l.p.undo().unwrap().unwrap();
+            assert_eq!((u.vm.as_str(), u.paths.len()), ("v1", 2));
             assert_eq!(l.host("b.txt"), "one\n");
             assert!(l.host("a.txt").starts_with("1\n"));
             // The changes are there to be applied again.
@@ -546,7 +621,7 @@ mod tests {
             assert!(l.p.undo().unwrap().is_none());
 
             // Edited since: refused, nothing changed, and still possible after going back.
-            l.p.apply("v1", &l.review(), |_| Pick::Ours).unwrap();
+            l.p.apply("v1", &l.review(), None, |_| Pick::Ours).unwrap();
             put(&l.p.folder, "b.txt", "mine\n");
             assert!(matches!(l.p.undo(), Err(WriteError::Changed(_))));
             assert!(!l.p.folder.join("a.txt").exists());
@@ -623,7 +698,7 @@ mod tests {
                 .find(|c| c.path == rel(".vscode/tasks.json"));
             assert!(tasks.unwrap().runs.is_some());
             let git_before = std::fs::read(l.p.folder.join(".git/config")).ok();
-            l.p.apply("v1", &r, |_| Pick::Theirs).unwrap();
+            l.p.apply("v1", &r, None, |_| Pick::Theirs).unwrap();
             assert_eq!(l.host(".env"), "KEY=host");
             assert_eq!(l.host("b.txt"), "b\n");
             assert_eq!(l.host("ok.txt"), "evil");
@@ -649,7 +724,7 @@ mod tests {
             put(&l.vm, "own.log", "vm's");
             let r = l.review();
             assert_eq!(r.conflicts().len(), 1, "{:?}", r.merged);
-            l.p.apply("v1", &r, |_| Pick::Ours).unwrap();
+            l.p.apply("v1", &r, None, |_| Pick::Ours).unwrap();
             assert_eq!(l.host("own.log"), "host's");
             // Also with a name that is not printed as it is.
             let odd = "\x1b[2J.pem";
@@ -657,7 +732,7 @@ mod tests {
             put(&l.vm, odd, "harmless");
             let r = l.review();
             assert!(r.incoming.held.iter().any(|h| h.path == "\\u{1b}[2J.pem"));
-            l.p.apply("v1", &r, |_| Pick::Theirs).unwrap();
+            l.p.apply("v1", &r, None, |_| Pick::Theirs).unwrap();
             assert!(l.host(odd).contains("PRIVATE"));
             // Another repository inside the project is not the VM's to change.
             if l.p.is_git {
@@ -671,9 +746,71 @@ mod tests {
                 put(&l.vm, "inner/f", "2");
                 let r = l.review();
                 assert!(r.incoming.held.iter().any(|h| h.why == HeldWhy::Here));
-                l.p.apply("v1", &r, |_| Pick::Theirs).unwrap();
+                l.p.apply("v1", &r, None, |_| Pick::Theirs).unwrap();
                 assert_eq!(l.host("inner/f"), "1");
             }
+        });
+    }
+
+    #[test]
+    fn host_edits_reach_the_vm_and_its_own_work_stays() {
+        both("sync", |l| {
+            put(&l.p.folder, "a.txt", "host\n2\n3\n4\n5\n6\n7\n8\n");
+            put(&l.p.folder, "b.txt", "host\n");
+            put(&l.p.folder, "new.txt", "new\n");
+            put(&l.vm, "a.txt", "1\n2\n3\n4\n5\n6\n7\nvm\n");
+            put(&l.vm, "b.txt", "vm\n");
+            put(&l.vm, "own.txt", "own\n");
+            put(&l.vm, ".env", "KEY=vm");
+            let tree = l.tree();
+            let r = l.p.review("v1", &tree).unwrap();
+            let paths = |v: &[Changed]| v.iter().map(|c| c.path.to_string()).collect::<Vec<_>>();
+            assert_eq!(paths(&l.p.changes_in_vm(&r)), ["a.txt", "new.txt"]);
+            assert_eq!(r.conflicts().len(), 1);
+            for (pick, b) in [(Pick::Theirs, "vm\n"), (Pick::Ours, "host\n")] {
+                let (c, _) = l.p.for_vm(&r, &tree, |_| pick).unwrap();
+                let f = l.p.store.list(&c).unwrap().files;
+                let text = |p: &str| {
+                    let b = l.p.store.blobs().unwrap().read(&f[&rel(p)].oid).unwrap();
+                    String::from_utf8(b).unwrap()
+                };
+                assert_eq!(text("a.txt"), "host\n2\n3\n4\n5\n6\n7\nvm\n");
+                assert_eq!(
+                    (text("b.txt").as_str(), text("new.txt").as_str()),
+                    (b, "new\n")
+                );
+                assert_eq!(
+                    (text("own.txt").as_str(), text(".env").as_str()),
+                    ("own\n", "KEY=vm")
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn an_ignored_secret_is_named_and_can_be_included() {
+        both("ignored", |l| {
+            put(&l.p.folder, ".gitignore", "*.local\n.env\nlogs/\n");
+            put(&l.p.folder, ".env.local", "KEY=2");
+            put(&l.p.folder, "note.local", "x");
+            put(&l.p.folder, "logs/a.key", "x");
+            let ours = |p: &Project| p.ours(&Files::new(), &Files::new()).unwrap();
+            let names = |l: &[LeftOut]| l.iter().map(LeftOut::name).collect::<BTreeSet<_>>();
+            let (_, left) = ours(&l.p);
+            assert_eq!(
+                names(&left),
+                BTreeSet::from([".env".into(), ".env.local".into()])
+            );
+            let mut p = Project {
+                store: Store::open(l.p.store.dir()).unwrap(),
+                folder: l.p.folder.clone(),
+                is_git: l.p.is_git,
+                include: BTreeSet::new(),
+            };
+            p.include.insert(rel(".env"));
+            let (files, left) = ours(&p);
+            assert!(files.contains_key(&rel(".env")));
+            assert_eq!(names(&left), BTreeSet::from([".env.local".into()]));
         });
     }
 
@@ -695,7 +832,7 @@ mod tests {
             let r = p.review("v1", &l.tree()).unwrap();
             assert_eq!(r.changes()[0].path, rel(".env"));
             assert_eq!(r.changes()[0].new.as_ref().unwrap().kind, Kind::File);
-            p.apply("v1", &r, |_| Pick::Ours).unwrap();
+            p.apply("v1", &r, None, |_| Pick::Ours).unwrap();
             assert_eq!(l.host(".env"), "KEY=vm");
             p.include.clear();
         });

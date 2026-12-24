@@ -149,6 +149,12 @@ pub struct NewPocket {
     /// The client's compiled terminfo entry for `term`, installed when the image lacks one.
     #[serde(default)]
     pub terminfo: Option<Vec<u8>>,
+    /// Copy the project even if it is very large.
+    #[serde(default)]
+    pub large: bool,
+    /// Secret files of the project its VMs may have, from now on.
+    #[serde(default)]
+    pub include: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,17 +323,24 @@ pub enum Request {
         uncommitted: bool,
         message: Option<String>,
     },
-    /// Compares the VM's files with the host folder and changes nothing. `diff`: with text.
+    /// Compares the VM's files with the host folder and changes nothing.
     Review {
         pocket: String,
-        diff: bool,
+        want: ReviewOf,
     },
-    /// Writes exactly what the review with this `token` showed. `picks` answers its
-    /// conflicts, in their order.
+    /// Writes exactly what the review with this `token` showed, into the folder or, for
+    /// [`ReviewOf::Sync`], into the VM. `picks` answers its conflicts, in their order.
     ApplyFiles {
         pocket: String,
         token: String,
+        want: ReviewOf,
         picks: Vec<Pick>,
+    },
+    /// Secret files of a project folder that its VMs may have. Answers with the list.
+    Include {
+        folder: PathBuf,
+        add: Vec<String>,
+        remove: Vec<String>,
     },
     /// Takes the last apply to the pocket's folder back.
     Undo {
@@ -483,6 +496,7 @@ pub enum Response {
     Approvals(Vec<ApprovalInfo>),
     Ports(Vec<PortInfo>),
     Review(FolderReview),
+    Paths(Vec<String>),
     /// Human-readable result (diff text, apply summary, PR URL …) plus structured fields.
     Text {
         text: String,
@@ -742,6 +756,19 @@ impl PocketState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReviewOf {
+    /// What an apply would write.
+    Apply,
+    /// The same, with a diff.
+    Diff,
+    /// The same, and the VM's commits become part of the host's branch.
+    Commits,
+    /// The other direction: host edits into the VM.
+    Sync,
+}
+
 /// Which side of a conflict to keep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -786,6 +813,8 @@ pub struct FolderReview {
     pub conflicts: Vec<FileConflict>,
     /// `(path, reason)` of changes in the VM that are never written.
     pub held: Vec<(String, String)>,
+    /// `(short id, subject)` with [`ReviewOf::Commits`].
+    pub commits: Vec<(String, String)>,
     pub diff: Option<String>,
 }
 
@@ -929,6 +958,8 @@ pub enum ErrorCode {
     Guest,
     Image,
     Workspace,
+    /// Nothing is wrong, but the user has to agree first.
+    NeedsYes,
     Internal,
 }
 
@@ -938,7 +969,7 @@ impl ErrorCode {
             ErrorCode::BadRequest => 2,
             ErrorCode::NotFound => 3,
             ErrorCode::AlreadyExists => 4,
-            ErrorCode::InvalidState => 5,
+            ErrorCode::InvalidState | ErrorCode::NeedsYes => 5,
             ErrorCode::VersionMismatch => 6,
             ErrorCode::HostSetup => 7,
             ErrorCode::Vmm | ErrorCode::Guest => 8,
@@ -1086,6 +1117,8 @@ mod tests {
             ClientMsg::Request {
                 id: 1,
                 req: Request::NewPocket(NewPocket {
+                    large: false,
+                    include: vec![],
                     kind: PocketKind::Named,
                     name: Some("a".into()),
                     preset: None,

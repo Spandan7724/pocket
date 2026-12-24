@@ -75,6 +75,11 @@ pub fn host() -> Option<Account> {
     from_passwd(passwd()?)
 }
 
+/// The home folder in the user database, whatever `HOME` says.
+pub fn home() -> Option<std::path::PathBuf> {
+    passwd().map(|p| p.home.into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

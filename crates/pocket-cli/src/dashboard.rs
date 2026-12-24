@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use pocket_proto::frame::{recv, send};
 use pocket_proto::guest::{AttachIn, AttachOut, PtySize, SessionInfo, StreamOpen};
 use pocket_proto::rpc::{
-    ApplyMode, Event, NewPocket, PocketInfo, PocketState, Request, Response, Topic,
+    Event, NewPocket, PocketInfo, PocketState, Request, Response, ReviewOf, Topic,
 };
 use pocket_tui::app::{Action, Cmd, NewSpec, Outcome, Screen, Update};
 use pocket_tui::{App, Source};
@@ -425,19 +425,9 @@ fn handle(st: &mut State, c: Cmd, kick: &Sender<()>) {
             let up = up.clone();
             std::thread::spawn(move || {
                 let r = Client::connect()
-                    .and_then(|mut c| {
-                        c.request(Request::Diff {
-                            pocket: p.clone(),
-                            uncommitted: true,
-                            stat: false,
-                            color: false,
-                        })
-                    })
-                    .map_err(|e| e.message)
-                    .and_then(|r| match r {
-                        Response::Text { text, .. } => Ok(text),
-                        _ => Err("unexpected reply".into()),
-                    });
+                    .and_then(|mut c| crate::review::of(&mut c, &p, ReviewOf::Diff))
+                    .map(|r| r.diff.unwrap_or_default())
+                    .map_err(|e| e.message);
                 let _ = up.send(Update::Diff(p, r));
             });
         }
@@ -445,19 +435,9 @@ fn handle(st: &mut State, c: Cmd, kick: &Sender<()>) {
             let up = up.clone();
             std::thread::spawn(move || {
                 let r = Client::connect()
-                    .and_then(|mut c| {
-                        c.request(Request::Diff {
-                            pocket: p.clone(),
-                            uncommitted: true,
-                            stat: true,
-                            color: false,
-                        })
-                    })
-                    .map_err(|e| e.message)
-                    .and_then(|r| match r {
-                        Response::Text { text, .. } => Ok(text),
-                        _ => Err("unexpected reply".into()),
-                    });
+                    .and_then(|mut c| crate::review::of(&mut c, &p, ReviewOf::Apply))
+                    .map(|r| crate::review::summary(&r))
+                    .map_err(|e| e.message);
                 let _ = up.send(Update::Stat(p, r));
             });
         }
@@ -517,16 +497,25 @@ fn handle(st: &mut State, c: Cmd, kick: &Sender<()>) {
                         },
                         "opened a shell in",
                     ),
-                    Action::Apply => (
-                        Request::Apply {
+                    Action::Apply => {
+                        let r = crate::review::of(c, &name, ReviewOf::Apply)?;
+                        if !r.conflicts.is_empty() {
+                            return Err(CliError::new(
+                                "conflict",
+                                5,
+                                format!(
+                                    "you both changed the same things; choose with `pocket apply {name}`"
+                                ),
+                            ));
+                        }
+                        let req = Request::ApplyFiles {
                             pocket,
-                            mode: ApplyMode::Squash,
-                            onto: None,
-                            uncommitted: true,
-                            message: None,
-                        },
-                        "applied",
-                    ),
+                            token: r.token,
+                            want: ReviewOf::Apply,
+                            picks: vec![],
+                        };
+                        (req, "applied")
+                    }
                     Action::Pr => (
                         Request::Pr {
                             pocket,

@@ -284,15 +284,21 @@ async fn handle(
             text: crate::review::apply(d, &pocket, mode, onto, uncommitted, message).await?,
             url: None,
         },
-        Request::Review { pocket, diff } => {
-            Response::Review(crate::project::review(d, &pocket, diff).await?)
+        Request::Review { pocket, want } => {
+            Response::Review(crate::project::review(d, &pocket, want).await?)
         }
+        Request::Include {
+            folder,
+            add,
+            remove,
+        } => Response::Paths(crate::project::include(d, &folder, &add, &remove)?),
         Request::ApplyFiles {
             pocket,
             token,
+            want,
             picks,
         } => Response::Text {
-            text: crate::project::apply(d, &pocket, &token, picks).await?,
+            text: crate::project::apply(d, &pocket, &token, want, picks).await?,
             url: None,
         },
         Request::Undo { pocket } => Response::Text {

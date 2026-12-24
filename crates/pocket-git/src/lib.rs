@@ -4,6 +4,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+#[cfg(feature = "host")]
+pub mod commits;
 pub mod files;
 pub mod merge;
 #[cfg(feature = "host")]
@@ -118,6 +120,16 @@ pub fn tracked(repo: &Path) -> Result<std::collections::BTreeSet<files::RelPath>
         .split(|b| *b == 0)
         .filter_map(files::RelPath::new)
         .collect())
+}
+
+/// Size of the repository's objects.
+pub fn history_bytes(repo: &Path) -> Result<u64, GitError> {
+    let out = text(repo, &["count-objects", "-v"])?;
+    let kib = out.lines().filter_map(|l| {
+        let (k, v) = l.split_once(": ")?;
+        matches!(k, "size" | "size-pack").then(|| v.parse::<u64>().ok())?
+    });
+    Ok(kib.sum::<u64>() << 10)
 }
 
 /// Absolute git directory of the work tree at `repo` (`upload-pack --strict` needs it).

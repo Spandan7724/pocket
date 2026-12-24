@@ -131,8 +131,8 @@ pub async fn copy_in(d: &Arc<Daemon>, pocket: &str, src: &Path, dst: &str) -> R<
     )
     .await;
     let _ = fs::remove_file(&tmp);
-    let (ok, stderr) = out?;
-    if !ok {
+    let (status, stderr) = out?;
+    if status != Some(pocket_proto::guest::ExitStatus::Code(0)) {
         return Err(err(
             ErrorCode::BadRequest,
             format!("unpacking into {pocket}:{dir} failed: {stderr}"),
@@ -152,7 +152,7 @@ pub async fn stream_stdin(
     live: &crate::daemon::Live,
     argv: &[&str],
     file: &Path,
-) -> R<(bool, String)> {
+) -> R<(Option<pocket_proto::guest::ExitStatus>, String)> {
     let mut s = live
         .guest
         .exec_stream_open(ExecReq {
@@ -201,10 +201,7 @@ pub async fn stream_stdin(
     let (sent, got) = tokio::join!(send, recv);
     let (status, stderr) = got.map_err(guest_err)?;
     sent.map_err(io_err("send to the pocket"))?;
-    Ok((
-        status == Some(pocket_proto::guest::ExitStatus::Code(0)),
-        String::from_utf8_lossy(&stderr).trim().to_string(),
-    ))
+    Ok((status, String::from_utf8_lossy(&stderr).trim().to_string()))
 }
 
 /// Pocket → host.

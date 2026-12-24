@@ -7,13 +7,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use pocket_git::files::Files;
+use pocket_git::commits::{CommitsError, Plan};
+use pocket_git::files::{Files, RelPath};
 use pocket_git::merge::{self, Conflict, Why};
 use pocket_git::project::{Changed, HeldWhy, Project, Review};
 use pocket_git::store::{LeftOut, Skipped, Store};
 use pocket_git::write::WriteError;
 use pocket_proto::guest::ExitStatus;
-use pocket_proto::rpc::{ErrorCode, FileChange, FileConflict, FileStatus, FolderReview, Pick};
+use pocket_proto::rpc::{
+    ErrorCode, FileChange, FileConflict, FileStatus, FolderReview, Pick, ReviewOf, RpcError,
+};
 use pocket_store::PocketRecord;
 
 use crate::daemon::{Daemon, Live, R, err};
@@ -22,7 +25,7 @@ use crate::guest::{ExecOutput, ExecReq};
 const TIMEOUT: Duration = Duration::from_secs(600);
 const GUEST_STORE: &str = "/var/lib/pocket/files.git";
 
-fn ws(e: impl std::fmt::Display) -> pocket_proto::rpc::RpcError {
+fn ws(e: impl std::fmt::Display) -> RpcError {
     err(ErrorCode::Workspace, e.to_string())
 }
 
@@ -59,12 +62,87 @@ pub fn open(d: &Daemon, folder: &Path, is_git: bool) -> R<Project> {
     std::fs::create_dir_all(&dir).map_err(ws)?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(ws)?;
     std::fs::write(dir.join("folder"), folder.as_os_str().as_bytes()).map_err(ws)?;
+    let include = included(&dir)?;
     Ok(Project {
         store: Store::open(&dir.join("store.git")).map_err(ws)?,
         folder: folder.to_path_buf(),
         is_git,
-        include: BTreeSet::new(),
+        include,
     })
+}
+
+const INCLUDE: &str = "include.json";
+
+fn included(dir: &Path) -> R<BTreeSet<RelPath>> {
+    match std::fs::read(dir.join(INCLUDE)) {
+        Ok(text) => serde_json::from_slice(&text).map_err(ws),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(e) => Err(ws(e)),
+    }
+}
+
+/// Changes which secret files of `folder` its VMs may have. Kept outside the project, where no
+/// VM can change it.
+pub fn include(d: &Daemon, folder: &Path, add: &[String], remove: &[String]) -> R<Vec<String>> {
+    let f = crate::workspace::resolve(folder)?;
+    let p = open(d, &f.path, f.git.is_some())?;
+    let mut all = p.include;
+    let rel = |s: &String| {
+        RelPath::new(s.as_bytes()).ok_or_else(|| {
+            err(
+                ErrorCode::BadRequest,
+                format!("{s:?} is not a file of the project"),
+            )
+        })
+    };
+    for s in add {
+        let path = rel(s)?;
+        if !f.path.join(path.as_path()).is_file() {
+            return Err(err(
+                ErrorCode::NotFound,
+                format!("there is no file {path} in {}", f.path.display()),
+            ));
+        }
+        all.insert(path);
+    }
+    for s in remove {
+        all.remove(&rel(s)?);
+    }
+    if !add.is_empty() || !remove.is_empty() {
+        let file = p.store.dir().with_file_name(INCLUDE);
+        let tmp = file.with_extension("tmp");
+        let text = serde_json::to_vec(&all).map_err(ws)?;
+        std::fs::write(&tmp, text).map_err(ws)?;
+        std::fs::rename(&tmp, &file).map_err(ws)?;
+    }
+    Ok(all.iter().map(RelPath::to_string).collect())
+}
+
+const LARGE_FILES: usize = 50_000;
+const LARGE_BYTES: u64 = 2 << 30;
+
+/// Asks before a very large folder is copied into a VM.
+pub fn check_size(d: &Daemon, f: &crate::workspace::Folder) -> R<()> {
+    let p = open(d, &f.path, f.git.is_some())?;
+    let scan = p.store.scan(&f.path, p.is_git, &Files::new(), &p.include);
+    let scan = scan.map_err(ws)?;
+    let history = match &f.git {
+        Some(_) => pocket_git::history_bytes(&f.path).map_err(ws)?,
+        None => 0,
+    };
+    let (n, bytes) = (scan.paths.len(), scan.bytes + history);
+    if n <= LARGE_FILES && bytes <= LARGE_BYTES {
+        return Ok(());
+    }
+    Err(err(
+        ErrorCode::NeedsYes,
+        format!(
+            "{} is large: {n} files, {:.1} GB. All of it would be copied into the VM",
+            f.path.display(),
+            bytes as f64 / 1e9
+        ),
+    )
+    .hint("run it in a smaller folder, or pass --yes"))
 }
 
 fn kind(p: &Project) -> &'static str {
@@ -112,24 +190,31 @@ pub async fn send(p: Project, live: &Live) -> R<(Project, Vec<LeftOut>)> {
     })
     .await
     .map_err(ws)??;
-    let argv = [
-        "pocket-guest",
-        "project",
-        "put",
-        kind(&p),
-        &live.dir,
-        "-",
-        &commit,
-    ];
-    let sent = crate::files::stream_stdin(live, &argv, &pack).await;
-    let _ = std::fs::remove_file(&pack);
-    let (ok, stderr) = sent?;
-    if !ok {
-        return Err(ws(format!(
-            "copying the project into the VM failed: {stderr}"
-        )));
-    }
+    put(live, kind(&p), "-", &commit, &pack).await?;
     Ok((p, left))
+}
+
+/// Turns the VM's files from commit `from` into `to`, whose objects are in `pack`.
+async fn put(live: &Live, kind: &str, from: &str, to: &str, pack: &Path) -> R<()> {
+    let argv = ["pocket-guest", "project", "put", kind, &live.dir, from, to];
+    let run = crate::files::stream_stdin(live, &argv, pack);
+    let sent = tokio::time::timeout(TIMEOUT, run).await;
+    let _ = std::fs::remove_file(pack);
+    let (status, said) =
+        sent.map_err(|_| ws(format!("the VM did not take the files within {TIMEOUT:?}")))??;
+    let said = pocket_git::files::printable_text(said.as_bytes());
+    match status {
+        Some(ExitStatus::Code(0)) => Ok(()),
+        Some(ExitStatus::Code(3)) => Err(err(
+            ErrorCode::InvalidState,
+            format!(
+                "changed in the VM in the meantime: {}; nothing was written",
+                said.lines().collect::<Vec<_>>().join(", ")
+            ),
+        )
+        .hint("run the command again to see the current state")),
+        _ => Err(ws(format!("copying files into the VM failed: {said}"))),
+    }
 }
 
 /// One line naming the secrets and other files that stayed on the host.
@@ -148,7 +233,8 @@ pub fn left_out(left: &[LeftOut]) -> Option<String> {
         (!names.is_empty()).then_some(s)
     };
     let parts: Vec<String> = [
-        list(&|w| w == Skipped::Secret).map(|n| format!("secret files stay here: {n}")),
+        list(&|w| w == Skipped::Secret)
+            .map(|n| format!("secret files stay here: {n} (`pocket config include` can add them)")),
         list(&|w| w == Skipped::Repository).map(|n| format!("other repositories left out: {n}")),
         list(&|w| !matches!(w, Skipped::Secret | Skipped::Repository))
             .map(|n| format!("cannot be copied: {n}")),
@@ -227,27 +313,51 @@ async fn locked(d: &Arc<Daemon>, rec: &PocketRecord) -> R<Locked> {
     })
 }
 
-fn write_err(e: WriteError) -> pocket_proto::rpc::RpcError {
+fn write_err(e: WriteError) -> RpcError {
     match &e {
         WriteError::Changed(_) => err(ErrorCode::InvalidState, format!("{e}; nothing was written"))
             .hint("run the command again to see the current state"),
+        WriteError::NotNow(_) => err(ErrorCode::InvalidState, format!("{e}; nothing was changed")),
         _ => ws(e),
     }
 }
 
-fn token(r: &Review, tree: &str) -> String {
+fn commits_err(e: CommitsError) -> RpcError {
+    match &e {
+        CommitsError::Git(_) => ws(e),
+        CommitsError::Overlap(_) | CommitsError::NotNow(_) => err(
+            ErrorCode::InvalidState,
+            format!("the commits cannot be taken over: {e}"),
+        )
+        .hint("without --commits the changes arrive as ordinary edits"),
+    }
+}
+
+/// Stands for everything a review was made from.
+fn token(r: &Review, tree: &str, want: ReviewOf, plan: Option<&Plan>) -> String {
     use sha2::Digest;
     let mut h = sha2::Sha256::new();
-    h.update(tree);
+    let mut add = |b: &[u8]| {
+        h.update((b.len() as u64).to_le_bytes());
+        h.update(b);
+    };
+    add(match want {
+        ReviewOf::Apply | ReviewOf::Diff => b"apply",
+        ReviewOf::Commits => b"commits",
+        ReviewOf::Sync => b"sync",
+    });
+    add(tree.as_bytes());
     for (p, e) in &r.ours {
-        h.update(p.bytes());
-        h.update([0]);
-        h.update(e.kind.mode());
-        h.update(&e.oid);
+        add(p.bytes());
+        add(e.kind.mode().as_bytes());
+        add(e.oid.as_bytes());
     }
     for c in r.conflicts() {
-        h.update(c.path.bytes());
-        h.update([0]);
+        add(c.path.bytes());
+    }
+    if let Some(p) = plan {
+        add(p.moved.old.as_deref().unwrap_or_default().as_bytes());
+        add(p.theirs.as_bytes());
     }
     crate::daemon::hex(&h.finalize()[..16])
 }
@@ -278,21 +388,50 @@ fn held(w: HeldWhy) -> &'static str {
     match w {
         HeldWhy::Name => "this name cannot be used here",
         HeldWhy::Link => "a link that leads out of the project",
-        HeldWhy::Secret => "secret files are never exchanged",
-        HeldWhy::Here => "pocket does not touch this file here",
+        HeldWhy::Secret => "secret files are not exchanged",
+        HeldWhy::Here => "left out here, so pocket does not change it",
     }
 }
 
-pub async fn review(d: &Arc<Daemon>, pocket: &str, diff: bool) -> R<FolderReview> {
+/// The VM's commits, already fetched into the user's repository at `head`.
+fn plan(p: &Project, base: Option<&str>, head: &str) -> R<Option<Plan>> {
+    pocket_git::commits::ready(&p.folder).map_err(commits_err)?;
+    pocket_git::commits::plan(&p.folder, &p.include, base, head).map_err(commits_err)
+}
+
+fn need_git(p: &Project, name: &str) -> R<()> {
+    if p.is_git {
+        return Ok(());
+    }
+    Err(err(
+        ErrorCode::BadRequest,
+        format!(
+            "{} is not a git folder, so {name} has no commits for it",
+            p.folder.display()
+        ),
+    ))
+}
+
+pub async fn review(d: &Arc<Daemon>, pocket: &str, want: ReviewOf) -> R<FolderReview> {
     let rec = d.find(pocket)?;
     let live = d.running(&rec)?;
     let l = locked(d, &rec).await?;
+    let commits = if want == ReviewOf::Commits {
+        need_git(&l.project, &rec.info.name)?;
+        Some(crate::review::fetch(d, &rec, false).await?)
+    } else {
+        None
+    };
     let (p, tree) = fetch(l.project, &live).await?;
     let id = rec.info.id.clone();
     tokio::task::spawn_blocking(move || {
         p.recover().map_err(write_err)?;
         let r = p.review(&id, &tree).map_err(ws)?;
-        let diff = if diff {
+        let plan = match &commits {
+            Some(f) => plan(&p, f.base.as_deref(), &f.head)?,
+            None => None,
+        };
+        let diff = if want == ReviewOf::Diff {
             let mut to = r.merged.files.clone();
             // Open questions show the VM's side.
             for c in r.conflicts() {
@@ -306,10 +445,14 @@ pub async fn review(d: &Arc<Daemon>, pocket: &str, diff: bool) -> R<FolderReview
         } else {
             None
         };
+        let changes = match want {
+            ReviewOf::Sync => p.changes_in_vm(&r),
+            _ => r.changes(),
+        };
         Ok(FolderReview {
             folder: p.folder.clone(),
-            token: token(&r, &tree),
-            changes: r.changes().iter().map(change).collect(),
+            token: token(&r, &tree, want, plan.as_ref()),
+            changes: changes.iter().map(change).collect(),
             conflicts: r
                 .conflicts()
                 .iter()
@@ -325,6 +468,7 @@ pub async fn review(d: &Arc<Daemon>, pocket: &str, diff: bool) -> R<FolderReview
                 .iter()
                 .map(|h| (h.path.clone(), held(h.why).into()))
                 .collect(),
+            commits: plan.map(|p| p.commits).unwrap_or_default(),
             diff,
         })
     })
@@ -332,21 +476,53 @@ pub async fn review(d: &Arc<Daemon>, pocket: &str, diff: bool) -> R<FolderReview
     .map_err(ws)?
 }
 
-pub async fn apply(d: &Arc<Daemon>, pocket: &str, wanted: &str, picks: Vec<Pick>) -> R<String> {
+fn files(n: usize) -> String {
+    format!("{n} {}", if n == 1 { "file" } else { "files" })
+}
+
+enum Done {
+    /// The host's folder has them.
+    Here(String, Option<Plan>),
+    /// The VM still has to get them.
+    ToVm {
+        p: Project,
+        from: String,
+        to: String,
+        pack: PathBuf,
+        ours: Files,
+        n: usize,
+    },
+}
+
+pub async fn apply(
+    d: &Arc<Daemon>,
+    pocket: &str,
+    wanted: &str,
+    want: ReviewOf,
+    picks: Vec<Pick>,
+) -> R<String> {
     let rec = d.find(pocket)?;
-    let l = locked(d, &rec).await?;
-    let (id, name, wanted) = (
-        rec.info.id.clone(),
-        rec.info.name.clone(),
-        wanted.to_string(),
-    );
-    tokio::task::spawn_blocking(move || {
-        let Locked { project: p, _lock } = l;
+    let Locked { project, _lock } = locked(d, &rec).await?;
+    let branch = rec
+        .info
+        .branch
+        .clone()
+        .unwrap_or_else(|| format!("pocket/{}", rec.info.name));
+    let head = format!("{}{branch}", pocket_git::pocket_ns(&rec.info.name));
+    let (info, wanted) = (rec.info.clone(), wanted.to_string());
+    let done = tokio::task::spawn_blocking(move || {
+        let (p, id, name) = (project, &info.id, &info.name);
         let seen = p.store.get_ref(&format!("refs/vm/{id}/in")).map_err(ws)?;
         let tree = seen.ok_or_else(|| err(ErrorCode::InvalidState, "nothing was reviewed yet"))?;
         // Made again from what was fetched then; the token tells whether anything moved.
-        let r = p.review(&id, &tree).map_err(ws)?;
-        if token(&r, &tree) != wanted {
+        let r = p.review(id, &tree).map_err(ws)?;
+        let plan = if want == ReviewOf::Commits {
+            need_git(&p, name)?;
+            plan(&p, info.base_ref.as_deref(), &head)?
+        } else {
+            None
+        };
+        if token(&r, &tree, want, plan.as_ref()) != wanted {
             return Err(err(
                 ErrorCode::InvalidState,
                 format!(
@@ -364,53 +540,119 @@ pub async fn apply(d: &Arc<Daemon>, pocket: &str, wanted: &str, picks: Vec<Pick>
             .hint("answer the questions, or pass --mine, --vm or --both for all of them"));
         }
         let mut picks = picks.into_iter();
-        let done = p
-            .apply(&id, &r, |_| match picks.next() {
-                Some(Pick::Vm) => merge::Pick::Theirs,
-                Some(Pick::Both) => merge::Pick::Both,
-                _ => merge::Pick::Ours,
-            })
-            .map_err(write_err)?;
-        Ok(match done.len() {
-            0 => format!(
-                "nothing to apply: {} already has everything from {name}",
-                p.folder.display()
+        let mut pick = |_: &Conflict| match picks.next() {
+            Some(Pick::Vm) => merge::Pick::Theirs,
+            Some(Pick::Both) => merge::Pick::Both,
+            _ => merge::Pick::Ours,
+        };
+        if want == ReviewOf::Sync {
+            let (to, changes) = p.for_vm(&r, &tree, &mut pick).map_err(ws)?;
+            let pack = PathBuf::from(format!("{}.pack", p.store.dir().join(id).display()));
+            let out = std::fs::File::create(&pack).map_err(ws)?;
+            p.store.pack(&to, Some(&tree), out).map_err(ws)?;
+            return Ok(Done::ToVm {
+                ours: r.ours,
+                from: tree,
+                to,
+                pack,
+                n: changes.len(),
+                p,
+            });
+        }
+        let moved = plan.as_ref().map(|c| &c.moved);
+        let done = p.apply(id, &r, moved, &mut pick).map_err(write_err)?;
+        let folder = p.folder.display();
+        let commits = plan.as_ref().map_or(0, |p| p.commits.len());
+        let text = match (done.len(), commits) {
+            (0, 0) => format!("nothing to apply: {folder} already has everything from {name}"),
+            (n, 0) => format!(
+                "applied {} from {name} to {folder}; undo with `pocket apply --undo {name}`",
+                files(n)
             ),
-            n => format!(
-                "applied {n} {} from {name} to {}; undo with `pocket apply --undo {name}`",
-                if n == 1 { "file" } else { "files" },
-                p.folder.display()
+            (n, c) => format!(
+                "applied {c} {} and {} from {name} to {folder}; undo with `pocket apply --undo {name}`",
+                if c == 1 { "commit" } else { "commits" },
+                files(n)
             ),
-        })
+        };
+        Ok(Done::Here(text, plan))
     })
     .await
-    .map_err(ws)?
+    .map_err(ws)??;
+    match done {
+        Done::Here(text, plan) => {
+            if let Some(c) = plan {
+                // The next `--commits` counts from here.
+                self::commits_from(d, &rec.info.id, Some(&c.theirs))?;
+            }
+            Ok(text)
+        }
+        Done::ToVm {
+            p,
+            from,
+            to,
+            pack,
+            ours,
+            n,
+        } => {
+            let live = d.running(&rec)?;
+            let name = &rec.info.name;
+            if n > 0 {
+                put(&live, kind(&p), &from, &to, &pack).await?;
+            }
+            let _ = std::fs::remove_file(&pack);
+            // What the VM has beyond the host's files is now its own change.
+            let id = rec.info.id.clone();
+            tokio::task::spawn_blocking(move || p.agree(&id, &ours).map_err(ws))
+                .await
+                .map_err(ws)??;
+            Ok(match n {
+                0 => format!("nothing to bring in: {name} already has your edits"),
+                n => format!("brought {} into {name}", files(n)),
+            })
+        }
+    }
+}
+
+fn commits_from(d: &Daemon, id: &str, base: Option<&str>) -> R<()> {
+    let list = d.db(|s| s.pockets())?;
+    if let Some(r) = list.iter().find(|r| r.info.id == id) {
+        d.db(|s| s.set_workspace(id, base, r.info.branch.as_deref()))?;
+    }
+    Ok(())
 }
 
 pub async fn undo(d: &Arc<Daemon>, pocket: &str) -> R<String> {
     let rec = d.find(pocket)?;
     let l = locked(d, &rec).await?;
-    tokio::task::spawn_blocking(move || {
+    let (u, folder) = tokio::task::spawn_blocking(move || {
         let Locked { project: p, _lock } = l;
+        let folder = p.folder.display().to_string();
         match p.undo().map_err(write_err)? {
             None => Err(err(
                 ErrorCode::InvalidState,
-                format!("no apply to undo in {}", p.folder.display()),
+                format!("no apply to undo in {folder}"),
             )),
-            Some((_, paths)) => Ok(format!(
-                "took the last apply back: {} {} in {} as before",
-                paths.len(),
-                if paths.len() == 1 {
-                    "file is"
-                } else {
-                    "files are"
-                },
-                p.folder.display()
-            )),
+            Some(u) => Ok((u, folder)),
         }
     })
     .await
-    .map_err(ws)?
+    .map_err(ws)??;
+    if let Some(m) = &u.moved {
+        commits_from(d, &u.vm, m.vm_base.as_deref())?;
+    }
+    let list = d.db(|s| s.pockets())?;
+    let from = list.iter().find(|r| r.info.id == u.vm);
+    let from = from.map_or("a VM that is gone", |r| &r.info.name);
+    let commits = if u.moved.is_some() {
+        " and its commits"
+    } else {
+        ""
+    };
+    Ok(format!(
+        "took back the last apply{commits}, from {from}: {} in {folder} as before",
+        files(u.paths.len())
+    ))
 }
 
 #[cfg(test)]

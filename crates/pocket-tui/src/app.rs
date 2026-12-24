@@ -981,7 +981,10 @@ impl App {
             ),
             Action::Apply => (
                 format!("Apply {name}'s work?"),
-                vec!["Squashes the pocket branch onto your current host branch.".into()],
+                vec![
+                    "Writes these changes into your folder as uncommitted edits.".into(),
+                    format!("Undo: pocket apply --undo {name}"),
+                ],
                 true,
             ),
             Action::Pr => (
