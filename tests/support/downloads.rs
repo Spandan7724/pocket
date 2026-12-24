@@ -21,6 +21,7 @@ const HOSTS: &[&str] = &[
     "index.crates.io",
     "static.crates.io",
     "static.rust-lang.org",
+    "downloads.claude.ai",
 ];
 
 /// Answers that can change, such as "the latest version", are asked again after this long.
@@ -78,6 +79,9 @@ fn fixed(req: &Req) -> bool {
         .iter()
         .any(|e| p.ends_with(e))
         || (req.sni == "static.crates.io" && p.ends_with("/download"))
+        || (req.sni == "downloads.claude.ai"
+            && p.split('/')
+                .any(|s| s.contains('.') && s.starts_with(|c: char| c.is_ascii_digit())))
 }
 
 fn kept(req: &Req, file: &Path) -> Option<File> {

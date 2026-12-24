@@ -264,3 +264,42 @@ fn the_first_pocket_in_a_terminal_asks_and_enter_is_enough() {
             .contains("mu")
     );
 }
+
+/// Older versions of all agents and Go, for every VM; then each agent's own update.
+#[test]
+fn every_agent_updates_itself_and_languages_are_there() {
+    let Some(a) = kvm_or_skip() else { return };
+    let env = untouched("update", a.system.parent().unwrap());
+    let old = [
+        ("mu", "0.5.2", "mu self update"),
+        ("claude", "2.1.356", "claude update"),
+        ("codex", "0.179.0", "codex update"),
+        ("opencode", "2.6.6", "opencode upgrade"),
+        ("pi", "1.10.0", "pi update"),
+    ];
+    let agents = old.map(|(n, v, _)| format!("{n}@{v}")).join(",");
+    env.ok(&[
+        "setup",
+        "--yes",
+        "--agents",
+        &agents,
+        "--languages",
+        "go",
+        "--shell",
+        "bash",
+    ]);
+    let vm = &format!("upd-{}", std::process::id());
+    env.ok(&["new", vm, "--no-repo", "--detach"]);
+    assert!(inside(&env, vm, &["bash", "-lc", "go version"]).contains("go version go1."));
+    for (name, before, update) in old {
+        let version = format!("{name} --version");
+        let is = inside(&env, vm, &["bash", "-lc", &version]);
+        assert!(is.contains(before), "{name}: {is}");
+        let log = format!(
+            "{update} > /tmp/update.log 2>&1 || {{ tail -c 2000 /tmp/update.log; false; }}"
+        );
+        env.ok(&["exec", vm, "--", "bash", "-lc", &log]);
+        let now = inside(&env, vm, &["bash", "-lc", &version]);
+        assert!(!now.is_empty() && !now.contains(before), "{name}: {now}");
+    }
+}
