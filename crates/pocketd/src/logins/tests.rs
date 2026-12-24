@@ -822,6 +822,14 @@ async fn the_service_is_not_asked_again_right_after_a_failure() {
         assert_eq!(renewal(&vm, &g).await.0, 503);
     }
     assert_eq!(svc.asked(), 1);
+    // The network may be back seconds later.
+    tokio::time::sleep(std::time::Duration::from_millis(3100)).await;
+    svc.answers
+        .lock()
+        .unwrap()
+        .push(Err(Failed::Now("down".into())));
+    sent(&vm, &g).await;
+    assert_eq!(svc.asked(), 2);
     // Another login is another matter.
     let good = jwt("good", 3600);
     h.put(
@@ -833,7 +841,7 @@ async fn the_service_is_not_asked_again_right_after_a_failure() {
         .unwrap()
         .push(Ok(renewed(&good, "rt_next")));
     assert_eq!(sent(&vm, &g).await, format!("Bearer {good}"));
-    assert_eq!(svc.asked(), 2);
+    assert_eq!(svc.asked(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread")]

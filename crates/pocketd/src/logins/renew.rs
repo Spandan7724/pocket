@@ -18,8 +18,10 @@ const LOCK_WAIT: Duration = Duration::from_secs(45);
 /// A login someone else just renewed is used as it is if it lasts at least this long.
 const STILL_GOOD_MS: u64 = 60_000;
 
-/// After a failure the service is left alone this long, unless the login is another one.
-const ASK_AGAIN: Duration = Duration::from_secs(30);
+/// After a failure the service is left alone this long, unless the login is another one. A
+/// network that was not up yet when a laptop woke must not cost much.
+const ASK_AGAIN: Duration = Duration::from_secs(3);
+const ASK_AGAIN_OVER: Duration = Duration::from_secs(30);
 /// Codex saves a login within this time after the service gave it one.
 const CODEX_SAVES: Duration = Duration::from_secs(match cfg!(test) {
     true => 1,
@@ -396,7 +398,16 @@ impl Logins {
     fn failed_lately(&self, agent: Agent, id: &str, a: &Account) -> Result<(), Failed> {
         let all = self.failed.lock().unwrap_or_else(|e| e.into_inner());
         match all.get(&(agent, id.to_string())) {
-            Some(f) if f.at.elapsed() < ASK_AGAIN && f.of == hash(&a.refresh) => Err(f.why.clone()),
+            Some(f) if f.of == hash(&a.refresh) => {
+                let wait = match f.why {
+                    Failed::Over(_) => ASK_AGAIN_OVER,
+                    Failed::Now(_) => ASK_AGAIN,
+                };
+                match f.at.elapsed() < wait {
+                    true => Err(f.why.clone()),
+                    false => Ok(()),
+                }
+            }
             _ => Ok(()),
         }
     }
