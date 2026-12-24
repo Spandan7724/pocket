@@ -15,9 +15,9 @@ expression: "scenes::text(&buf)"
 │                       │             path to clone in; empty = scratch pocket                 │                       │
 │                       │ Preset      base                                                     │                       │
 │                       │             image preset                                             │                       │
-│                       │ CPUs        ‹ 2 ›                                                    │                       │
-│                       │             ← → to change                                            │                       │
-│                       │ Memory      ‹ 2G ›                                                   │                       │
+│                       │ CPUs        ‹ 4 ›                                                    │                       │
+│                       │             ← → to change; else from setup or pocket.toml            │                       │
+│                       │ Memory      ‹ 7G ›                                                   │                       │
 │                       │             a ceiling; untouched memory costs nothing                │                       │
 │                       │ Network     ‹ auto ›                                                 │                       │
 │                       │             auto = pocket.toml or open; full = unfiltered            │                       │

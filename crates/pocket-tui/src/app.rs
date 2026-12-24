@@ -72,6 +72,7 @@ pub enum Cmd {
     Input(String, String, Vec<u8>),
     Pocket(String, Action),
     New(NewSpec),
+    LoadSize,
     Approve(u64, Decision),
     OpenPort(u16),
     /// Remember the wizard's last values.
@@ -96,6 +97,11 @@ pub enum Update {
     Status(String),
     Error(String),
     Prefs(NewSpec),
+    /// What a VM gets that asks for no size.
+    Size {
+        cpus: u8,
+        memory_mib: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,13 +185,37 @@ pub struct Field {
     pub label: &'static str,
     pub value: String,
     /// Cycled with ←/→ when set; free text otherwise.
-    pub choices: Vec<&'static str>,
+    pub choices: Vec<String>,
     pub hint: &'static str,
 }
 
 pub struct Wizard {
     pub fields: Vec<Field>,
     pub focus: usize,
+    /// CPUs and memory that a VM gets without asking.
+    size: (String, String),
+}
+
+/// Fields of the wizard.
+const CPUS: usize = 3;
+const MEMORY: usize = 4;
+
+fn names(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+/// The usual choices and the one that holds already, in order.
+fn around(usual: &[&str], now: &str) -> Vec<String> {
+    let mib = |s: &str| match s.strip_suffix('M') {
+        Some(n) => n.parse().unwrap_or(0),
+        None => s.trim_end_matches('G').parse::<u64>().unwrap_or(0) * 1024,
+    };
+    let mut v = names(usual);
+    if !v.iter().any(|c| c == now) {
+        v.push(now.into());
+        v.sort_by_key(|c| mib(c));
+    }
+    v
 }
 
 pub struct PaletteItem {
@@ -233,6 +263,8 @@ pub struct App {
     pub connected: bool,
     pub loaded: bool,
     pub prefs: NewSpec,
+    /// CPUs and memory from `setup`, once known.
+    size: Option<(String, String)>,
     pub stat: HashMap<String, Loaded<Shown>>,
     /// Host RAM, for the header.
     pub host_mem: u64,
@@ -280,6 +312,7 @@ impl App {
                 net: AUTO.into(),
                 ..Default::default()
             },
+            size: None,
             stat: HashMap::new(),
             host_mem: 0,
             frame_us: 0,
@@ -504,6 +537,25 @@ impl App {
             Update::Status(m) => self.set_status(m, false),
             Update::Error(m) => self.set_status(m, true),
             Update::Prefs(p) => self.prefs = p,
+            Update::Size { cpus, memory_mib } => {
+                let memory = match memory_mib % 1024 {
+                    0 => format!("{}G", memory_mib / 1024),
+                    _ => format!("{memory_mib}M"),
+                };
+                self.size = Some((cpus.to_string(), memory));
+                let fresh = self.wizard();
+                if let Some(Overlay::Wizard(w)) = &mut self.overlay {
+                    for (i, old) in [(CPUS, &w.size.0), (MEMORY, &w.size.1)] {
+                        let f = &mut w.fields[i];
+                        let now = &fresh.fields[i];
+                        if f.value == *old {
+                            f.value = now.value.clone();
+                        }
+                        f.choices = now.choices.clone();
+                    }
+                    w.size = fresh.size;
+                }
+            }
         }
         out
     }
@@ -789,7 +841,7 @@ impl App {
             }
             KeyCode::Char('n') => {
                 self.overlay = Some(Overlay::Wizard(self.wizard()));
-                vec![]
+                vec![Cmd::LoadSize]
             }
             KeyCode::Char('t') => self.on_pocket(Action::NewSession),
             KeyCode::Char('p') => {
@@ -1034,8 +1086,11 @@ impl App {
     fn wizard(&self) -> Wizard {
         let p = &self.prefs;
         let repo = self.cwd_repo.clone().unwrap_or_default();
+        let unknown = || ("default".to_string(), "default".to_string());
+        let size = self.size.clone().unwrap_or_else(unknown);
         Wizard {
             focus: 0,
+            size: size.clone(),
             fields: vec![
                 Field {
                     label: "Name",
@@ -1057,26 +1112,26 @@ impl App {
                 },
                 Field {
                     label: "CPUs",
-                    value: p.cpus.map(|c| c.to_string()).unwrap_or_else(|| "2".into()),
-                    choices: vec!["1", "2", "4", "8"],
-                    hint: "← → to change",
+                    choices: around(&["1", "2", "4", "8"], &size.0),
+                    value: size.0.clone(),
+                    hint: "← → to change; else from setup or pocket.toml",
                 },
                 Field {
                     label: "Memory",
-                    value: p.memory.clone().unwrap_or_else(|| "2G".into()),
-                    choices: vec!["1G", "2G", "4G", "8G", "16G"],
+                    choices: around(&["1G", "2G", "4G", "8G", "16G"], &size.1),
+                    value: size.1.clone(),
                     hint: "a ceiling; untouched memory costs nothing",
                 },
                 Field {
                     label: "Network",
                     value: p.net.clone(),
-                    choices: vec![AUTO, "open", "dev", "strict", "offline", "full"],
+                    choices: names(&[AUTO, "open", "dev", "strict", "offline", "full"]),
                     hint: "auto = pocket.toml or open; full = unfiltered",
                 },
                 Field {
                     label: "Start",
                     value: p.agent.clone().unwrap_or_else(|| "shell".into()),
-                    choices: vec!["shell", "claude", "codex", "gemini", "opencode"],
+                    choices: names(&["shell", "claude", "codex", "gemini", "opencode"]),
                     hint: "first session",
                 },
             ],
@@ -1090,8 +1145,11 @@ impl App {
             name: some(v(0)),
             repo: some(v(1)),
             preset: some(v(2)).unwrap_or_else(|| "base".into()),
-            cpus: v(3).parse().ok(),
-            memory: some(v(4)),
+            // Only a size the user picked is the VM's own; without one it follows the settings.
+            cpus: Some(v(CPUS))
+                .filter(|c| *c != w.size.0)
+                .and_then(|c| c.parse().ok()),
+            memory: some(v(MEMORY)).filter(|m| *m != w.size.1),
             net: some(v(5)).unwrap_or_else(|| AUTO.into()),
             agent: some(v(6)).filter(|a| a != "shell"),
         }
@@ -1326,6 +1384,8 @@ impl App {
                             repo: None,
                             // A choice for one project must not override the next one's file.
                             net: AUTO.into(),
+                            cpus: None,
+                            memory: None,
                             ..spec.clone()
                         };
                         self.set_status(
@@ -1354,7 +1414,7 @@ impl App {
                             } else {
                                 i + n - 1
                             };
-                            f.value = f.choices[j % n].to_string();
+                            f.value = f.choices[j % n].clone();
                         }
                     }
                     KeyCode::Backspace => {

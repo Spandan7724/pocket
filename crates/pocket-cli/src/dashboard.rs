@@ -67,8 +67,8 @@ fn load_prefs() -> Option<NewSpec> {
         name: None,
         repo: None,
         preset: v["preset"].as_str()?.to_string(),
-        cpus: v["cpus"].as_u64().map(|c| c as u8),
-        memory: v["memory"].as_str().map(String::from),
+        cpus: None,
+        memory: None,
         net: pocket_tui::app::AUTO.into(),
         agent: v["agent"].as_str().map(String::from),
     })
@@ -76,7 +76,7 @@ fn load_prefs() -> Option<NewSpec> {
 
 fn save_prefs(p: &NewSpec) {
     let v = serde_json::json!({
-        "preset": p.preset, "cpus": p.cpus, "memory": p.memory, "agent": p.agent,
+        "preset": p.preset, "agent": p.agent,
     });
     let path = prefs_path();
     if let Some(d) = path.parent() {
@@ -454,6 +454,20 @@ fn handle(st: &mut State, c: Cmd, kick: &Sender<()>) {
             });
         }
         Cmd::SavePrefs(p) => save_prefs(&p),
+        Cmd::LoadSize => {
+            std::thread::spawn(move || {
+                let r = Client::connect().and_then(|mut c| c.request(Request::Setup));
+                // Before `setup` its suggestions hold for nobody yet.
+                if let Ok(Response::Setup(i)) = r
+                    && i.configured
+                {
+                    let _ = up.send(Update::Size {
+                        cpus: i.settings.cpus,
+                        memory_mib: i.settings.memory_mib,
+                    });
+                }
+            });
+        }
         Cmd::New(spec) => {
             let kick = kick.clone();
             let up2 = up.clone();

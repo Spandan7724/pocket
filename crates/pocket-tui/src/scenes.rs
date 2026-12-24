@@ -8,7 +8,7 @@ use pocket_proto::rpc::{
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::app::{App, Details, Loaded, PocketRow, SessionRow, Tab, View};
+use crate::app::{App, Details, Loaded, PocketRow, SessionRow, Tab, Update, View};
 use crate::theme::{Mode, Theme};
 
 pub const NOW: u64 = 1_792_300_000_000;
@@ -366,6 +366,10 @@ pub fn scene(name: &str) -> Option<App> {
         "wizard" => {
             let mut a = fleet(Mode::Dark);
             a.cwd_repo = Some("/home/dev/code/webapp".into());
+            a.apply(Update::Size {
+                cpus: 4,
+                memory_mib: 7 << 10,
+            });
             key(&mut a, KeyCode::Char('n'));
             a
         }

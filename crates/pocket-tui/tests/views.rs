@@ -168,6 +168,65 @@ fn palette_and_wizard_flows() {
     assert!(cmds.is_empty() && app.overlay.is_none());
 }
 
+/// A size of its own would keep a new VM from following the settings.
+#[test]
+fn a_new_vm_has_the_size_from_setup_unless_it_was_changed() {
+    use pocket_tui::app::{NewSpec, Overlay};
+    use pocket_tui::theme::Mode;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut app = scenes::fleet(Mode::Dark);
+    let k = |c| KeyEvent::new(c, KeyModifiers::NONE);
+    let made = |cmds: Vec<Cmd>| {
+        let mut size = None;
+        for c in cmds {
+            match c {
+                Cmd::New(s) => size = Some((s.cpus, s.memory)),
+                Cmd::SavePrefs(p) => assert_eq!((p.cpus, p.memory), (None, None)),
+                other => panic!("{other:?}"),
+            }
+        }
+        size.unwrap()
+    };
+    let shown = |app: &pocket_tui::app::App| match &app.overlay {
+        Some(Overlay::Wizard(w)) => (w.fields[3].value.clone(), w.fields[4].value.clone()),
+        _ => panic!(),
+    };
+    // Saved by an earlier pocket.
+    app.apply(Update::Prefs(NewSpec {
+        preset: "base".into(),
+        cpus: Some(2),
+        memory: Some("2G".into()),
+        ..Default::default()
+    }));
+    let (cmds, _) = app.key(k(KeyCode::Char('n')));
+    assert_eq!(cmds, [Cmd::LoadSize]);
+    // The answer comes while the form is open.
+    let size = |cpus, memory_mib| Update::Size { cpus, memory_mib };
+    app.apply(size(4, 7 << 10));
+    assert_eq!(shown(&app), ("4".into(), "7G".into()));
+    assert_eq!(made(app.key(k(KeyCode::Enter)).0), (None, None));
+
+    // One of the two changed, and a new answer leaves that one alone.
+    app.key(k(KeyCode::Char('n')));
+    for _ in 0..4 {
+        app.key(k(KeyCode::Down));
+    }
+    app.key(k(KeyCode::Right));
+    app.apply(size(6, 6 << 10));
+    assert_eq!(shown(&app), ("6".into(), "8G".into()));
+    let got = made(app.key(k(KeyCode::Enter)).0);
+    assert_eq!(got, (None, Some("8G".into())));
+
+    // There and back is no change.
+    app.key(k(KeyCode::Char('n')));
+    for c in [KeyCode::Down, KeyCode::Down, KeyCode::Down] {
+        app.key(k(c));
+    }
+    app.key(k(KeyCode::Left));
+    app.key(k(KeyCode::Right));
+    assert_eq!(made(app.key(k(KeyCode::Enter)).0), (None, None));
+}
+
 /// The VM can change its files at any time: what is applied is what was on the screen.
 #[test]
 fn an_apply_carries_the_token_of_what_was_shown() {
