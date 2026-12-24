@@ -24,6 +24,8 @@ pub enum Why {
 pub struct Conflict {
     pub path: RelPath,
     pub why: Why,
+    /// Our answer to the question. For [`Why::Lines`] only the overlapping lines are ours;
+    /// what the other side changed elsewhere in the file is in both answers.
     pub ours: Option<Entry>,
     pub theirs: Option<Entry>,
     /// The file with both versions between markers, for [`Why::Lines`].
@@ -71,7 +73,11 @@ fn follow(base: &mut Files, side: &mut Files, renamed_by: &Files, renames: &Rena
 /// Outcome of merging one file's content.
 pub enum Text {
     Clean(String),
-    Marked(String),
+    Marked {
+        ours: String,
+        theirs: String,
+        both: String,
+    },
     /// Not text.
     Impossible,
 }
@@ -133,9 +139,11 @@ pub fn merge(
                             m.files.insert(path.clone(), Entry { kind, oid });
                             continue;
                         }
-                        Text::Marked(oid) => {
+                        Text::Marked { ours, theirs, both } => {
                             c.why = Why::Lines;
-                            c.both = Some(Entry { kind, oid });
+                            c.ours = Some(Entry { kind, oid: ours });
+                            c.theirs = Some(Entry { kind, oid: theirs });
+                            c.both = Some(Entry { kind, oid: both });
                         }
                         Text::Impossible => {}
                     }
@@ -257,7 +265,11 @@ mod tests {
             Ok(if o.starts_with("bin") || t.starts_with("bin") {
                 Text::Impossible
             } else if b.is_none() || o.contains('!') {
-                Text::Marked(format!("<{o}|{t}>"))
+                Text::Marked {
+                    ours: o.to_string(),
+                    theirs: t.to_string(),
+                    both: format!("<{o}|{t}>"),
+                }
             } else {
                 Text::Clean(format!("{o}+{t}"))
             })

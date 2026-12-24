@@ -224,7 +224,7 @@ fn review_loop_escape_tests_guardrails_and_ssh_rewrite() {
     assert!(ctl.contains("fsmonitor") && ctl.contains("hook-post-checkout"));
 
     // diff (committed, --stat, --uncommitted)
-    let d = env.ok(&["diff", &n]);
+    let d = env.ok(&["diff", &n, "--commits"]);
     assert!(
         d.contains("+two") && d.contains("b.txt") && !d.contains("c.txt"),
         "{d}"
@@ -266,7 +266,7 @@ fn review_loop_escape_tests_guardrails_and_ssh_rewrite() {
     assert_eq!(git(&repo, &["status", "--porcelain"]), "");
 
     // apply: squash onto main, merge onto m1, cherry-pick onto m2
-    let out = env.ok(&["apply", &n]);
+    let out = env.ok(&["apply", &n, "--squash"]);
     assert!(out.contains("squashed") && out.contains("main"), "{out}");
     assert_eq!(
         std::fs::read_to_string(repo.join("b.txt")).unwrap(),
@@ -282,7 +282,7 @@ fn review_loop_escape_tests_guardrails_and_ssh_rewrite() {
     git(&repo, &["switch", "-q", "main"]);
     // Dirty host tree: apply refuses.
     std::fs::write(repo.join("a.txt"), "local edit\n").unwrap();
-    let o = env.pocket(&["apply", &n]);
+    let o = env.pocket(&["apply", &n, "--squash"]);
     assert_eq!(o.status.code(), Some(5));
     git(&repo, &["checkout", "-q", "a.txt"]);
 

@@ -165,6 +165,8 @@ fn wakes(req: &Request) -> Option<&str> {
         | Request::ConfigPull { pocket, .. }
         | Request::Diff { pocket, .. }
         | Request::Apply { pocket, .. }
+        | Request::Review { pocket, .. }
+        | Request::ApplyFiles { pocket, .. }
         | Request::Pr { pocket, .. }
         | Request::Sync { pocket, .. }
         | Request::Ports { pocket }
@@ -280,6 +282,21 @@ async fn handle(
             message,
         } => Response::Text {
             text: crate::review::apply(d, &pocket, mode, onto, uncommitted, message).await?,
+            url: None,
+        },
+        Request::Review { pocket, diff } => {
+            Response::Review(crate::project::review(d, &pocket, diff).await?)
+        }
+        Request::ApplyFiles {
+            pocket,
+            token,
+            picks,
+        } => Response::Text {
+            text: crate::project::apply(d, &pocket, &token, picks).await?,
+            url: None,
+        },
+        Request::Undo { pocket } => Response::Text {
+            text: crate::project::undo(d, &pocket).await?,
             url: None,
         },
         Request::Pr {

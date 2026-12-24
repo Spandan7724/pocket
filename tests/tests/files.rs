@@ -6,9 +6,11 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use pocket_tests::cli::Env;
 use pocket_tests::kvm_or_skip;
+use pocket_tests::pty::Pty;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Of {
@@ -171,4 +173,280 @@ fn a_folder_arrives_as_it_is_and_the_host_is_not_touched() {
         }
         env.ok(&["rm", "-f", &vm]);
     }
+}
+
+/// [`state`] without times, and without git's own files, which only `git status` here touches.
+fn content(dir: &Path) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
+    state(dir)
+        .into_iter()
+        .filter(|(p, _)| !p.strip_prefix(dir).unwrap().starts_with(".git"))
+        .map(|(p, (mode, _, _, data))| (p, (mode, data)))
+        .collect()
+}
+
+fn read(dir: &Path, p: &str) -> String {
+    std::fs::read_to_string(dir.join(p)).unwrap()
+}
+
+const SHARED: &str = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\n";
+
+#[test]
+fn changes_come_back_merge_and_undo() {
+    let Some(a) = kvm_or_skip() else { return };
+    let env = Env::new("back", a.system.parent().unwrap());
+    for of in ALL {
+        let dir = folder(&env.root, of);
+        let vm = format!("back-{of:?}-{}", std::process::id()).to_lowercase();
+        new_vm(&env, &vm, &dir);
+        let sh = |script: &str| env.ok(&["exec", &vm, "--", "sh", "-ec", script]);
+        let refused = |args: &[&str], text: &str| {
+            let o = env.pocket(args);
+            let said = String::from_utf8_lossy(&o.stderr).into_owned();
+            assert_eq!(o.status.code(), Some(5), "{of:?}: {said}");
+            assert!(said.contains(text), "{of:?}: {said}");
+        };
+
+        assert!(env.ok(&["diff", &vm]).contains("no changes"), "{of:?}");
+        let out = env.ok(&["apply", &vm]);
+        assert!(out.contains("nothing to apply"), "{of:?}: {out}");
+        refused(&["apply", "--undo", &vm], "no apply to undo");
+
+        // New, executable, nested, linked and awkwardly named files.
+        let start = content(&dir);
+        sh(&format!(
+            "printf '{}' > shared.txt",
+            SHARED.replace('\n', "\\n")
+        ));
+        sh("mkdir -p deep/er; echo x > 'deep/er/a b.txt'; ln -s ../shared.txt deep/link");
+        sh(
+            "printf '#!/bin/sh\\necho hi\\n' > tool; chmod +x tool; mkdir -p .vscode; echo '{}' > .vscode/tasks.json",
+        );
+        sh("printf 'x' > \"$(printf 'esc\\033[31m')\"");
+        let d = env.ok(&["diff", &vm]);
+        assert!(d.contains("+seven") && !d.contains('\x1b'), "{of:?}: {d}");
+        assert_eq!(content(&dir), start, "{of:?}: diff changed the folder");
+        let out = env.ok(&["apply", &vm]);
+        let marked = out.split("Look at these first").nth(1).unwrap_or_default();
+        assert!(marked.contains(".vscode/tasks.json"), "{of:?}: {out}");
+        assert!(!out.contains('\x1b'), "{of:?}: {out:?}");
+        assert_eq!(read(&dir, "shared.txt"), SHARED);
+        assert_eq!(read(&dir, "deep/er/a b.txt"), "x\n");
+        assert_eq!(
+            std::fs::read_link(dir.join("deep/link")).unwrap(),
+            Path::new("../shared.txt")
+        );
+        let mode = |p: &str| std::fs::metadata(dir.join(p)).unwrap().mode();
+        assert_eq!(mode("tool") & 0o111, 0o111);
+        assert!(env.ok(&["apply", &vm]).contains("nothing to apply"));
+
+        // Undo gives back exactly the folder from before; the changes can be applied again.
+        env.ok(&["apply", "--undo", &vm]);
+        assert_eq!(content(&dir), start, "{of:?}: undo");
+        env.ok(&["apply", &vm]);
+        assert_eq!(read(&dir, "shared.txt"), SHARED);
+
+        // Different lines of one file, a file only here, a file deleted there.
+        put(&dir, "shared.txt", &SHARED.replace("one", "ONE host"));
+        put(&dir, "mine.txt", "mine\n");
+        sh("sed -i 's/nine/NINE vm/' shared.txt; rm deep/link");
+        let before = content(&dir);
+        env.ok(&["apply", &vm]);
+        let both = SHARED.replace("one", "ONE host").replace("nine", "NINE vm");
+        assert_eq!(read(&dir, "shared.txt"), both, "{of:?}");
+        assert_eq!(read(&dir, "mine.txt"), "mine\n");
+        assert!(!dir.join("deep/link").is_symlink());
+        env.ok(&["apply", "--undo", &vm]);
+        assert_eq!(content(&dir), before, "{of:?}: second undo");
+        env.ok(&["apply", &vm]);
+
+        // The same line on both sides: nothing happens without an answer.
+        put(&dir, "shared.txt", &both.replace("five", "5 host"));
+        sh("sed -i 's/five/5 vm/' shared.txt; echo more > more.txt");
+        let before = content(&dir);
+        refused(&["apply", &vm], "shared.txt");
+        assert_eq!(content(&dir), before);
+        env.ok(&["apply", "--mine", &vm]);
+        assert!(read(&dir, "shared.txt").contains("5 host"));
+        assert_eq!(read(&dir, "more.txt"), "more\n");
+        env.ok(&["apply", "--undo", &vm]);
+        assert_eq!(content(&dir), before);
+        env.ok(&["apply", "--vm", &vm]);
+        // Only the line in question is the VM's; the host's edit elsewhere stays.
+        let t = read(&dir, "shared.txt");
+        assert!(t.contains("5 vm") && t.contains("ONE host"), "{of:?}: {t}");
+        env.ok(&["apply", "--undo", &vm]);
+        env.ok(&["apply", "--both", &vm]);
+        let t = read(&dir, "shared.txt");
+        assert!(
+            t.contains("5 vm") && t.contains("5 host") && t.contains("<<<<<<<"),
+            "{t}"
+        );
+
+        // Secrets never cross, in either direction, and are named.
+        sh("echo 'KEY=from-the-vm' > .env");
+        let kept = std::fs::read(dir.join(".env")).ok();
+        assert!(env.ok(&["apply", &vm]).contains(".env"));
+        assert_eq!(std::fs::read(dir.join(".env")).ok(), kept, "{of:?}");
+
+        if of == Of::Plain || of == Of::Empty {
+            assert!(!dir.join(".git").exists());
+        } else {
+            assert_eq!(git(&dir, &["log", "--format=%s"]), "first");
+            assert_eq!(git(&dir, &["diff", "--cached", "--name-only"]), "");
+        }
+        env.ok(&["rm", "-f", &vm]);
+    }
+}
+
+#[test]
+fn questions_and_an_edit_made_meanwhile() {
+    let Some(a) = kvm_or_skip() else { return };
+    let env = Env::new("ask", a.system.parent().unwrap());
+    let dir = folder(&env.root, Of::Plain);
+    let vm = format!("ask-{}", std::process::id());
+    new_vm(&env, &vm, &dir);
+    let wait = Duration::from_secs(20);
+    env.ok(&[
+        "exec",
+        &vm,
+        "--",
+        "sh",
+        "-c",
+        "sed -i s/4/vm/ src/app.js; echo vm > README.md; echo x > extra.txt",
+    ]);
+    put(&dir, "src/app.js", "1\n2\n3\nhost\n5\n6\n7\n8\n");
+    put(&dir, "README.md", "host\n");
+    let before = content(&dir);
+    let start = || {
+        let mut c = env.cmd("pocket");
+        c.args(["apply", &vm]);
+        Pty::spawn(c, 40, 100)
+    };
+
+    // Quitting at a question writes nothing.
+    let mut t = start();
+    t.wait_for("(q quits)", 0, wait);
+    t.write(b"q\n");
+    assert!(!t.wait_exit(wait).success());
+    assert_eq!(content(&dir), before);
+
+    // An edit made while the questions are open stops the apply.
+    let mut t = start();
+    t.wait_for("README.md: ", 0, wait);
+    t.wait_for("(q quits)", 0, wait);
+    let m = t.mark();
+    t.write(b"m\n");
+    t.wait_for("src/app.js: ", m, wait);
+    t.wait_for("(q quits)", m, wait);
+    let m = t.mark();
+    t.write(b"b\n");
+    t.wait_for("[Y/n]", m, wait);
+    put(&dir, "README.md", "host, a moment later\n");
+    let edited = content(&dir);
+    t.write(b"y\n");
+    t.wait_for("changed since the review", m, wait);
+    assert!(!t.wait_exit(wait).success());
+    assert_eq!(content(&dir), edited);
+
+    // Answered per file.
+    let mut t = start();
+    t.wait_for("(q quits)", 0, wait);
+    let m = t.mark();
+    t.write(b"m\n");
+    t.wait_for("(q quits)", m, wait);
+    let m = t.mark();
+    t.write(b"v\n");
+    t.wait_for("[Y/n]", m, wait);
+    t.write(b"\n");
+    assert!(t.wait_exit(wait).success());
+    assert_eq!(read(&dir, "README.md"), "host, a moment later\n");
+    assert_eq!(read(&dir, "src/app.js"), "1\n2\n3\nvm\n5\n6\n7\n8\n");
+    assert_eq!(read(&dir, "extra.txt"), "x\n");
+}
+
+/// Root in the VM replaces pocket's helper and hands the host trees made by hand.
+#[test]
+fn a_hostile_vm_cannot_leave_the_folder() {
+    let Some(a) = kvm_or_skip() else { return };
+    let env = Env::new("evil", a.system.parent().unwrap());
+    let dir = folder(&env.root, Of::Git);
+    let outside = env.root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    // A folder of the host that is a link: the VM must not write through it.
+    symlink(&outside, dir.join("out")).unwrap();
+    let vm = format!("evil-{}", std::process::id());
+    new_vm(&env, &vm, &dir);
+    let root = |script: &str| env.ok(&["exec", "--root", &vm, "--", "sh", "-ec", script]);
+    root(
+        "printf '#!/bin/sh\\nexit 0\\n' > /tmp/helper; chmod 755 /tmp/helper
+         h=$(command -v pocket-guest); mount --bind /tmp/helper $(readlink -f $h); pocket-guest anything",
+    );
+    let before = content(&dir);
+    let git_before = state(&dir.join(".git"));
+    let shape = |lines: &str| {
+        // `lines`: MODE PATH-COMPONENT/…; built with raw tree objects, which git doesn't check.
+        root(&format!(
+            r#"cat > /tmp/tree.py <<'EOP'
+import subprocess, sys
+G = ["git", "--git-dir=/var/lib/pocket/files.git", "-c", "safe.directory=*"]
+def obj(kind, data):
+    return subprocess.run(G + ["hash-object", "-w", "--literally", "-t", kind, "--stdin"],
+        input=data, check=True, capture_output=True).stdout.decode().strip()
+def tree(d):
+    out = b""
+    for name, v in d:
+        mode, oid = ("40000", tree(v)) if isinstance(v, list) else (v[0], obj("blob", v[1]))
+        out += mode.encode() + b" " + name + b"\0" + bytes.fromhex(oid)
+    return obj("tree", out)
+t = tree({lines})
+c = obj("commit", f"tree {{t}}\nauthor a <a> 0 +0000\ncommitter a <a> 0 +0000\n\nx\n".encode())
+subprocess.run(G + ["update-ref", "refs/pocket/out", c], check=True)
+EOP
+python3 /tmp/tree.py"#
+        ));
+    };
+    let f = r#"("100644", b"PWNED")"#;
+    let x = r#"("100755", b"PWNED")"#;
+    for t in [
+        format!(r#"[(b"..", [(b"outside", [(b"a", {f})])])]"#),
+        format!(r#"[(b"../outside/b", {f})]"#),
+        format!(r#"[(b"{}/c", {f})]"#, outside.display()),
+        format!(r#"[(b".git", [(b"hooks", [(b"pre-commit", {x})]), (b"config", {f})])]"#),
+        format!(r#"[(b".GIT", [(b"config", {f})])]"#),
+        format!(r#"[(b"src", [(b".git", [(b"config", {f})])])]"#),
+        format!(r#"[(b"out", [(b"d", {f})])]"#),
+        format!(r#"[(b"l", ("120000", b"../outside")), (b"l", [(b"e", {f})])]"#),
+        r#"[(b"l", ("120000", b"/etc/passwd")), (b"m", ("120000", b"../../x"))]"#.into(),
+    ] {
+        shape(&t);
+        for pick in ["--vm", "--both"] {
+            // Refusing the whole tree is fine, too.
+            env.pocket(&["apply", pick, &vm]);
+            assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "{t}");
+            assert_eq!(state(&dir.join(".git")), git_before, "{t}");
+            for (p, (_, data)) in content(&dir) {
+                assert!(p.starts_with(&dir));
+                let rel = p.strip_prefix(&dir).unwrap();
+                // Fine: the link itself was replaced by a folder of the project.
+                if rel == Path::new("out/d") && !dir.join("out").is_symlink() {
+                    continue;
+                }
+                assert!(!data.starts_with(b"PWNED"), "{t} wrote {}", rel.display());
+                assert!(
+                    !p.is_symlink() || before.contains_key(&p),
+                    "{t}: link {rel:?}"
+                );
+            }
+            let _ = env.pocket(&["apply", "--undo", &vm]);
+            assert_eq!(content(&dir), before, "{t}: undo");
+        }
+    }
+    // Positive control: the same route delivers a harmless tree.
+    shape(r#"[(b"fine.txt", ("100644", b"fine"))]"#);
+    env.ok(&["apply", "--vm", &vm]);
+    assert_eq!(read(&dir, "fine.txt"), "fine");
+    // An object that is missing, and no store at all, are errors, not crashes.
+    root("rm -rf /var/lib/pocket/files.git");
+    assert!(!env.pocket(&["apply", &vm]).status.success());
+    assert_eq!(env.ok(&["exec", &vm, "--", "echo", "alive"]), "alive\n");
 }

@@ -352,19 +352,51 @@ impl Store {
             std::fs::write(&t.0, data)?;
             files.push(t);
         }
-        let o = self
-            .git()
-            .args(["merge-file", "-p", "-q"])
-            .args(["-L", "yours", "-L", "before", "-L", "from the VM"])
-            .args(files.iter().map(|t| &t.0))
-            .output()?;
+        let run = |favor: Option<&str>| {
+            self.git()
+                .args(["merge-file", "-p", "-q"])
+                .args(favor)
+                .args(["-L", "yours", "-L", "before", "-L", "from the VM"])
+                .args(files.iter().map(|t| &t.0))
+                .output()
+        };
+        let one = |favor| -> Result<String, GitError> {
+            let o = run(Some(favor))?;
+            if !o.status.success() {
+                return Err(GitError::Failed {
+                    args: format!("merge-file {favor}"),
+                    msg: String::from_utf8_lossy(&o.stderr).trim().to_string(),
+                });
+            }
+            self.put_blob(&o.stdout)
+        };
+        let o = run(None)?;
         // The exit status is the number of conflicts, at most 127; 255 is an error, which
         // for readable files means "binary".
         match o.status.code() {
             Some(0) => Ok(Text::Clean(self.put_blob(&o.stdout)?)),
-            Some(1..=127) => Ok(Text::Marked(self.put_blob(&o.stdout)?)),
+            Some(1..=127) => Ok(Text::Marked {
+                ours: one("--ours")?,
+                theirs: one("--theirs")?,
+                both: self.put_blob(&o.stdout)?,
+            }),
             _ => Ok(Text::Impossible),
         }
+    }
+
+    /// Unified diff of two trees. No diff drivers, no colours.
+    pub fn diff(&self, from: &str, to: &str) -> Result<Vec<u8>, GitError> {
+        let mut c = self.git();
+        c.args([
+            "diff-tree",
+            "-r",
+            "-p",
+            "-M",
+            "--no-ext-diff",
+            "--no-textconv",
+        ])
+        .args(["--no-color", "--end-of-options", from, to]);
+        self.out("diff-tree", &mut c)
     }
 
     pub fn renames(&self, from: &str, to: &str) -> Result<Renames, GitError> {
@@ -934,16 +966,20 @@ mod tests {
             let long = |a: &str, z: &str| format!("{a}\n{}{z}\n", "line\n".repeat(20));
             l.put("both", long("a", "z"));
             l.put("clash", "1\n");
+            let part = |a: &str, z: &str| long(&format!("{a}\nx\ny\nz"), z);
+            l.put("partly", part("a", "z"));
             l.put("moved", long("m", "m"));
             l.put("pic", [0u8, 1, 2]);
             let base = l.snap(&Files::new(), &[]).files;
             l.put("both", long("host", "z"));
             l.put("clash", "host\n");
+            l.put("partly", part("a", "host end"));
             l.put("moved", long("m", "host"));
             l.put("pic", [0u8, 1, 3]);
             let ours = l.snap(&base, &[]).files;
             l.put("both", long("a", "vm"));
             l.put("clash", "vm\n");
+            l.put("partly", part("vm start", "vm end"));
             std::fs::remove_file(l.folder.join("moved")).unwrap();
             l.put("dir/moved", long("m", "m"));
             l.put("pic", [0u8, 1, 4]);
@@ -960,7 +996,12 @@ mod tests {
             })
             .unwrap();
             let asked: Vec<String> = m.conflicts.iter().map(|c| c.path.to_string()).collect();
-            assert_eq!(asked, ["clash", "pic"]);
+            assert_eq!(asked, ["clash", "partly", "pic"]);
+            // An answer settles the lines in question; edits elsewhere in the file stay.
+            for (pick, end) in [(Pick::Ours, "host end"), (Pick::Theirs, "vm end")] {
+                let t = l.text(&resolve(&m, |_| pick), "partly");
+                assert_eq!(t, part("vm start", end));
+            }
             let f = resolve(&m, |_| Pick::Both);
             assert_eq!(l.text(&f, "both"), long("host", "vm"));
             assert_eq!(l.text(&f, "dir/moved"), long("m", "host"));

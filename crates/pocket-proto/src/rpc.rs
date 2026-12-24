@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::guest::{ExitStatus, SessionInfo};
 
 /// Bump on every incompatible change to the types in this module.
-pub const RPC_VERSION: u32 = 6;
+pub const RPC_VERSION: u32 = 7;
 pub const MAX_RPC_FRAME: usize = 16 << 20;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -317,6 +317,22 @@ pub enum Request {
         uncommitted: bool,
         message: Option<String>,
     },
+    /// Compares the VM's files with the host folder and changes nothing. `diff`: with text.
+    Review {
+        pocket: String,
+        diff: bool,
+    },
+    /// Writes exactly what the review with this `token` showed. `picks` answers its
+    /// conflicts, in their order.
+    ApplyFiles {
+        pocket: String,
+        token: String,
+        picks: Vec<Pick>,
+    },
+    /// Takes the last apply to the pocket's folder back.
+    Undo {
+        pocket: String,
+    },
     /// Pushes the pocket branch from the host and opens a pull request.
     Pr {
         pocket: String,
@@ -466,6 +482,7 @@ pub enum Response {
     ConfigChanges(Vec<ConfigChange>),
     Approvals(Vec<ApprovalInfo>),
     Ports(Vec<PortInfo>),
+    Review(FolderReview),
     /// Human-readable result (diff text, apply summary, PR URL …) plus structured fields.
     Text {
         text: String,
@@ -723,6 +740,53 @@ impl PocketState {
             PocketState::Broken { .. } => "broken",
         }
     }
+}
+
+/// Which side of a conflict to keep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Pick {
+    Mine,
+    Vm,
+    /// Both, between conflict markers.
+    Both,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileStatus {
+    New,
+    Changed,
+    Deleted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileChange {
+    /// Safe to print.
+    pub path: String,
+    pub status: FileStatus,
+    /// Set if programs on the host run this file by themselves: which and when.
+    pub runs: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileConflict {
+    pub path: String,
+    pub why: String,
+    /// Whether [`Pick::Both`] is possible.
+    pub both: bool,
+}
+
+/// What an apply would do (V8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderReview {
+    pub folder: PathBuf,
+    pub token: String,
+    pub changes: Vec<FileChange>,
+    pub conflicts: Vec<FileConflict>,
+    /// `(path, reason)` of changes in the VM that are never written.
+    pub held: Vec<(String, String)>,
+    pub diff: Option<String>,
 }
 
 fn work() -> String {

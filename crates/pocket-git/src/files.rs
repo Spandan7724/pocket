@@ -124,6 +124,19 @@ pub fn printable(b: &[u8]) -> String {
     out
 }
 
+/// Text of a VM for the user's terminal: as [`printable`], but with its lines and tabs.
+pub fn printable_text(b: &[u8]) -> String {
+    b.split(|c| *c == b'\n')
+        .map(|l| {
+            l.split(|c| *c == b'\t')
+                .map(printable)
+                .collect::<Vec<_>>()
+                .join("\t")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     File,

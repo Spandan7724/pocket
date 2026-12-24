@@ -10,6 +10,7 @@ mod error;
 mod exec;
 mod notice;
 mod project;
+mod review;
 mod secrets;
 mod ssh;
 mod term;
@@ -21,7 +22,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use pocket_proto::rpc::{
-    Check, NetEntry, NewPocket, PocketInfo, Request, Response, Topic, Verdict,
+    Check, NetEntry, NewPocket, Pick, PocketInfo, Request, Response, Topic, Verdict,
 };
 
 use crate::client::Client;
@@ -228,30 +229,49 @@ enum Cmd {
     /// Fetch the pocket's work (hardened, into refs/pocket/NAME/*) and show the diff.
     Diff {
         pocket: String,
-        /// Include uncommitted changes in the pocket.
+        /// Only what is committed in the pocket.
         #[arg(long)]
+        commits: bool,
+        /// With --commits: and what is not.
+        #[arg(long, hide = true)]
         uncommitted: bool,
-        #[arg(long)]
+        /// With --commits: only a summary.
+        #[arg(long, hide = true)]
         stat: bool,
     },
-    /// Bring the pocket's work into the host repository.
+    /// Bring the pocket's changes into your folder. Asks where you both changed the same thing.
     Apply {
         pocket: String,
-        /// One commit with all changes (default).
-        #[arg(long, group = "mode")]
+        /// Take the last apply back.
+        #[arg(long, conflicts_with_all = ["mine", "vm", "both", "mode"])]
+        undo: bool,
+        /// Where both sides changed the same thing, keep yours.
+        #[arg(long, group = "pick")]
+        mine: bool,
+        /// … take the pocket's.
+        #[arg(long, group = "pick")]
+        vm: bool,
+        /// … keep both, between conflict markers.
+        #[arg(long, group = "pick")]
+        both: bool,
+        /// Don't ask before writing.
+        #[arg(long, short)]
+        yes: bool,
+        /// The pocket's commits as one commit.
+        #[arg(long, group = "mode", hide = true)]
         squash: bool,
-        /// A merge commit.
-        #[arg(long, group = "mode")]
+        /// The pocket's commits, with a merge commit.
+        #[arg(long, group = "mode", hide = true)]
         merge: bool,
         /// The pocket's commits, one by one.
-        #[arg(long, group = "mode")]
+        #[arg(long, group = "mode", hide = true)]
         cherry_pick: bool,
         /// Switch to this branch first.
-        #[arg(long)]
+        #[arg(long, hide = true, requires = "mode")]
         onto: Option<String>,
-        #[arg(long)]
+        #[arg(long, hide = true, requires = "mode")]
         uncommitted: bool,
-        #[arg(long, short)]
+        #[arg(long, short, hide = true, requires = "mode")]
         message: Option<String>,
     },
     /// Push the pocket branch from the host and open a pull request.
@@ -1535,8 +1555,18 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
         }
         Cmd::Diff {
             pocket,
+            commits: false,
+            uncommitted: false,
+            stat: false,
+        } => {
+            let p = resolve_pocket(c, &pocket)?;
+            review::diff(c, &p, j)
+        }
+        Cmd::Diff {
+            pocket,
             uncommitted,
             stat,
+            ..
         } => {
             let p = resolve_pocket(c, &pocket)?;
             let color = !j && term::is_tty(1) && std::env::var_os("NO_COLOR").is_none();
@@ -1563,13 +1593,39 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
             Ok(0)
         }
         Cmd::Apply {
+            pocket, undo: true, ..
+        } => {
+            let p = resolve_pocket(c, &pocket)?;
+            text_reply(c.request(Request::Undo { pocket: p })?, j)
+        }
+        Cmd::Apply {
             pocket,
-            squash: _,
+            mine,
+            vm,
+            both,
+            yes,
+            squash: false,
+            merge: false,
+            cherry_pick: false,
+            ..
+        } => {
+            let p = resolve_pocket(c, &pocket)?;
+            let pick = match (mine, vm, both) {
+                (true, ..) => Some(Pick::Mine),
+                (_, true, _) => Some(Pick::Vm),
+                (.., true) => Some(Pick::Both),
+                _ => None,
+            };
+            review::apply(c, &p, pick, yes, j)
+        }
+        Cmd::Apply {
+            pocket,
             merge,
             cherry_pick,
             onto,
             uncommitted,
             message,
+            ..
         } => {
             let p = resolve_pocket(c, &pocket)?;
             let mode = if merge {
