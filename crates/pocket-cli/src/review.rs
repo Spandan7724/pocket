@@ -50,6 +50,12 @@ pub fn diff(c: &mut Client, pocket: &str, json: bool) -> Result<u8> {
     if r.changes.is_empty() && r.conflicts.is_empty() {
         println!("no changes");
     }
+    if !r.conflicts.is_empty() {
+        println!("\nYou both changed these; `pocket apply {pocket}` asks which to keep:");
+        for c in &r.conflicts {
+            println!("  {}  {}", c.path, c.why);
+        }
+    }
     notes(&r);
     Ok(0)
 }
@@ -72,6 +78,28 @@ fn print_diff(text: &str) {
                 paint(on, code, l)
             }
         );
+    }
+}
+
+/// The lines two sides disagree on: the user's above the VM's.
+fn print_lines(text: &str) {
+    let on = color();
+    let mut code = "0";
+    for l in text.lines() {
+        let marker = ["<<<<<<< ", "=======", ">>>>>>> "]
+            .iter()
+            .any(|m| l.starts_with(m));
+        if l.starts_with("<<<<<<< ") {
+            code = "33";
+        } else if l.starts_with("=======") {
+            code = "36";
+        }
+        let l = if marker {
+            paint(on, "2", l)
+        } else {
+            paint(on, code, l)
+        };
+        println!("    {l}");
     }
 }
 
@@ -170,6 +198,9 @@ pub fn apply(
             _ => println!("{pocket} → {folder}"),
         }
         list(&r);
+        if want == ReviewOf::Commits && r.commits.is_empty() {
+            println!("  {pocket} has no new commits");
+        }
         if want != ReviewOf::Sync {
             notes(&r);
         }
@@ -189,6 +220,9 @@ pub fn apply(
             let mut v = vec![];
             for f in &r.conflicts {
                 println!("{}: {}", f.path, f.why);
+                if let Some(l) = &f.lines {
+                    print_lines(l);
+                }
                 let q = if f.both {
                     "  keep [m]ine, take the [v]m's, or [b]oth with markers? (q quits)"
                 } else {

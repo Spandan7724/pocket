@@ -802,6 +802,8 @@ pub struct FileConflict {
     pub why: String,
     /// Whether [`Pick::Both`] is possible.
     pub both: bool,
+    /// The lines in question, between conflict markers. Safe to print, and cut if long.
+    pub lines: Option<String>,
 }
 
 /// What an apply would do (V8).

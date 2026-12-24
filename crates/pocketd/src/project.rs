@@ -372,6 +372,48 @@ fn why(c: &Conflict) -> &'static str {
     }
 }
 
+const SHOWN_LINES: usize = 40;
+
+/// The parts of a merged file that are between conflict markers.
+fn overlaps(marked: &str) -> String {
+    let mut out = vec![];
+    let mut inside = false;
+    for l in marked.lines() {
+        inside |= l.starts_with("<<<<<<< ");
+        if inside {
+            out.push(l);
+        }
+        inside &= !l.starts_with(">>>>>>> ");
+    }
+    let more = out.len().saturating_sub(SHOWN_LINES);
+    out.truncate(SHOWN_LINES);
+    let mut s = out.join("\n");
+    if more > 0 {
+        s.push_str(&format!("\n… {more} more lines"));
+    }
+    s
+}
+
+fn conflict(p: &Project, c: &Conflict) -> R<FileConflict> {
+    let lines = match &c.both {
+        Some(e) => {
+            let text = p
+                .store
+                .blobs()
+                .and_then(|mut b| b.read(&e.oid))
+                .map_err(ws)?;
+            Some(overlaps(&pocket_git::files::printable_text(&text)))
+        }
+        None => None,
+    };
+    Ok(FileConflict {
+        path: c.path.to_string(),
+        why: why(c).into(),
+        both: c.both.is_some(),
+        lines,
+    })
+}
+
 fn change(c: &Changed) -> FileChange {
     FileChange {
         path: c.path.to_string(),
@@ -456,12 +498,8 @@ pub async fn review(d: &Arc<Daemon>, pocket: &str, want: ReviewOf) -> R<FolderRe
             conflicts: r
                 .conflicts()
                 .iter()
-                .map(|c| FileConflict {
-                    path: c.path.to_string(),
-                    why: why(c).into(),
-                    both: c.both.is_some(),
-                })
-                .collect(),
+                .map(|c| conflict(&p, c))
+                .collect::<R<_>>()?,
             held: r
                 .incoming
                 .held
@@ -657,6 +695,17 @@ pub async fn undo(d: &Arc<Daemon>, pocket: &str) -> R<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_the_lines_in_question_are_shown() {
+        let hunk = "<<<<<<< yours\na\n=======\nb\n>>>>>>> from the VM";
+        let text = format!("1\n{hunk}\n2\n3\n{hunk}\n4\n");
+        assert_eq!(super::overlaps(&text), format!("{hunk}\n{hunk}"));
+        let long = format!("<<<<<<< yours\n{}", "x\n".repeat(100));
+        let s = super::overlaps(&long);
+        assert_eq!(s.lines().count(), super::SHOWN_LINES + 1);
+        assert!(s.ends_with("… 61 more lines"));
+    }
+
     use super::*;
 
     #[test]

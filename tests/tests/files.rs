@@ -264,6 +264,8 @@ fn changes_come_back_merge_and_undo() {
         sh("sed -i 's/five/5 vm/' shared.txt; echo more > more.txt");
         let before = content(&dir);
         refused(&["apply", &vm], "shared.txt");
+        let d = env.ok(&["diff", &vm]);
+        assert!(d.contains("You both changed these"), "{of:?}: {d}");
         assert_eq!(content(&dir), before);
         env.ok(&["apply", "--mine", &vm]);
         assert!(read(&dir, "shared.txt").contains("5 host"));
@@ -337,6 +339,12 @@ fn questions_and_an_edit_made_meanwhile() {
     let m = t.mark();
     t.write(b"m\n");
     t.wait_for("src/app.js: ", m, wait);
+    // The lines in question are on the screen, nothing else of the file.
+    let q = t.wait_for("(q quits)", m, wait);
+    assert!(
+        q.contains("host") && q.contains("vm") && !q.contains("    7"),
+        "{q}"
+    );
     t.wait_for("(q quits)", m, wait);
     let m = t.mark();
     t.write(b"b\n");
