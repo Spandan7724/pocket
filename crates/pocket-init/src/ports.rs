@@ -34,7 +34,8 @@ fn listening(skip: &[u16]) -> BTreeSet<(u16, u64)> {
             else {
                 continue;
             };
-            if port == 0 || skip.contains(&port) {
+            let opened = crate::hostport::PORT.load(std::sync::atomic::Ordering::SeqCst);
+            if port == 0 || port == opened || skip.contains(&port) {
                 continue;
             }
             out.insert((port, cols[9].parse().unwrap_or(0)));

@@ -1206,6 +1206,15 @@ impl Daemon {
                 s.set_meta(&rec.info.id, &mj)
             })?;
         }
+        // Also after a restore: the snapshot may be from before the port was opened or closed.
+        let port = crate::config::model_port().unwrap_or_else(|e| {
+            tracing::warn!("{}: {e}", rec.info.name);
+            None
+        });
+        let port = port.filter(|_| rec.info.net_profile != "offline");
+        if let Err(e) = guest.request(HostReq::HostPort { port }).await {
+            tracing::warn!("{}: {e}", rec.info.name);
+        }
         let auto_forward = meta.auto_forward;
         let fixed = meta.forward.clone();
         let live = Arc::new(Live {

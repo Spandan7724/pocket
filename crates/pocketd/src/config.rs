@@ -92,6 +92,25 @@ pub fn login_choice() -> Result<LoginChoice, String> {
     Ok(c)
 }
 
+/// `[host] model_port`: the one port on this machine that VMs may reach (V34).
+pub fn model_port() -> Result<Option<u16>, String> {
+    match read()? {
+        Some(doc) => model_port_from(&doc),
+        None => Ok(None),
+    }
+}
+
+fn model_port_from(doc: &toml_edit::DocumentMut) -> Result<Option<u16>, String> {
+    let Some(v) = doc.get("host").and_then(|t| t.get("model_port")) else {
+        return Ok(None);
+    };
+    v.as_integer()
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|n| *n > 0)
+        .map(Some)
+        .ok_or_else(|| "[host] model_port: use a number from 1 to 65535".into())
+}
+
 fn strings(doc: &toml_edit::DocumentMut, table: &str, key: &str) -> Vec<String> {
     doc.get(table)
         .and_then(|t| t.get(key))
@@ -178,6 +197,19 @@ mod tests {
         assert_eq!(c.agents, ["mu", "pi@1.2.3"]);
         assert!(tools_from(&doc("")).is_empty());
         assert!(tools_from(&doc("tools = 3")).is_empty());
+    }
+
+    #[test]
+    fn model_port() {
+        let port = |s: &str| model_port_from(&s.parse().unwrap());
+        assert_eq!(port(""), Ok(None));
+        assert_eq!(port("[host]\nmodel_port = 8000\n"), Ok(Some(8000)));
+        for bad in ["0", "65536", "-1", "\"8000\"", "[8000, 22]"] {
+            assert!(
+                port(&format!("[host]\nmodel_port = {bad}\n")).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

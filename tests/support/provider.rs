@@ -331,7 +331,7 @@ impl Provider {
         events(w, &list)
     }
 
-    fn completions(&self, model: &str, stream: bool, w: &mut dyn Write) -> std::io::Result<()> {
+    pub fn completions(&self, model: &str, stream: bool, w: &mut dyn Write) -> std::io::Result<()> {
         let usage = json!({"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10});
         if !stream {
             return plain(

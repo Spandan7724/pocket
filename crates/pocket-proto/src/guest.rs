@@ -15,7 +15,7 @@ use crate::frame::Validate;
 use crate::{ProtoError, invalid};
 
 /// Bump on every change to the types in this module.
-pub const PROTO_VERSION: u32 = 8;
+pub const PROTO_VERSION: u32 = 9;
 
 pub const CONTROL_PORT: u32 = 1024;
 pub const STREAM_PORT: u32 = 1025;
@@ -23,6 +23,9 @@ pub const PROXY_PORT: u32 = 1026;
 pub const GIT_PORT: u32 = 1027;
 /// Guest → host: raw ssh-agent protocol to pocketd's filtering agent (opt-in per pocket).
 pub const SSH_AGENT_PORT: u32 = 1028;
+/// Guest → host: raw bytes to the one host port the user opened (V34). The guest does not say
+/// which: the host looks it up for every connection.
+pub const HOST_PORT: u32 = 1029;
 /// Longest notification title / body.
 pub const MAX_NOTIFY_TITLE: usize = 256;
 pub const MAX_NOTIFY_BODY: usize = 1024;
@@ -223,6 +226,11 @@ pub enum HostReq {
     /// user before the restore hook. `account` is created first, so clones have it already.
     Seal {
         account: Option<Account>,
+    },
+    /// The opened host port answers on the guest's 127.0.0.1 under the same number;
+    /// `None` closes it.
+    HostPort {
+        port: Option<u16>,
     },
     /// SIGTERM everything, SIGKILL after `timeout_ms`, unmount cleanly, reply, power off.
     Shutdown {
@@ -664,6 +672,7 @@ impl Validate for HostMsg {
                 account.as_ref().is_none_or(Account::valid),
                 "invalid account",
             ),
+            HostReq::HostPort { port } => check(*port != Some(0), "invalid port"),
             HostReq::Shutdown { .. } => Ok(()),
         }
     }
@@ -1025,6 +1034,8 @@ mod tests {
                 project: Some("/home/sam/code/web app".into()),
             },
             HostReq::Seal { account: None },
+            HostReq::HostPort { port: Some(8000) },
+            HostReq::HostPort { port: None },
             HostReq::Exec {
                 argv: vec!["sh".into(), "-c".into(), "true".into()],
                 env: env.clone(),

@@ -309,6 +309,9 @@ fn handle(id: u64, req: HostReq) -> Result<Reply, GuestError> {
             log!("sealed for a snapshot; waiting for the restore hook");
             Ok(Reply::Done)
         }
+        HostReq::HostPort { port } => crate::hostport::set(port)
+            .map(|()| Reply::Done)
+            .map_err(io_err("host port")),
         HostReq::Shutdown { .. } => unreachable!("handled by the caller"),
     }
 }
