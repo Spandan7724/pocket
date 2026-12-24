@@ -44,6 +44,11 @@ fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k)?.as_str().filter(|s| !s.is_empty())
 }
 
+/// Milliseconds, as the agents write them; 0 where one did not know.
+fn time(v: &Value) -> Option<u64> {
+    v.as_f64().map(|t| t as u64).filter(|t| *t > 0)
+}
+
 /// JSON with comments and trailing commas, as OpenCode's settings may have.
 pub fn jsonc(t: &str) -> Option<Value> {
     if let Ok(v) = serde_json::from_str(t) {
@@ -124,7 +129,7 @@ impl Logins {
                         access: s(e, "accessToken").unwrap_or("").into(),
                         refresh: s(e, "refreshToken").unwrap_or("").into(),
                         id_token: s(e, "idToken").map(String::from),
-                        expires_ms: e["expiresAt"].as_f64().unwrap_or(0.0) as u64,
+                        expires_ms: time(&e["expiresAt"]),
                         account_id: s(e, "accountId").map(String::from),
                         client_id: CODEX_CLIENT_ID.into(),
                         endpoint: Endpoint::Codex,
@@ -156,7 +161,7 @@ impl Logins {
                 access: s(t, "access_token").unwrap_or("").into(),
                 refresh: s(t, "refresh_token").unwrap_or("").into(),
                 id_token: s(t, "id_token").map(String::from),
-                expires_ms: 0,
+                expires_ms: None,
                 account_id: s(t, "account_id").map(String::from),
                 client_id: p
                     .and_then(|p| s(p, "client_id"))
@@ -208,7 +213,7 @@ impl Logins {
                         access: s(e, "access").unwrap_or("").into(),
                         refresh: s(e, "refresh").unwrap_or("").into(),
                         id_token: None,
-                        expires_ms: e["expires"].as_f64().unwrap_or(0.0) as u64,
+                        expires_ms: time(&e["expires"]),
                         account_id: s(e, "accountId").map(String::from),
                         client_id: client.filter(|_| sharing).unwrap_or(CODEX_CLIENT_ID).into(),
                         endpoint: if sharing {
@@ -275,7 +280,7 @@ impl Logins {
                         access: s(&v, "access").unwrap_or("").into(),
                         refresh: s(&v, "refresh").unwrap_or("").into(),
                         id_token: None,
-                        expires_ms: v["expires"].as_f64().unwrap_or(0.0) as u64,
+                        expires_ms: time(&v["expires"]),
                         account_id: s(&v["metadata"], "accountID").map(String::from),
                         client_id: client.filter(|_| sharing).unwrap_or(CODEX_CLIENT_ID).into(),
                         endpoint: if sharing {

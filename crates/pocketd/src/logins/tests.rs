@@ -8,6 +8,8 @@ use super::Failed;
 use super::renew::{Answer, Renewed, TokenService};
 use super::*;
 use crate::daemon::now_ms;
+use crate::inject::PocketHooks;
+use pocket_net::mitm::{Action, MitmHooks, ReqHead};
 
 struct Home(PathBuf);
 
@@ -137,8 +139,32 @@ fn mu_logins() {
         summary(&l.of(Agent::Mu)),
         ["groq key gsk_12345678 -> api.groq.com"]
     );
+    // A broken file, such as one caught half-written, changes nothing until it can be read again.
     h.put(".mu/auth.json", "{ nope");
+    assert_eq!(l.of(Agent::Mu).logins.len(), 1);
+    assert!(Logins::at(&h.0).of(Agent::Mu).logins.is_empty());
+    h.put(".mu/auth.json", r#"{"version":1,"providers":{}}"#);
     assert!(l.of(Agent::Mu).logins.is_empty());
+}
+
+/// The file is fine, only reading it failed once (too many open files, a busy database).
+#[test]
+fn one_failed_read_is_not_remembered() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Home::new("failed-read");
+    let l = Logins::at(&h.0);
+    h.put(
+        ".mu/auth.json",
+        r#"{"version":1,"providers":{"groq":{"type":"apiKey","apiKey":"gsk_12345678"}}}"#,
+    );
+    let mode = |m| {
+        let p = h.0.join(".mu/auth.json");
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    mode(0o000);
+    assert!(l.of(Agent::Mu).logins.is_empty());
+    mode(0o600);
+    assert_eq!(l.of(Agent::Mu).logins.len(), 1);
 }
 
 #[test]
@@ -290,6 +316,51 @@ impl TokenService for Service {
     }
 }
 
+/// Gives the answers it was told to, one after the other, and runs `during` in each request.
+struct Script {
+    answers: Mutex<Vec<Result<Renewed, Failed>>>,
+    n: AtomicU64,
+    during: Box<dyn Fn() + Send + Sync>,
+}
+
+impl Script {
+    fn new(
+        answers: Vec<Result<Renewed, Failed>>,
+        during: impl Fn() + Send + Sync + 'static,
+    ) -> Arc<Script> {
+        Arc::new(Script {
+            answers: Mutex::new(answers),
+            n: AtomicU64::new(0),
+            during: Box::new(during),
+        })
+    }
+
+    fn asked(&self) -> u64 {
+        self.n.load(Ordering::SeqCst)
+    }
+}
+
+impl TokenService for Script {
+    fn renew<'a>(&'a self, _: &'a Account) -> Answer<'a> {
+        self.n.fetch_add(1, Ordering::SeqCst);
+        (self.during)();
+        let mut all = self.answers.lock().unwrap();
+        let r = match all.is_empty() {
+            true => Err(Failed::Now("asked too often".into())),
+            false => all.remove(0),
+        };
+        Box::pin(async move { r })
+    }
+}
+
+fn renewed(access: &str, refresh: &str) -> Renewed {
+    Renewed {
+        access: access.into(),
+        refresh: Some(refresh.into()),
+        ..Default::default()
+    }
+}
+
 fn account(l: &Logins, a: Agent, id: &str) -> Account {
     match l.login(a, id).unwrap().secret {
         Secret::Account(a) => *a,
@@ -412,9 +483,11 @@ async fn no_token_is_used_twice_when_the_host_renews_too() {
                 seen.clone(),
             ));
             let (l2, s2) = (Logins::at(&h.0), svc.clone());
-            // What the agents do: lock, read again, renew only if still needed, write.
+            // What the agents do: lock, read again, renew only if still needed, write. Codex locks
+            // only to write; refused, it reads the file again the next time.
             let host = tokio::task::spawn_blocking(move || {
-                let _held = l2.lock(agent, id).unwrap();
+                let codex = agent == Agent::Codex;
+                let mut held = (!codex).then(|| l2.lock(agent, id).unwrap());
                 let login = l2
                     .read(agent)
                     .unwrap()
@@ -428,19 +501,30 @@ async fn no_token_is_used_twice_when_the_host_renews_too() {
                 if a.access != seen {
                     return;
                 }
-                let (access, refresh) = s2.turn(&a.refresh).unwrap();
-                let ready = l2.prepare(&login).unwrap();
+                let (access, refresh) = match s2.turn(&a.refresh) {
+                    Err(_) if codex => return,
+                    r => r.unwrap(),
+                };
+                let mut ready = l2.prepare(&login).unwrap();
                 let new = Account {
                     access,
                     refresh,
                     ..(**a).clone()
                 };
-                l2.store_renewed(&login, &new, ready).unwrap();
+                if codex {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    held = Some(l2.lock(agent, id).unwrap());
+                }
+                let saved = l2.store_renewed(&login, &new, &mut ready).unwrap();
+                assert!(saved == super::renew::Saved::Ours);
+                drop(held);
             });
             ours.await.unwrap().unwrap();
             host.await.unwrap();
         }
-        assert_eq!(svc.reused.load(Ordering::SeqCst), 0, "{agent:?}");
+        if agent != Agent::Codex {
+            assert_eq!(svc.reused.load(Ordering::SeqCst), 0, "{agent:?}");
+        }
         assert_eq!(account(&l, agent, id).refresh, *svc.current.lock().unwrap());
         assert_eq!(
             svc.n.load(Ordering::SeqCst),
@@ -480,6 +564,305 @@ async fn a_renewal_that_cannot_be_saved_is_not_started() {
         Some(Failed::Over("the login is gone from the host".into()))
     );
     assert_eq!(svc.n.load(Ordering::SeqCst), 0);
+}
+
+fn codex_file(access: &str, refresh: &str) -> String {
+    json!({"auth_mode": "chatgpt", "OPENAI_API_KEY": null, "tokens": {"id_token": "i.d.t",
+        "access_token": access, "refresh_token": refresh, "account_id": "acc"}})
+    .to_string()
+}
+
+/// Codex locks its file only to write it, so it can have used the renewal token already.
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_on_the_host_was_faster() {
+    let h = Home::new("codex-race");
+    let l = Arc::new(Logins::at(&h.0));
+    h.put(
+        ".codex/auth.json",
+        &codex_file(&jwt("old", 5), "rt_original"),
+    );
+    let theirs = jwt("theirs", 3600);
+    let (home, text) = (h.0.clone(), codex_file(&theirs, "rt_theirs"));
+    let svc = Script::new(
+        vec![Err(Failed::Over("refresh_token_reused".into()))],
+        move || {
+            // Its answer is there first; it needs the lock now, and gives up on it after 5 s.
+            let (home, text) = (home.clone(), text.clone());
+            let free = lock::file(
+                &home.join(".codex/auth.lock"),
+                std::time::Duration::from_millis(500),
+            );
+            let free = free.expect("pocketd keeps Codex from saving its login");
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                std::fs::write(home.join(".codex/auth.json"), text).unwrap();
+                drop(free);
+            });
+        },
+    );
+    let seen = account(&l, Agent::Codex, "openai").access;
+    let got = renew(l.clone(), svc.clone(), Agent::Codex, "openai".into(), seen).await;
+    assert!(got.is_ok_and(|a| a.access == theirs && a.refresh == "rt_theirs"));
+    assert_eq!(svc.asked(), 1);
+    assert_eq!(account(&l, Agent::Codex, "openai").refresh, "rt_theirs");
+}
+
+/// The user logged in again while pocketd was asking: their login stays, not ours.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_from_meanwhile_is_not_overwritten() {
+    let h = Home::new("meanwhile");
+    let l = Arc::new(Logins::at(&h.0));
+    all_four(&h);
+    let theirs = jwt("theirs", 3600);
+    let (home, text) = (h.0.clone(), codex_file(&theirs, "rt_new_login"));
+    let svc = Script::new(
+        vec![Ok(renewed(&jwt("ours", 3600), "rt_ours"))],
+        move || {
+            std::fs::write(home.join(".codex/auth.json"), &text).unwrap();
+        },
+    );
+    let seen = account(&l, Agent::Codex, "openai").access;
+    let got = renew(l.clone(), svc, Agent::Codex, "openai".into(), seen).await;
+    assert!(got.is_ok_and(|a| a.refresh == "rt_new_login"));
+    assert_eq!(account(&l, Agent::Codex, "openai").refresh, "rt_new_login");
+}
+
+/// Holds a write lock on the database for `s` seconds; returns once it has it.
+fn hold_database(db: &Path, s: &str) -> std::process::Child {
+    let py = "import sqlite3,sys,time\nc=sqlite3.connect(sys.argv[1],isolation_level=None)\n\
+              c.execute('BEGIN IMMEDIATE')\nprint('held',flush=True)\ntime.sleep(float(sys.argv[2]))\n\
+              c.execute('ROLLBACK')";
+    let mut p = std::process::Command::new("python3")
+        .args(["-I", "-c", py])
+        .arg(db)
+        .arg(s)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    let out = p.stdout.as_mut().unwrap();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(out), &mut line).unwrap();
+    assert_eq!(line, "held\n");
+    p
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_opencode_login_is_renewed_only_if_it_can_be_saved() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Home::new("oc-save");
+    let l = Arc::new(Logins::at(&h.0));
+    all_four(&h);
+    let db = l.store(Agent::OpenCode);
+    let first = account(&l, Agent::OpenCode, "c1");
+    let ask = |svc: Arc<Script>| {
+        let seen = first.access.clone();
+        renew(l.clone(), svc, Agent::OpenCode, "c1".into(), seen)
+    };
+    let mode = |p: &Path, m| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    // Read-only: the old token must not be used up.
+    let svc = Script::new(vec![], || {});
+    mode(&db, 0o400);
+    assert!(matches!(ask(svc.clone()).await, Err(Failed::Now(_))));
+    mode(&db, 0o600);
+    // No new files next to it: neither its journal nor anything else could grow.
+    let dir = db.parent().unwrap();
+    mode(dir, 0o500);
+    assert!(matches!(ask(svc.clone()).await, Err(Failed::Now(_))));
+    mode(dir, 0o700);
+    assert_eq!(svc.asked(), 0);
+
+    // Someone else writes at the wrong moment, for longer than one try waits.
+    let holder: Arc<Mutex<Option<std::process::Child>>> = Default::default();
+    let (h2, db2) = (holder.clone(), db.clone());
+    let svc = Script::new(
+        vec![Ok(renewed(&jwt("new", 3600), "rt_new_one"))],
+        move || {
+            *h2.lock().unwrap() = Some(hold_database(&db2, "1.6"));
+        },
+    );
+    let got = ask(svc.clone()).await;
+    holder.lock().unwrap().take().unwrap().wait().unwrap();
+    assert!(got.is_ok_and(|a| a.refresh == "rt_new_one"));
+    assert_eq!(account(&l, Agent::OpenCode, "c1").refresh, "rt_new_one");
+    let left: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| !n.starts_with("opencode.db") || n.contains("pocket"))
+        .collect();
+    assert!(left.is_empty(), "left behind: {left:?}");
+}
+
+/// Hooks of a VM that has the host's logins of `agent`, with `svc` as the token service.
+fn vm(l: &Arc<Logins>, agent: Agent, svc: Arc<dyn TokenService>) -> (PocketHooks, Given) {
+    let new = deliver::new_ones(agent, &l.of(agent), true, &[], &[]);
+    let given = new[0].0.clone();
+    let mut hooks = hooks(vec![given.clone()], l.clone());
+    hooks.tokens = svc;
+    (hooks, given)
+}
+
+/// What the provider gets for a request with the VM's token.
+async fn sent(hooks: &PocketHooks, g: &Given) -> String {
+    let token = &hooks.logins.read().unwrap()[0]
+        .access
+        .clone()
+        .unwrap()
+        .token;
+    let mut r = ReqHead {
+        method: "GET".into(),
+        path: "/".into(),
+        headers: vec![("authorization".into(), format!("Bearer {token}"))],
+    };
+    assert!(!g.copied);
+    hooks.request("chatgpt.com", &mut r, b"", true).await;
+    r.header("authorization").unwrap().into()
+}
+
+/// The answer to a renewal the VM's agent asks for.
+async fn renewal(hooks: &PocketHooks, g: &Given) -> (u16, Value) {
+    let body = json!({"grant_type": "refresh_token", "refresh_token": g.stand_in}).to_string();
+    let mut r = ReqHead {
+        method: "POST".into(),
+        path: "/oauth/token".into(),
+        headers: vec![],
+    };
+    let a = hooks
+        .request("auth.openai.com", &mut r, body.as_bytes(), true)
+        .await;
+    let Action::Respond(r) = a else {
+        panic!("forwarded")
+    };
+    (r.status, serde_json::from_slice(&r.body).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_that_does_not_say_when_it_ends_is_used_until_refused() {
+    let h = Home::new("no-expiry");
+    let l = Arc::new(Logins::at(&h.0));
+    h.put(
+        ".codex/auth.json",
+        &codex_file("opaque-token-1", "rt_first"),
+    );
+    let svc = Script::new(vec![Ok(renewed("opaque-token-2", "rt_second"))], || {});
+    let (vm, g) = vm(&l, Agent::Codex, svc.clone());
+    for _ in 0..3 {
+        assert_eq!(sent(&vm, &g).await, "Bearer opaque-token-1");
+    }
+    assert_eq!(svc.asked(), 0);
+    // The provider refused it, so the agent asks for another one.
+    let (status, v) = renewal(&vm, &g).await;
+    let lasts = v["expires_in"].as_u64().unwrap();
+    assert_eq!((status, svc.asked()), (200, 1));
+    assert!((3000..=3600).contains(&lasts), "{lasts}");
+    assert_eq!(sent(&vm, &g).await, "Bearer opaque-token-2");
+    assert_eq!(svc.asked(), 1);
+    // Also where the file has a field for it, inside and on the host.
+    h.put(
+        ".mu/auth.json",
+        &json!({"version": 1, "providers": {"openai": {"type": "oauth",
+            "accessToken": "opaque-token-1", "refreshToken": "rt_first"}}})
+        .to_string(),
+    );
+    let new = deliver::new_ones(Agent::Mu, &l.of(Agent::Mu), true, &[], &[]);
+    let soon = |v: &Value| {
+        let ms = v["expiresAt"].as_u64().unwrap().saturating_sub(now_ms());
+        assert!((3_000_000..=3_600_000).contains(&ms), "{ms}");
+    };
+    soon(&new[0].1.value);
+    let svc = Script::new(vec![Ok(renewed("opaque-token-2", "rt_second"))], || {});
+    let seen = "opaque-token-1".to_string();
+    let r = renew(l.clone(), svc, Agent::Mu, "openai".into(), seen).await;
+    assert!(r.is_ok());
+    soon(&h.json(".mu/auth.json")["providers"]["openai"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_service_is_not_asked_again_right_after_a_failure() {
+    let h = Home::new("failing");
+    let l = Arc::new(Logins::at(&h.0));
+    h.put(
+        ".codex/auth.json",
+        &codex_file(&jwt("old", -60), "rt_first"),
+    );
+    let svc = Script::new(vec![Err(Failed::Now("down".into()))], || {});
+    let (vm, g) = vm(&l, Agent::Codex, svc.clone());
+    for _ in 0..4 {
+        sent(&vm, &g).await;
+        assert_eq!(renewal(&vm, &g).await.0, 503);
+    }
+    assert_eq!(svc.asked(), 1);
+    // Another login is another matter.
+    let good = jwt("good", 3600);
+    h.put(
+        ".codex/auth.json",
+        &codex_file(&jwt("old", -60), "rt_again"),
+    );
+    svc.answers
+        .lock()
+        .unwrap()
+        .push(Ok(renewed(&good, "rt_next")));
+    assert_eq!(sent(&vm, &g).await, format!("Bearer {good}"));
+    assert_eq!(svc.asked(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_ends_only_a_login_that_is_over() {
+    use super::renew::refusal;
+    for (status, body) in [
+        (400, r#"{"error": "invalid_grant"}"#),
+        (400, r#"{"error": {"code": "refresh_token_expired"}}"#),
+        (401, r#"{"error": {"code": "refresh_token_reused"}}"#),
+        (401, r#"{"error": "Refresh_Token_Invalidated"}"#),
+        (401, r#"{"code": "refresh_token_expired"}"#),
+    ] {
+        assert!(
+            matches!(refusal(status, body.as_bytes()), Failed::Over(_)),
+            "{status} {body}"
+        );
+    }
+    for (status, body) in [
+        (400, r#"{"error": "temporarily_unavailable"}"#),
+        (400, ""),
+        (401, "<html>captive portal</html>"),
+        (403, r#"{"error": "invalid_grant"}"#),
+        (408, ""),
+        (429, r#"{"error": "invalid_grant"}"#),
+        (503, r#"{"error": "invalid_grant"}"#),
+    ] {
+        assert!(
+            matches!(refusal(status, body.as_bytes()), Failed::Now(_)),
+            "{status} {body}"
+        );
+    }
+
+    // Refused although the token is still good for ten minutes: the agent keeps working.
+    let h = Home::new("refused");
+    let l = Arc::new(Logins::at(&h.0));
+    let token = |iat: u64, exp: u64| {
+        let claims = json!({"iat": iat, "exp": exp}).to_string();
+        format!("e30.{}.sig", URL_SAFE_NO_PAD.encode(claims))
+    };
+    let now = now_ms() / 1000;
+    let put = |access: &str| {
+        let e = json!({"type": "oauth", "accessToken": access, "refreshToken": "rt_first"});
+        let v = json!({"version": 1, "providers": {"openai": e}});
+        h.put(".mu/auth.json", &v.to_string());
+    };
+    let over = || Err(Failed::Over("invalid_grant".into()));
+    let real = token(now - 60, now + 600);
+    put(&real);
+    let svc = Script::new(vec![over()], || {});
+    let (hooks, g) = vm(&l, Agent::Mu, svc.clone());
+    assert_eq!(renewal(&hooks, &g).await.0, 200);
+    assert_eq!(svc.asked(), 1);
+    assert_eq!(sent(&hooks, &g).await, format!("Bearer {real}"));
+    // Forced, because the provider does not take the token any more: then it is over.
+    let l = Arc::new(Logins::at(&h.0));
+    put(&token(now - 4000, now + 3600));
+    let (hooks, g) = vm(&l, Agent::Mu, Script::new(vec![over()], || {}));
+    assert_eq!(renewal(&hooks, &g).await.0, 401);
 }
 
 fn real_values(l: &Logins) -> Vec<String> {
@@ -736,11 +1119,33 @@ fn opencode_rows_cannot_break_out_of_the_sql() {
     assert_eq!(rows[0].integration, "deepseek");
 }
 
+fn hooks(given: Vec<Given>, l: Arc<Logins>) -> PocketHooks {
+    let (resolver, connector) = crate::net::upstream();
+    PocketHooks::new(
+        "p".into(),
+        vec![],
+        given,
+        l,
+        crate::inject::Net {
+            resolver,
+            connector,
+            tls: Arc::new(
+                rustls::ClientConfig::builder_with_provider(Arc::new(
+                    rustls::crypto::ring::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth(),
+            ),
+        },
+        std::sync::Weak::new(),
+    )
+}
+
 /// Every request a VM can make with its stand-ins, against the hook that swaps them.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_login_goes_to_its_own_provider_and_nowhere_else() {
-    use crate::inject::{Net, PocketHooks};
-    use pocket_net::mitm::{Action, MitmHooks, ReqHead};
     let h = Home::new("hosts");
     let l = Arc::new(Logins::at(&h.0));
     let iat = now_ms() / 1000;
@@ -764,27 +1169,7 @@ async fn a_login_goes_to_its_own_provider_and_nowhere_else() {
     let of = |p: &str| given.iter().find(|g| g.provider == p).unwrap().clone();
     let (claude, deepseek, chat) = (of("anthropic"), of("deepseek"), of("openai-codex"));
     let token = chat.access.clone().unwrap().token;
-    let (resolver, connector) = crate::net::upstream();
-    let hooks = PocketHooks::new(
-        "p".into(),
-        vec![],
-        given.clone(),
-        l.clone(),
-        Net {
-            resolver,
-            connector,
-            tls: Arc::new(
-                rustls::ClientConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::ring::default_provider(),
-                ))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_root_certificates(rustls::RootCertStore::empty())
-                .with_no_client_auth(),
-            ),
-        },
-        std::sync::Weak::new(),
-    );
+    let hooks = hooks(given.clone(), l.clone());
     let ask =
         async |host: &str, method: &str, path: &str, headers: &[(&str, String)], body: &str| {
             let mut r = ReqHead {

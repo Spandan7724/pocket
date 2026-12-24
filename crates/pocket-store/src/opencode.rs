@@ -19,15 +19,15 @@ pub struct Credential {
     pub active: bool,
 }
 
-fn open(db: &Path, flags: OpenFlags) -> Result<Connection> {
+fn open(db: &Path, flags: OpenFlags, wait_s: u64) -> Result<Connection> {
     let c = Connection::open_with_flags(db, flags | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
-    c.busy_timeout(Duration::from_secs(5))?;
+    c.busy_timeout(Duration::from_secs(wait_s))?;
     Ok(c)
 }
 
 /// Empty for a database without the table (an OpenCode from before it).
 pub fn credentials(db: &Path) -> Result<Vec<Credential>> {
-    let c = open(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let c = open(db, OpenFlags::SQLITE_OPEN_READ_ONLY, 5)?;
     let there: i64 = c.query_row(
         "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'credential'",
         [],
@@ -54,9 +54,19 @@ pub fn credentials(db: &Path) -> Result<Vec<Credential>> {
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
-/// Replaces a login's value if it is still `old`; `false` when someone else changed it.
+/// Proves that a login could be written now, and changes nothing.
+pub fn check_writable(db: &Path, id: &str) -> Result<bool> {
+    let mut c = open(db, OpenFlags::SQLITE_OPEN_READ_WRITE, 5)?;
+    let t = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let n = t.execute("UPDATE credential SET value = value WHERE id = ?1", [id])?;
+    t.rollback()?;
+    Ok(n == 1)
+}
+
+/// Replaces a login's value if it is still `old`; `false` when someone else changed it. Waits
+/// only a second for other writers: the caller tries again.
 pub fn replace_credential(db: &Path, id: &str, old: &str, new: &str, now_ms: u64) -> Result<bool> {
-    let c = open(db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let c = open(db, OpenFlags::SQLITE_OPEN_READ_WRITE, 1)?;
     let n = c.execute(
         "UPDATE credential SET value = ?3, time_updated = ?4 WHERE id = ?1 AND value = ?2",
         params![id, old, new, now_ms as i64],
@@ -86,6 +96,7 @@ mod tests {
         let all = credentials(&db).unwrap();
         let ids: Vec<_> = all.iter().map(|c| (c.id.as_str(), c.active)).collect();
         assert_eq!(ids, [("a", true), ("b", false)]);
+        assert!(check_writable(&db, "a").unwrap() && !check_writable(&db, "x").unwrap());
         assert!(!replace_credential(&db, "a", "{}", "new", 5).unwrap());
         assert!(replace_credential(&db, "a", "{\"k\":1}", "new", 5).unwrap());
         assert_eq!(credentials(&db).unwrap()[0].value, "new");

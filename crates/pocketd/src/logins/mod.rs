@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 pub use deliver::deliver;
 pub use given::{Add, Given, hash, merge, opencode_sql};
 pub use read::jsonc;
-pub use renew::{Failed, renew};
+pub use renew::{Failed, TokenService, renew};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -73,13 +73,16 @@ impl Endpoint {
     }
 }
 
+/// An agent that is told this much asks for another token in time.
+const UNKNOWN_LASTS_MS: u64 = 3600 * 1000;
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Account {
     pub access: String,
     pub refresh: String,
     pub id_token: Option<String>,
-    /// 0 when the file does not say.
-    pub expires_ms: u64,
+    /// What the file says, if it does.
+    pub expires_ms: Option<u64>,
     pub account_id: Option<String>,
     pub client_id: String,
     pub endpoint: Endpoint,
@@ -87,15 +90,23 @@ pub struct Account {
 }
 
 impl Account {
-    pub fn expires_ms(&self) -> u64 {
-        match crate::inject::jwt_exp(&self.access) {
-            Some(s) => s.saturating_mul(1000),
-            None => self.expires_ms,
-        }
+    /// `None`: nothing says when it ends.
+    pub fn expires_ms(&self) -> Option<u64> {
+        crate::inject::jwt_exp(&self.access)
+            .map(|s| s.saturating_mul(1000))
+            .or(self.expires_ms)
     }
 
+    /// For files and answers that have to name a time.
+    pub fn expires_or_soon_ms(&self) -> u64 {
+        self.expires_ms()
+            .unwrap_or_else(|| crate::daemon::now_ms() + UNKNOWN_LASTS_MS)
+    }
+
+    /// A login that does not say when it ends is good until its provider refuses it.
     pub fn valid_for(&self, ms: u64) -> bool {
-        self.expires_ms() > crate::daemon::now_ms().saturating_add(ms)
+        self.expires_ms()
+            .is_none_or(|t| t > crate::daemon::now_ms().saturating_add(ms))
     }
 }
 
@@ -153,6 +164,22 @@ pub struct Found {
 /// Changes whenever one of the files does.
 type Stamp = Vec<Option<(u128, u64, u64)>>;
 
+struct Cached {
+    /// The files `found` was read from.
+    of: Stamp,
+    found: Arc<Found>,
+    /// Files that could not be read, named in the log once.
+    failed: Option<Stamp>,
+}
+
+/// A renewal that did not work.
+struct LastFailure {
+    at: Instant,
+    /// Hash of the renewal token.
+    of: String,
+    why: Failed,
+}
+
 pub struct Logins {
     pub home: PathBuf,
     data: PathBuf,
@@ -160,9 +187,12 @@ pub struct Logins {
     config: PathBuf,
     /// Whether `pocket config` decides which agents' logins may be used.
     ask_config: bool,
-    cache: Mutex<HashMap<Agent, (Stamp, Arc<Found>)>>,
+    cache: Mutex<HashMap<Agent, Cached>>,
     /// When pocketd last renewed a login: a VM cannot make it renew all the time.
     renewed: Mutex<HashMap<(Agent, String), Instant>>,
+    failed: Mutex<HashMap<(Agent, String), LastFailure>>,
+    /// Codex's lock does not cover a renewal, so pocketd's own ones take turns here.
+    codex: tokio::sync::Mutex<()>,
 }
 
 fn stamp(files: &[PathBuf]) -> Stamp {
@@ -194,6 +224,8 @@ impl Logins {
             ask_config: true,
             cache: Default::default(),
             renewed: Default::default(),
+            failed: Default::default(),
+            codex: Default::default(),
         }
     }
 
@@ -207,6 +239,8 @@ impl Logins {
             ask_config: false,
             cache: Default::default(),
             renewed: Default::default(),
+            failed: Default::default(),
+            codex: Default::default(),
         }
     }
 
@@ -243,21 +277,38 @@ impl Logins {
         v
     }
 
-    /// The agent's logins now. A file that cannot be read has none, and says so in the log.
+    /// The agent's logins now. While a file cannot be read, those it had when it last could;
+    /// the next call tries again.
     pub fn of(&self, a: Agent) -> Arc<Found> {
         let now = stamp(&self.watched(a));
-        let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, found)) = c.get(&a)
-            && *at == now
-        {
-            return found.clone();
+        let mut all = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = all.get(&a).filter(|c| c.of == now) {
+            return c.found.clone();
         }
-        let found = Arc::new(self.read(a).unwrap_or_else(|e| {
-            tracing::warn!("logins of {}: {e}", a.label());
-            Found::default()
-        }));
-        c.insert(a, (now, found.clone()));
-        found
+        match self.read(a) {
+            Ok(found) => {
+                let found = Arc::new(found);
+                let c = Cached {
+                    of: now,
+                    found: found.clone(),
+                    failed: None,
+                };
+                all.insert(a, c);
+                found
+            }
+            Err(e) => {
+                let c = all.entry(a).or_insert_with(|| Cached {
+                    of: vec![],
+                    found: Default::default(),
+                    failed: None,
+                });
+                if c.failed.as_ref() != Some(&now) {
+                    tracing::warn!("logins of {}: {e}", a.label());
+                    c.failed = Some(now);
+                }
+                c.found.clone()
+            }
+        }
     }
 
     /// The login for a request of a VM, looked up each time: a login switched off in
@@ -282,10 +333,10 @@ impl Logins {
     }
 
     fn forget(&self, a: Agent) {
-        self.cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&a);
+        let mut all = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = all.get_mut(&a) {
+            c.of = vec![];
+        }
     }
 }
 

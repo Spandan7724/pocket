@@ -189,6 +189,8 @@ pub struct PocketHooks {
     pub logins: RwLock<Vec<Given>>,
     pub source: Arc<Logins>,
     pub net: Arc<Net>,
+    /// Renews the logins of the host.
+    pub tokens: Arc<dyn logins::TokenService>,
     pub daemon: Weak<Daemon>,
     /// Push guardrails (M7) for these hosts.
     pub guard: RwLock<Option<crate::guard::PushGuard>>,
@@ -204,12 +206,14 @@ impl PocketHooks {
         net: Net,
         daemon: Weak<Daemon>,
     ) -> PocketHooks {
+        let net = Arc::new(net);
         PocketHooks {
             pocket_id,
             items: RwLock::new(items),
             logins: RwLock::new(logins),
             source,
-            net: Arc::new(net),
+            tokens: net.clone(),
+            net,
             daemon,
             guard: RwLock::new(None),
             refresh: tokio::sync::Mutex::new(()),
@@ -308,19 +312,21 @@ impl PocketHooks {
         if forced || !a.valid_for(REFRESH_WINDOW_S * 1000) {
             let r = logins::renew(
                 self.source.clone(),
-                self.net.clone(),
+                self.tokens.clone(),
                 g.agent,
                 g.id.clone(),
                 a.access.clone(),
             );
             match r.await {
                 Ok(n) => *a = n,
+                // The provider still takes it, whatever becomes of the login later.
+                Err(why) if a.valid_for(60_000) && !(forced && matches!(why, Failed::Over(_))) => {
+                    tracing::warn!("{}: renewal on the host: {why}", g.agent.label());
+                }
                 Err(Failed::Over(why)) => {
                     tracing::warn!("{}: renewal on the host: {why}", g.agent.label());
                     return lost(&why);
                 }
-                // Still good for now.
-                Err(Failed::Now(_)) if a.valid_for(60_000) => {}
                 Err(Failed::Now(why)) => {
                     tracing::warn!("{}: renewal on the host: {why}", g.agent.label());
                     return answer(
@@ -384,7 +390,7 @@ impl PocketHooks {
                     if !a.valid_for(5_000) {
                         let r = logins::renew(
                             self.source.clone(),
-                            self.net.clone(),
+                            self.tokens.clone(),
                             g.agent,
                             g.id.clone(),
                             a.access.clone(),

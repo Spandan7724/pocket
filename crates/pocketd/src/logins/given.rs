@@ -112,7 +112,7 @@ impl Given {
             "access_token": self.access.as_ref().map(|x| &x.token),
             "refresh_token": self.stand_in,
             "token_type": "Bearer",
-            "expires_in": a.expires_ms().saturating_sub(now_ms()).max(1000) / 1000,
+            "expires_in": a.expires_or_soon_ms().saturating_sub(now_ms()).max(1000) / 1000,
             "scope": a.scope.as_deref().unwrap_or(
                 "openid profile email offline_access chatgpt.tokens.use.direct"),
         });
@@ -157,7 +157,7 @@ impl Given {
         let access = self.access.as_ref();
         let token = access.map(|a| a.token.clone()).unwrap_or_default();
         let expires = match &l.secret {
-            Secret::Account(a) => a.expires_ms(),
+            Secret::Account(a) => a.expires_or_soon_ms(),
             Secret::Key(_) => 0,
         };
         match (l.agent, &l.secret) {

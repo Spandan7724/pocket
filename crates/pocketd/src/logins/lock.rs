@@ -117,9 +117,20 @@ fn stale(dir: &Path, kind: Kind) -> Option<Seen> {
         .then_some(seen)
 }
 
+/// Removes the lock folder if its holder left it behind. pocketd's own ones take turns, so that
+/// what is judged is what is removed; against the agents, which know nothing of this turn, the
+/// folder is checked once more after it was moved.
+fn take_over(dir: &Path, kind: Kind, token: &str) -> bool {
+    let Some(turn) = dir.parent().and_then(|p| std::fs::File::open(p).ok()) else {
+        return false;
+    };
+    // Someone else's turn: look again after the usual pause.
+    turn.try_lock().is_ok()
+        && stale(dir, kind).is_some_and(|judged| take_away(dir, kind, &judged, token))
+}
+
 /// Removes the lock folder judged stale; `false` when it is still there or another one is.
 fn take_away(dir: &Path, kind: Kind, judged: &Seen, token: &str) -> bool {
-    // Moved away first: of several that find it stale, only one removes it.
     let gone = dir.with_extension(format!("stale-{token}"));
     if see(dir, kind).as_ref() != Some(judged) || std::fs::rename(dir, &gone).is_err() {
         return false;
@@ -198,7 +209,7 @@ pub fn dir(dir: PathBuf, kind: Kind, wait: Duration) -> std::io::Result<Lock> {
         match claim(&dir, kind, &token) {
             Ok(()) => break,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if stale(&dir, kind).is_some_and(|s| take_away(&dir, kind, &s, &token)) {
+                if stale(&dir, kind).is_some() && take_over(&dir, kind, &token) {
                     continue;
                 }
                 if Instant::now() >= end {
