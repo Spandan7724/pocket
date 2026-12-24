@@ -135,6 +135,7 @@ impl Vault {
                 Ok(())
             }
             Backend::File { dir } => {
+                let _one = one_change();
                 let mut m = read_file(dir)?;
                 m.insert(name.to_string(), value.to_string());
                 write_file(dir, &m)
@@ -153,6 +154,7 @@ impl Vault {
                 Ok(())
             }
             Backend::File { dir } => {
+                let _one = one_change();
                 let mut m = read_file(dir)?;
                 if m.remove(name).is_some() {
                     write_file(dir, &m)?;
@@ -161,6 +163,12 @@ impl Vault {
             }
         }
     }
+}
+
+/// The file is read, changed and written as a whole.
+fn one_change() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn key(dir: &Path) -> R<[u8; 32]> {
@@ -647,6 +655,20 @@ mod tests {
         v.remove("a").unwrap();
         assert_eq!(v.get("a").unwrap(), None);
         assert_eq!(v.get("b").unwrap().as_deref(), Some("two"));
+
+        // Several at once, from the first one on: none gets lost, and there is one key.
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::thread::scope(|s| {
+            for i in 0..16 {
+                let v = &v;
+                s.spawn(move || v.set(&format!("n{i}"), "value").unwrap());
+            }
+        });
+        for i in 0..16 {
+            let got = v.get(&format!("n{i}")).unwrap();
+            assert_eq!(got.as_deref(), Some("value"), "n{i}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

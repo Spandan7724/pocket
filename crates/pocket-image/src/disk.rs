@@ -3,6 +3,7 @@ use std::fs::{self, File};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Set to anything but `0` to skip reflink and always sparse-copy (tests, odd filesystems).
 pub const NO_REFLINK_ENV: &str = "POCKET_NO_REFLINK";
@@ -146,7 +147,10 @@ pub fn empty_ext4_template(templates_dir: &Path, size_bytes: u64) -> Result<Path
         return Ok(t);
     }
     fs::create_dir_all(templates_dir).map_err(err("create", templates_dir))?;
-    let tmp = t.with_extension("tmp");
+    // Two first VMs may be made at the same time: each formats its own, and the last one stays.
+    static N: AtomicU32 = AtomicU32::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let tmp = t.with_extension(format!("{}-{n}.tmp", std::process::id()));
     let _ = fs::remove_file(&tmp);
     File::create(&tmp)
         .and_then(|f| f.set_len(size_bytes))

@@ -586,7 +586,9 @@ impl Daemon {
                 return DEFAULT_PROFILE.into();
             }
             // A list of sites means nothing when every site is allowed.
-            progress("network: only the `dev` sites and those you allow; `--net open` for all");
+            progress(
+                "note: network: only the `dev` sites and those you allow; `--net open` for all",
+            );
             "dev".into()
         });
         net::policy_for(&profile, &req.allow)?;
@@ -595,7 +597,7 @@ impl Daemon {
                 .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
         }
         if profile == DEFAULT_PROFILE && req.deny.iter().any(|d| names_a_site(d)) {
-            progress(DENY_BY_NAME);
+            progress(&format!("note: {DENY_BY_NAME}"));
         }
         let injected = self.select_secrets(&req)?;
         let name = self.pick_name(&req, folder.as_ref().map(|f| f.path.as_path()))?;
@@ -1381,7 +1383,7 @@ impl Daemon {
             }
         }
         let disk = self.paths.pocket_dir(&live.id).join("disk.raw");
-        let tmp = tpl.with_extension("tmp");
+        let tmp = tpl.with_extension(format!("{}.tmp", live.id));
         let _ = std::fs::remove_file(&tmp);
         self.backend
             .pause(&live.vm)

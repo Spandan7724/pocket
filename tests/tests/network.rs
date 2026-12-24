@@ -361,11 +361,23 @@ fn an_image_from_a_registry_works_as_it_was_meant() {
     // A second name for the same image: both stay known, without asking the registry again.
     new(&env, &vm("2"), ("--image", &name("two")), &[]);
     let asked = reg.hits();
-    new(
-        &env,
+    let o = env.pocket(&[
+        "new",
         &vm("3"),
-        ("--image", &name("one")),
-        &["--allow", "example.com"],
+        "--image",
+        &name("one"),
+        "--no-repo",
+        "--detach",
+        "--allow",
+        "example.com",
+    ]);
+    let said = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        o.status.success()
+            && said
+                .lines()
+                .any(|l| l.starts_with("network: only the `dev` sites")),
+        "a line that stays: {said}"
     );
     new(&env, &vm("4"), ("--image", &name("two")), &[]);
     assert_eq!(reg.hits(), asked);

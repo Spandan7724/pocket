@@ -81,9 +81,11 @@ fn included(dir: &Path) -> R<BTreeSet<RelPath>> {
     }
 }
 
-/// Changes which secret files of `folder` its VMs may have, by absolute path. Kept outside the project, where no
-/// VM can change it.
+/// Changes which secret files of `folder` its VMs may have, by absolute path. Kept outside the
+/// project, where no VM can change it.
 pub fn include(d: &Daemon, folder: &Path, add: &[String], remove: &[String]) -> R<Vec<String>> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let f = crate::workspace::resolve(folder)?;
     let p = open(d, &f.path, f.git.is_some())?;
     let mut all = p.include;
@@ -239,6 +241,11 @@ async fn put(live: &Live, kind: &str, from: &str, to: &str, pack: &Path) -> R<()
             ),
         )
         .hint("run the command again to see the current state")),
+        _ if said.contains("could not run git: No such file") => Err(err(
+            ErrorCode::Workspace,
+            "this image has no git, which pocket needs to bring a project into the VM",
+        )
+        .hint("use an image with git in it, or `--no-repo` for a VM without the project")),
         _ => Err(ws(format!("copying files into the VM failed: {said}"))),
     }
 }

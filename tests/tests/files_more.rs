@@ -401,3 +401,33 @@ fn repositories_git_refuses_and_agents_own_folders() {
     drop(env);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn include_lists_changed_together_lose_nothing() {
+    let Some(a) = kvm_or_skip() else { return };
+    let env = Env::new("together", a.system.parent().unwrap());
+    let dir = project(&env, "app", false);
+    let names: Vec<String> = (0..8).map(|i| format!(".env.{i}")).collect();
+    for n in &names {
+        put(&dir, n, "K=1\n");
+    }
+    env.ok(&["ls"]);
+    std::thread::scope(|s| {
+        for n in &names {
+            let mut c = env.cmd("pocket");
+            c.args(["config", "include", n]).current_dir(&dir);
+            s.spawn(move || assert!(c.status().unwrap().success()));
+        }
+    });
+    new(&env, &id("tog"), &dir, &[]);
+    let inside = sh(&env, &id("tog"), "ls -A");
+    for n in &names {
+        assert!(inside.contains(n.as_str()), "{n}: {inside}");
+    }
+
+    let d = dir.to_str().unwrap();
+    let o = env.pocket(&["new", &id("bare"), "--preset", "test", "--repo", d]);
+    let said = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && said.contains("this image has no git"));
+    assert!(said.contains("--no-repo"), "{said}");
+}
