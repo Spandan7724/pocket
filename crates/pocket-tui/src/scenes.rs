@@ -386,7 +386,17 @@ pub fn scene(name: &str) -> Option<App> {
             key(&mut a, KeyCode::Char('x'));
             a.stat.insert(
                 "webapp-1".into(),
-                Loaded::Ready(" 2 files changed, 15 insertions(+), 1 deletion(-)".into()),
+                Loaded::Ready(crate::app::Shown {
+                    lines: vec![
+                        "changed  .vscode/tasks.json  ! your editor may run commands from it"
+                            .into(),
+                        "changed  src/main.rs".into(),
+                        "new      src/wait.rs".into(),
+                    ],
+                    notes: vec!["not taken over: .env  secret files are not exchanged".into()],
+                    token: "t".into(),
+                    conflicts: 0,
+                }),
             );
             a
         }

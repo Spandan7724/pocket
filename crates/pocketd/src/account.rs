@@ -13,6 +13,16 @@ struct Passwd {
 }
 
 fn passwd() -> Option<Passwd> {
+    let p = lookup();
+    // Lets a test have its home folder in a temporary one.
+    #[cfg(debug_assertions)]
+    if let Ok(home) = std::env::var("POCKETD_TEST_HOME") {
+        return p.map(|p| Passwd { home, ..p });
+    }
+    p
+}
+
+fn lookup() -> Option<Passwd> {
     // SAFETY: getpwuid_r fills `pw` with pointers into `buf`; both outlive the reads.
     unsafe {
         let uid = libc::getuid();

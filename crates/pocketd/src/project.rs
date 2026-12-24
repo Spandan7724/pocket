@@ -3,6 +3,7 @@
 //! and come back by a hardened fetch from the VM's store.
 
 use std::collections::BTreeSet;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -55,7 +56,6 @@ pub fn path_inside(folder: &Path) -> String {
 /// The store of `folder`, which must be a canonical path.
 pub fn open(d: &Daemon, folder: &Path, is_git: bool) -> R<Project> {
     use sha2::Digest;
-    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
     let id = &crate::daemon::hex(&sha2::Sha256::digest(folder.as_os_str().as_bytes()))[..16];
     let dir = d.paths.data.join("projects").join(id);
@@ -81,19 +81,22 @@ fn included(dir: &Path) -> R<BTreeSet<RelPath>> {
     }
 }
 
-/// Changes which secret files of `folder` its VMs may have. Kept outside the project, where no
+/// Changes which secret files of `folder` its VMs may have, by absolute path. Kept outside the project, where no
 /// VM can change it.
 pub fn include(d: &Daemon, folder: &Path, add: &[String], remove: &[String]) -> R<Vec<String>> {
     let f = crate::workspace::resolve(folder)?;
     let p = open(d, &f.path, f.git.is_some())?;
     let mut all = p.include;
     let rel = |s: &String| {
-        RelPath::new(s.as_bytes()).ok_or_else(|| {
-            err(
-                ErrorCode::BadRequest,
-                format!("{s:?} is not a file of the project"),
-            )
-        })
+        let below = Path::new(s).strip_prefix(&f.path).ok();
+        below
+            .and_then(|p| RelPath::new(p.as_os_str().as_bytes()))
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::BadRequest,
+                    format!("{s} is not a file in {}", f.path.display()),
+                )
+            })
     };
     for s in add {
         let path = rel(s)?;
@@ -166,8 +169,8 @@ async fn guest(live: &Live, argv: &[&str]) -> R<ExecOutput> {
         .map_err(|e| ws(format!("project files: {e}")))
 }
 
-/// Puts the folder's files into a new VM. Returns what stayed out.
-pub async fn send(p: Project, live: &Live) -> R<(Project, Vec<LeftOut>)> {
+/// Puts the folder's files into a new VM. Returns what the user should know.
+pub async fn send(d: &Daemon, folder: &Path, is_git: bool, live: &Live) -> R<Vec<String>> {
     let owner = live.user.clone().unwrap_or_else(|| "root".into());
     crate::provision::sh_args(
         &live.guest,
@@ -178,20 +181,43 @@ pub async fn send(p: Project, live: &Live) -> R<(Project, Vec<LeftOut>)> {
         "prepare the project store",
     )
     .await?;
+    // Not while an apply writes there, and not together with another VM's start.
+    let lock = folder_lock(d, folder).await;
+    let p = open(d, folder, is_git)?;
     let vm = live.id.clone();
     let pack = PathBuf::from(format!("{}.pack", p.store.dir().join(&vm).display()));
     let file = pack.clone();
-    let (p, commit, left) = tokio::task::spawn_blocking(move || -> R<_> {
+    let (p, commit, left, saved) = tokio::task::spawn_blocking(move || -> R<_> {
+        let _lock = lock;
+        let saved = p.recover().map_err(write_err)?;
         let (files, left) = p.ours(&Files::new(), &Files::new()).map_err(ws)?;
         let commit = p.agree(&vm, &files).map_err(ws)?;
         let out = std::fs::File::create(&file).map_err(ws)?;
         p.store.pack(&commit, None, out).map_err(ws)?;
-        Ok((p, commit, left))
+        Ok((p, commit, left, saved))
     })
     .await
     .map_err(ws)??;
     put(live, kind(&p), "-", &commit, &pack).await?;
-    Ok((p, left))
+    Ok(left_out(&left)
+        .into_iter()
+        .chain(set_aside(&saved))
+        .collect())
+}
+
+async fn folder_lock(d: &Daemon, folder: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+    d.op_lock(&format!("folder:{}", folder.display()))
+        .lock_owned()
+        .await
+}
+
+fn set_aside(saved: &[String]) -> Option<String> {
+    (!saved.is_empty()).then(|| {
+        format!(
+            "an apply was cut off earlier and has been taken back; edits you made meanwhile are in {}",
+            saved.join(", ")
+        )
+    })
 }
 
 /// Turns the VM's files from commit `from` into `to`, whose objects are in `pack`.
@@ -236,7 +262,12 @@ pub fn left_out(left: &[LeftOut]) -> Option<String> {
         list(&|w| w == Skipped::Secret)
             .map(|n| format!("secret files stay here: {n} (`pocket config include` can add them)")),
         list(&|w| w == Skipped::Repository).map(|n| format!("other repositories left out: {n}")),
-        list(&|w| !matches!(w, Skipped::Secret | Skipped::Repository))
+        list(&|w| w == Skipped::Build).map(|n| {
+            format!(
+                "build output stays here: {n} (a line such as `!target/` in .gitignore adds it)"
+            )
+        }),
+        list(&|w| !matches!(w, Skipped::Secret | Skipped::Repository | Skipped::Build))
             .map(|n| format!("cannot be copied: {n}")),
     ]
     .into_iter()
@@ -245,9 +276,11 @@ pub fn left_out(left: &[LeftOut]) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("; "))
 }
 
+const TOLD: usize = 200;
+
 /// Brings the VM's current files into the store. The returned tree is hostile input for
-/// [`Project::review`].
-pub async fn fetch(p: Project, live: &Live) -> R<(Project, String)> {
+/// [`Project::review`]; with it come files the VM's side could not send, and why.
+async fn fetch(p: Project, live: &Live) -> R<(Project, String, Vec<(String, String)>)> {
     let o = guest(
         live,
         &["pocket-guest", "project", "get", kind(&p), &live.dir],
@@ -259,6 +292,19 @@ pub async fn fetch(p: Project, live: &Live) -> R<(Project, String)> {
             pocket_git::files::printable(o.stderr_text().as_bytes())
         )));
     }
+    let missing = String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .take(TOLD)
+        .filter_map(|l| {
+            let (what, path) = l.split_once(' ')?;
+            let why = match what {
+                "unreadable" => "the VM's user cannot read it",
+                "build" => "looks like build output; `!NAME/` in .gitignore takes it over",
+                _ => return None,
+            };
+            Some((pocket_git::files::printable(path.as_bytes()), why.into()))
+        })
+        .collect();
     let exe = std::env::current_exe().map_err(ws)?;
     let uds = live.vm.vsock_uds.clone();
     let to = format!("refs/vm/{}/in", live.id);
@@ -272,13 +318,15 @@ pub async fn fetch(p: Project, live: &Live) -> R<(Project, String)> {
         .await
         .map_err(|_| ws(format!("the VM did not send its files within {TIMEOUT:?}")))?
         .map_err(ws)?;
-    Ok((p, tree.map_err(ws)?))
+    Ok((p, tree.map_err(ws)?, missing))
 }
 
 /// The project of a pocket, for as long as the lock is held: applies, undos and syncs of one
 /// folder never overlap, whatever pocket they come from.
 struct Locked {
     project: Project,
+    /// Edits that had to be set aside after a crash.
+    saved: Vec<String>,
     _lock: tokio::sync::OwnedMutexGuard<()>,
 }
 
@@ -303,14 +351,56 @@ async fn locked(d: &Arc<Daemon>, rec: &PocketRecord) -> R<Locked> {
     if !folder.is_dir() {
         return Err(ws(format!("{} does not exist any more", folder.display())));
     }
-    let lock = d.op_lock(&format!("folder:{}", folder.display()));
-    let lock = lock.lock_owned().await;
+    let lock = folder_lock(d, &folder).await;
     // Set when the pocket was made; a `git init` since does not change what was agreed on.
     let project = open(d, &folder, rec.info.branch.is_some())?;
-    Ok(Locked {
-        project,
-        _lock: lock,
+    tokio::task::spawn_blocking(move || {
+        let saved = project.recover().map_err(write_err)?;
+        Ok(Locked {
+            project,
+            saved,
+            _lock: lock,
+        })
     })
+    .await
+    .map_err(ws)?
+}
+
+/// `text` with what the user must know about earlier commands.
+fn with_note(text: String, saved: &[String]) -> String {
+    match set_aside(saved) {
+        Some(n) => format!("{text}\nnote: {n}"),
+        None => text,
+    }
+}
+
+/// Removes a VM's copies from its project's store, and the store with the last VM.
+pub fn forget(d: &Arc<Daemon>, rec: &PocketRecord) {
+    let Some(folder) = rec.info.repo_path.clone() else {
+        return;
+    };
+    if Daemon::meta(rec).project_path.is_none() {
+        return;
+    }
+    let (d, rec) = (d.clone(), rec.clone());
+    tokio::spawn(async move {
+        let lock = folder_lock(&d, &folder).await;
+        let r = tokio::task::spawn_blocking(move || -> R<()> {
+            let _lock = lock;
+            let used = d
+                .db(|s| s.pockets())?
+                .iter()
+                .any(|r| r.info.repo_path.as_ref() == Some(&folder));
+            let p = open(&d, &folder, rec.info.branch.is_some())?;
+            p.forget(&rec.info.id, used).map_err(ws)
+        })
+        .await;
+        match r {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!("clean the project's store: {}", e.message),
+            Err(e) => tracing::warn!("clean the project's store: {e}"),
+        }
+    });
 }
 
 fn write_err(e: WriteError) -> RpcError {
@@ -394,7 +484,7 @@ fn overlaps(marked: &str) -> String {
     s
 }
 
-fn conflict(p: &Project, c: &Conflict) -> R<FileConflict> {
+fn conflict(p: &Project, r: &Review, c: &Conflict) -> R<FileConflict> {
     let lines = match &c.both {
         Some(e) => {
             let text = p
@@ -411,8 +501,35 @@ fn conflict(p: &Project, c: &Conflict) -> R<FileConflict> {
         why: why(c).into(),
         both: c.both.is_some(),
         lines,
+        runs: c
+            .theirs
+            .as_ref()
+            .and_then(|e| pocket_git::rules::runs_by_itself(&c.path, e.kind))
+            .map(String::from),
+        below: r.below(c).iter().map(change).collect(),
     })
 }
+
+/// What the commits hold in another version than the folder will have.
+fn only_committed(r: &Review, plan: &Plan) -> Vec<FileChange> {
+    let asked = |p: &RelPath| r.conflicts().iter().any(|c| c.path == *p);
+    plan.files
+        .iter()
+        .filter(|(p, e)| asked(p) || r.merged.files.get(p) != e.as_ref())
+        .map(|(p, e)| {
+            change(&Changed {
+                path: p.clone(),
+                old: r.ours.get(p).cloned(),
+                new: e.clone(),
+                runs: e
+                    .as_ref()
+                    .and_then(|e| pocket_git::rules::runs_by_itself(p, e.kind)),
+            })
+        })
+        .collect()
+}
+
+const MAX_DIFF: u64 = 4 << 20;
 
 fn change(c: &Changed) -> FileChange {
     FileChange {
@@ -431,6 +548,8 @@ fn held(w: HeldWhy) -> &'static str {
         HeldWhy::Name => "this name cannot be used here",
         HeldWhy::Link => "a link that leads out of the project",
         HeldWhy::Secret => "secret files are not exchanged",
+        HeldWhy::Repository => "git would take this folder for a repository and run its settings",
+        HeldWhy::InTheWay => "something here that is not part of the project is in its place",
         HeldWhy::Here => "left out here, so pocket does not change it",
     }
 }
@@ -464,10 +583,15 @@ pub async fn review(d: &Arc<Daemon>, pocket: &str, want: ReviewOf) -> R<FolderRe
     } else {
         None
     };
-    let (p, tree) = fetch(l.project, &live).await?;
+    let Locked {
+        project,
+        saved,
+        _lock,
+    } = l;
+    let (p, tree, missing) = fetch(project, &live).await?;
     let id = rec.info.id.clone();
     tokio::task::spawn_blocking(move || {
-        p.recover().map_err(write_err)?;
+        let _lock = _lock;
         let r = p.review(&id, &tree).map_err(ws)?;
         let plan = match &commits {
             Some(f) => plan(&p, f.base.as_deref(), &f.head)?,
@@ -482,8 +606,16 @@ pub async fn review(d: &Arc<Daemon>, pocket: &str, want: ReviewOf) -> R<FolderRe
                 }
             }
             let (a, b) = (p.store.write_tree(&r.ours), p.store.write_tree(&to));
-            let text = p.store.diff(&a.map_err(ws)?, &b.map_err(ws)?).map_err(ws)?;
-            Some(pocket_git::files::printable_text(&text))
+            let text = p.store.diff(&a.map_err(ws)?, &b.map_err(ws)?, MAX_DIFF);
+            let (text, all) = text.map_err(ws)?;
+            let mut text = pocket_git::files::printable_text(&text);
+            if !all {
+                text.push_str(&format!(
+                    "\n… cut: the diff is larger than {} MB\n",
+                    MAX_DIFF >> 20
+                ));
+            }
+            Some(text)
         } else {
             None
         };
@@ -498,14 +630,20 @@ pub async fn review(d: &Arc<Daemon>, pocket: &str, want: ReviewOf) -> R<FolderRe
             conflicts: r
                 .conflicts()
                 .iter()
-                .map(|c| conflict(&p, c))
+                .map(|c| conflict(&p, &r, c))
                 .collect::<R<_>>()?,
             held: r
                 .incoming
                 .held
                 .iter()
                 .map(|h| (h.path.clone(), held(h.why).into()))
+                .chain(missing)
                 .collect(),
+            only_committed: plan
+                .as_ref()
+                .map(|plan| only_committed(&r, plan))
+                .unwrap_or_default(),
+            notes: set_aside(&saved).into_iter().collect(),
             commits: plan.map(|p| p.commits).unwrap_or_default(),
             diff,
         })
@@ -540,7 +678,11 @@ pub async fn apply(
     picks: Vec<Pick>,
 ) -> R<String> {
     let rec = d.find(pocket)?;
-    let Locked { project, _lock } = locked(d, &rec).await?;
+    let Locked {
+        project,
+        saved,
+        _lock,
+    } = locked(d, &rec).await?;
     let branch = rec
         .info
         .branch
@@ -623,7 +765,7 @@ pub async fn apply(
                 // The next `--commits` counts from here.
                 self::commits_from(d, &rec.info.id, Some(&c.theirs))?;
             }
-            Ok(text)
+            Ok(with_note(text, &saved))
         }
         Done::ToVm {
             p,
@@ -663,15 +805,19 @@ fn commits_from(d: &Daemon, id: &str, base: Option<&str>) -> R<()> {
 pub async fn undo(d: &Arc<Daemon>, pocket: &str) -> R<String> {
     let rec = d.find(pocket)?;
     let l = locked(d, &rec).await?;
-    let (u, folder) = tokio::task::spawn_blocking(move || {
-        let Locked { project: p, _lock } = l;
+    let (u, folder, saved) = tokio::task::spawn_blocking(move || {
+        let Locked {
+            project: p,
+            saved,
+            _lock,
+        } = l;
         let folder = p.folder.display().to_string();
         match p.undo().map_err(write_err)? {
             None => Err(err(
                 ErrorCode::InvalidState,
                 format!("no apply to undo in {folder}"),
             )),
-            Some(u) => Ok((u, folder)),
+            Some(u) => Ok((u, folder, saved)),
         }
     })
     .await
@@ -687,10 +833,11 @@ pub async fn undo(d: &Arc<Daemon>, pocket: &str) -> R<String> {
     } else {
         ""
     };
-    Ok(format!(
+    let text = format!(
         "took back the last apply{commits}, from {from}: {} in {folder} as before",
         files(u.paths.len())
-    ))
+    );
+    Ok(with_note(text, &saved))
 }
 
 #[cfg(test)]

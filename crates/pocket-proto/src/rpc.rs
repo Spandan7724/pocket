@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::guest::{ExitStatus, SessionInfo};
 
 /// Bump on every incompatible change to the types in this module.
-pub const RPC_VERSION: u32 = 7;
+pub const RPC_VERSION: u32 = 8;
 pub const MAX_RPC_FRAME: usize = 16 << 20;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -804,6 +804,10 @@ pub struct FileConflict {
     pub both: bool,
     /// The lines in question, between conflict markers. Safe to print, and cut if long.
     pub lines: Option<String>,
+    /// As in [`FileChange`], for the VM's side.
+    pub runs: Option<String>,
+    /// The files that come with the VM's side if it has a folder here.
+    pub below: Vec<FileChange>,
 }
 
 /// What an apply would do (V8).
@@ -817,6 +821,11 @@ pub struct FolderReview {
     pub held: Vec<(String, String)>,
     /// `(short id, subject)` with [`ReviewOf::Commits`].
     pub commits: Vec<(String, String)>,
+    /// Files that the commits hold in a version which `changes` does not write: only the
+    /// history gets it.
+    pub only_committed: Vec<FileChange>,
+    /// Things the user must know, such as edits set aside after a crash.
+    pub notes: Vec<String>,
     pub diff: Option<String>,
 }
 

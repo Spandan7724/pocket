@@ -164,3 +164,38 @@ fn palette_and_wizard_flows() {
     let (cmds, _) = app.key(k(KeyCode::Char('n')));
     assert!(cmds.is_empty() && app.overlay.is_none());
 }
+
+/// The VM can change its files at any time: what is applied is what was on the screen.
+#[test]
+fn an_apply_carries_the_token_of_what_was_shown() {
+    use pocket_tui::app::{Action, Loaded, Shown, Tab};
+    use pocket_tui::theme::Mode;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut app = scenes::fleet(Mode::Dark);
+    let k = |c| KeyEvent::new(c, KeyModifiers::NONE);
+    app.tab = Tab::Diff;
+    let shown = |token: &str, conflicts| Shown {
+        lines: vec!["changed  a".into()],
+        token: token.into(),
+        conflicts,
+        ..Shown::default()
+    };
+    // Left from an earlier question.
+    app.stat
+        .insert("webapp-1".into(), Loaded::Ready(shown("old", 0)));
+    let (cmds, _) = app.key(k(KeyCode::Char('a')));
+    assert_eq!(cmds, vec![Cmd::LoadStat("webapp-1".into())]);
+    // Nothing on the screen yet: nothing to confirm.
+    let (cmds, _) = app.key(k(KeyCode::Char('y')));
+    assert!(cmds.is_empty() && app.overlay.is_some());
+    app.apply(Update::Stat("webapp-1".into(), Ok(shown("seen", 0))));
+    let (cmds, _) = app.key(k(KeyCode::Enter));
+    let apply = Action::Apply("seen".into());
+    assert_eq!(cmds, vec![Cmd::Pocket("webapp-1".into(), apply)]);
+    assert!(app.overlay.is_none());
+
+    app.key(k(KeyCode::Char('a')));
+    app.apply(Update::Stat("webapp-1".into(), Ok(shown("asks", 1))));
+    let (cmds, _) = app.key(k(KeyCode::Char('y')));
+    assert!(cmds.is_empty(), "questions need `pocket apply`");
+}

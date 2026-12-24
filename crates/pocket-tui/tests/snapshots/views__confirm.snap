@@ -12,18 +12,18 @@ expression: "scenes::text(&buf)"
 │  ├ claude           ● working             ││codex The test depends on the local timezone. I want to run:             │
 │  ├ codex            ○ input needed        ││                                                                         │
 │  └ shell            · idle ⇄1             ││TZ=UTC npm test -- dates                                                 │
-│                                           ││                                                                         │
-│                                           ││Allow this command? [y/n]                                                │
-│                     ╭ Remove webapp-1? ────────────────────────────────────────────────────────╮                     │
-│                     │ ⚠ unapplied: 2 files changed, 15 insertions(+), 1 deletion(-)            │                     │
-│                     │                                                                          │                     │
-│                     │ Deletes the VM, its disk and 3 running session(s).                       │                     │
-│                     │ Work not applied with `a` (diff tab) or pushed with P is lost.           │                     │
-│                     │                                                                          │                     │
-│                     │ y / ⏎ confirm · n / Esc cancel                                           │                     │
-│                     ╰──────────────────────────────────────────────────────────────────────────╯                     │
-│                                           ││                                                                         │
-│                                           ││                                                                         │
+│              ╭ Remove webapp-1? ──────────────────────────────────────────────────────────────────────╮              │
+│              │ ⚠ not applied yet:                                                                     │              │
+│              │   changed  .vscode/tasks.json  ! your editor may run commands from it                  │              │
+│              │   changed  src/main.rs                                                                 │              │
+│              │   new      src/wait.rs                                                                 │              │
+│              │   not taken over: .env  secret files are not exchanged                                 │              │
+│              │                                                                                        │              │
+│              │ Deletes the VM, its disk and 3 running session(s).                                     │              │
+│              │ Work not applied with `a` (diff tab) or pushed with P is lost.                         │              │
+│              │                                                                                        │              │
+│              │ y / ⏎ confirm · n / Esc cancel                                                         │              │
+│              ╰────────────────────────────────────────────────────────────────────────────────────────╯              │
 │                                           ││                                                                         │
 │                                           ││                                                                         │
 │                                           ││                                                                         │

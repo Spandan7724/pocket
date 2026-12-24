@@ -47,6 +47,9 @@ pub struct TemplateMeta {
     pub backend: String,
     pub vsock_cid: u32,
     pub built_at: u64,
+    /// Where a saved VM had its project.
+    #[serde(default)]
+    pub project_path: Option<String>,
 }
 
 pub struct Template {
@@ -412,6 +415,7 @@ async fn build(
             backend: d.backend.name().into(),
             vsock_cid,
             built_at: now_ms(),
+            project_path: None,
         };
         std::fs::write(
             staging.join("meta.json"),
@@ -630,6 +634,7 @@ pub async fn snapshot_pocket(
         backend: d.backend.name().into(),
         vsock_cid: rec.vsock_cid,
         built_at: now_ms(),
+        project_path: m.project_path.clone(),
     };
     let result = (|| {
         std::fs::write(

@@ -497,25 +497,15 @@ fn handle(st: &mut State, c: Cmd, kick: &Sender<()>) {
                         },
                         "opened a shell in",
                     ),
-                    Action::Apply => {
-                        let r = crate::review::of(c, &name, ReviewOf::Apply)?;
-                        if !r.conflicts.is_empty() {
-                            return Err(CliError::new(
-                                "conflict",
-                                5,
-                                format!(
-                                    "you both changed the same things; choose with `pocket apply {name}`"
-                                ),
-                            ));
-                        }
-                        let req = Request::ApplyFiles {
+                    Action::Apply(token) => (
+                        Request::ApplyFiles {
                             pocket,
-                            token: r.token,
+                            token,
                             want: ReviewOf::Apply,
                             picks: vec![],
-                        };
-                        (req, "applied")
-                    }
+                        },
+                        "applied",
+                    ),
                     Action::Pr => (
                         Request::Pr {
                             pocket,

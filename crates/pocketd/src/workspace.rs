@@ -105,16 +105,38 @@ pub fn resolve(p: &Path) -> R<Folder> {
     }
     // Inside a repository that covers the whole home, such as one for dotfiles, the folder
     // itself is the project.
-    let git = pocket_git::repo_info(&path).ok().filter(|g| {
-        g.toplevel
-            .canonicalize()
-            .is_ok_and(|t| protected(&t).is_none())
-    });
+    let git = match pocket_git::repo_info(&path) {
+        Ok(g) => Some(g).filter(|g| {
+            // Settings in a repository can name any folder as its top.
+            let top = g.toplevel.canonicalize();
+            top.is_ok_and(|t| path.starts_with(&t) && protected(&t).is_none())
+        }),
+        Err(e) => match unusable_repo(&path) {
+            None => None,
+            Some(at) => {
+                return Err(err(
+                    ErrorCode::Workspace,
+                    format!("git cannot use the repository in {}: {e}", at.display()),
+                )
+                .hint("see what `git status` says there, or use --no-repo"));
+            }
+        },
+    };
     let path = match &git {
         Some(g) => g.toplevel.canonicalize().map_err(fail)?,
         None => path,
     };
     Ok(Folder { path, git })
+}
+
+/// The folder whose `.git` git should have been able to use for `path`.
+fn unusable_repo(path: &Path) -> Option<&Path> {
+    path.ancestors()
+        .take_while(|p| protected(p).is_none())
+        .find(|p| {
+            let git = p.join(".git");
+            git.is_file() || git.join("HEAD").exists()
+        })
 }
 
 /// git-lfs is not in the image; the real contents follow with the project's files.
@@ -131,14 +153,17 @@ const NO_LFS: [&str; 6] = [
 pub async fn clone_in(live: &Live, info: &RepoInfo) -> R<String> {
     let dir = live.dir.as_str();
     let branch = format!("pocket/{}", live.name);
+    // Beside the files that may be there already: agents' settings, if the project is a folder
+    // such as `~/.claude`.
     run(
         live,
         &[
-            "git",
-            "clone",
-            "--quiet",
-            "--no-checkout",
-            "pocket://host",
+            "/bin/sh",
+            "-c",
+            "set -e; t=\"$1/.pocket-clone\"; rm -rf \"$t\"; \
+             git clone --quiet --no-checkout pocket://host \"$t\"; \
+             mv \"$t/.git\" \"$1/.git\"; rmdir \"$t\"",
+            "sh",
             dir,
         ],
         None,
@@ -152,7 +177,7 @@ pub async fn clone_in(live: &Live, info: &RepoInfo) -> R<String> {
         Some(head) => {
             run(
                 live,
-                &g(dir, &["checkout", "--quiet", "-B", &branch, head]),
+                &g(dir, &["checkout", "--quiet", "-f", "-B", &branch, head]),
                 None,
                 "git checkout",
             )

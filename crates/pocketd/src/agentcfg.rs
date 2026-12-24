@@ -280,6 +280,10 @@ pub async fn copy_in(
     for s in SYNCED {
         walk(&home, s.trim_end_matches('/'), &mut files, &mut total);
     }
+    // The project is as the user's folder has it, also if that is `~/.claude`.
+    if let Some(p) = &meta.project_path {
+        files.retain(|(rel, ..)| !home.join(rel).starts_with(p));
+    }
     let repl = replacements(d, hooks);
     let mut tar = tar::Builder::new(Vec::new());
     let mut n = 0;

@@ -182,8 +182,9 @@ impl ExecOutput {
         self.status == pocket_proto::guest::ExitStatus::Code(0)
     }
 
+    /// Safe to print.
     pub fn stderr_text(&self) -> String {
-        String::from_utf8_lossy(&self.stderr).trim().to_string()
+        pocket_git::files::printable_text(self.stderr.trim_ascii())
     }
 }
 

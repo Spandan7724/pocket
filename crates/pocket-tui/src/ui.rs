@@ -1036,25 +1036,52 @@ fn overlay(f: &mut Frame, app: &App, o: &Overlay, area: Rect) {
         } => {
             let mut text: Vec<Line> = lines.iter().map(|l| Line::raw(format!(" {l}"))).collect();
             if let Some(p) = stat_for {
-                let line = match app.stat.get(p) {
+                // As many lines as fit; what can run by itself comes first.
+                let room = (area.height as usize).saturating_sub(text.len() + 6).max(1);
+                let status = match app.stat.get(p) {
                     None | Some(Loaded::Loading) => {
-                        Line::styled(" checking for unapplied work…", t.dim())
+                        vec![Line::styled(" checking for unapplied work…", t.dim())]
                     }
                     Some(Loaded::Failed(e)) => {
-                        Line::styled(format!(" could not check for unapplied work: {e}"), t.bad())
+                        vec![Line::styled(
+                            format!(" could not check for unapplied work: {e}"),
+                            t.bad(),
+                        )]
                     }
-                    Some(Loaded::Ready(s)) if s.trim().is_empty() => {
-                        Line::styled(" ✓ no unapplied changes", t.ok())
+                    Some(Loaded::Ready(s)) if s.lines.is_empty() => {
+                        let mut l = vec![Line::styled(" ✓ no unapplied changes", t.ok())];
+                        let notes = s.notes.iter().take(room);
+                        l.extend(notes.map(|n| Line::styled(format!("   {n}"), t.dim())));
+                        l
                     }
-                    Some(Loaded::Ready(s)) => Line::styled(
-                        format!(" ⚠ unapplied: {}", s.trim().lines().last().unwrap_or("")),
-                        t.attention(),
-                    ),
+                    Some(Loaded::Ready(s)) => {
+                        let mut l = vec![Line::styled(" ⚠ not applied yet:", t.attention())];
+                        for line in s.lines.iter().chain(&s.notes).take(room) {
+                            let style = if line.contains("  ! ") {
+                                t.bad()
+                            } else {
+                                t.attention()
+                            };
+                            l.push(Line::styled(format!("   {line}"), style));
+                        }
+                        let more = (s.lines.len() + s.notes.len()).saturating_sub(room);
+                        if more > 0 {
+                            l.push(Line::styled(
+                                format!("   … {more} more: `pocket diff {p}` shows all"),
+                                t.dim(),
+                            ));
+                        }
+                        l
+                    }
                 };
-                text.insert(0, line);
-                text.insert(1, Line::raw(""));
+                for (i, l) in status.into_iter().chain([Line::raw("")]).enumerate() {
+                    text.insert(i, l);
+                }
             }
-            let r = centered(area, 76, text.len() as u16 + 2);
+            let w = 90.min(area.width);
+            let inner = usize::from(w.saturating_sub(2)).max(1);
+            let rows: usize = text.iter().map(|l| l.width().div_ceil(inner).max(1)).sum();
+            let r = centered(area, w, rows as u16 + 2);
             f.render_widget(Clear, r);
             f.render_widget(
                 Paragraph::new(Text::from(text))

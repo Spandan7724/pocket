@@ -5,6 +5,8 @@ use std::io::{BufRead, IsTerminal, Write};
 
 use pocket_proto::rpc::{FileStatus, FolderReview, Pick, Request, Response, ReviewOf};
 
+use pocket_tui::app::Shown;
+
 use crate::client::Client;
 use crate::error::{CliError, Result};
 use crate::term;
@@ -60,7 +62,8 @@ pub fn diff(c: &mut Client, pocket: &str, json: bool) -> Result<u8> {
     Ok(0)
 }
 
-fn print_diff(text: &str) {
+/// `text` comes from the daemon, which made it safe to print.
+pub fn print_diff(text: &str) {
     let on = color();
     for l in text.lines() {
         let code = match l.as_bytes().first() {
@@ -106,7 +109,20 @@ fn print_lines(text: &str) {
 /// What the user must not miss, after the list or the diff.
 fn notes(r: &FolderReview) {
     let on = color();
-    let runs: Vec<_> = r.changes.iter().filter(|c| c.runs.is_some()).collect();
+    if !r.only_committed.is_empty() {
+        println!(
+            "\n{}",
+            paint(
+                on,
+                "1;33",
+                "Only in the commits, not or not like this in your files:"
+            )
+        );
+        for c in &r.only_committed {
+            println!("  {} {}", mark(on, c.status), c.path);
+        }
+    }
+    let runs = warnings(r);
     if !runs.is_empty() {
         println!(
             "\n{}",
@@ -116,8 +132,8 @@ fn notes(r: &FolderReview) {
                 "Look at these first, they can run by themselves:"
             )
         );
-        for c in runs {
-            println!("  ! {}  {}", c.path, c.runs.as_deref().unwrap_or_default());
+        for (path, why) in runs {
+            println!("  ! {path}  {why}");
         }
     }
     if !r.held.is_empty() {
@@ -126,6 +142,34 @@ fn notes(r: &FolderReview) {
             println!("  - {p}  {why}");
         }
     }
+    for n in &r.notes {
+        println!("\n{} {n}", paint(on, "1;33", "note:"));
+    }
+}
+
+/// `(path, why)` of everything that can run by itself, whichever way it would arrive.
+fn warnings(r: &FolderReview) -> Vec<(&str, &str)> {
+    let files = r.changes.iter().chain(&r.only_committed);
+    let files = files.chain(r.conflicts.iter().flat_map(|c| &c.below));
+    let files = files.map(|c| (c.path.as_str(), c.runs.as_deref()));
+    let asked = r.conflicts.iter();
+    let asked = asked.map(|c| (c.path.as_str(), c.runs.as_deref()));
+    let mut l: Vec<_> = files
+        .chain(asked)
+        .filter_map(|(p, w)| Some((p, w?)))
+        .collect();
+    l.sort_unstable();
+    l.dedup();
+    l
+}
+
+fn mark(on: bool, s: FileStatus) -> String {
+    let (mark, code) = match s {
+        FileStatus::New => ("new     ", "32"),
+        FileStatus::Changed => ("changed ", "33"),
+        FileStatus::Deleted => ("deleted ", "31"),
+    };
+    paint(on, code, mark)
 }
 
 fn list(r: &FolderReview) {
@@ -134,20 +178,18 @@ fn list(r: &FolderReview) {
         println!("  {} {id} {subject}", paint(on, "36", "commit  "));
     }
     for c in &r.changes {
-        let (mark, code) = match c.status {
-            FileStatus::New => ("new     ", "32"),
-            FileStatus::Changed => ("changed ", "33"),
-            FileStatus::Deleted => ("deleted ", "31"),
-        };
-        println!("  {} {}", paint(on, code, mark), c.path);
+        println!("  {} {}", mark(on, c.status), c.path);
     }
     for c in &r.conflicts {
         println!("  {} {}  {}", paint(on, "1;35", "conflict"), c.path, c.why);
+        for b in &c.below {
+            println!("           the VM's: {} {}", mark(on, b.status), b.path);
+        }
     }
 }
 
-/// The changes as plain lines, for the dashboard's question.
-pub fn summary(r: &FolderReview) -> String {
+/// The changes for the dashboard's question.
+pub fn summary(r: &FolderReview) -> Shown {
     let mut out = vec![];
     for c in &r.changes {
         let mark = match c.status {
@@ -161,7 +203,19 @@ pub fn summary(r: &FolderReview) -> String {
     for c in &r.conflicts {
         out.push(format!("conflict {}  {}", c.path, c.why));
     }
-    out.join("\n")
+    // What needs a look comes first: a long list is cut at the end.
+    out.sort_by_key(|l| !l.contains("  ! "));
+    let held = r.held.iter();
+    let mut notes: Vec<String> = held
+        .map(|(p, why)| format!("not taken over: {p}  {why}"))
+        .collect();
+    notes.extend(r.notes.iter().map(|n| format!("note: {n}")));
+    Shown {
+        lines: out,
+        notes,
+        token: r.token.clone(),
+        conflicts: r.conflicts.len(),
+    }
 }
 
 fn line() -> Option<String> {
@@ -220,6 +274,9 @@ pub fn apply(
             let mut v = vec![];
             for f in &r.conflicts {
                 println!("{}: {}", f.path, f.why);
+                if let Some(w) = &f.runs {
+                    println!("  {}", paint(color(), "1;33", &format!("! {w}")));
+                }
                 if let Some(l) = &f.lines {
                     print_lines(l);
                 }

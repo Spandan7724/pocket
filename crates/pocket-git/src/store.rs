@@ -53,6 +53,8 @@ pub enum Skipped {
     Special,
     /// A name that is not safe to use on the other side.
     Name,
+    /// A folder of a plain project named like build output.
+    Build,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +130,12 @@ impl Store {
         }
         std::fs::create_dir_all(dir.join("info"))?;
         std::fs::write(dir.join("info/attributes"), ATTRIBUTES)?;
+        // Weaker than any `.gitignore`, so a project can take such a folder in.
+        let build: Vec<String> = rules::BUILD_OUTPUT
+            .iter()
+            .map(|n| format!("{n}/\n"))
+            .collect();
+        std::fs::write(dir.join("info/exclude"), build.concat())?;
         Ok(s)
     }
 
@@ -258,6 +266,15 @@ impl Store {
         self.out("update-ref", &mut c).map(drop)
     }
 
+    /// Removes every object that no ref leads to.
+    pub fn prune(&self) -> Result<(), GitError> {
+        // It names objects too, but only speeds up the next snapshot.
+        let _ = std::fs::remove_file(self.dir.join("folder-index"));
+        self.out("repack", self.git().args(["repack", "-a", "-d", "-q"]))?;
+        self.out("prune", self.git().args(["prune", "--expire=now"]))?;
+        Ok(())
+    }
+
     pub fn put_blob(&self, data: &[u8]) -> Result<String, GitError> {
         let mut c = self.git();
         c.args(["hash-object", "-w", "--no-filters", "--stdin"]);
@@ -385,7 +402,8 @@ impl Store {
     }
 
     /// Unified diff of two trees. No diff drivers, no colours.
-    pub fn diff(&self, from: &str, to: &str) -> Result<Vec<u8>, GitError> {
+    /// At most `max` bytes of the diff, and whether that is all of it.
+    pub fn diff(&self, from: &str, to: &str, max: u64) -> Result<(Vec<u8>, bool), GitError> {
         let mut c = self.git();
         c.args([
             "diff-tree",
@@ -396,7 +414,23 @@ impl Store {
             "--no-textconv",
         ])
         .args(["--no-color", "--end-of-options", from, to]);
-        self.out("diff-tree", &mut c)
+        let mut child = c.stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+        let mut out = vec![];
+        let read = child
+            .stdout
+            .take()
+            .map(|s| s.take(max + 1).read_to_end(&mut out));
+        let all = out.len() as u64 <= max;
+        if !all {
+            let _ = child.kill();
+            out.truncate(max as usize);
+        }
+        let status = child.wait()?;
+        read.transpose()?;
+        if all && !status.success() {
+            return Err(broken("diff-tree", status.to_string()));
+        }
+        Ok((out, all))
     }
 
     pub fn renames(&self, from: &str, to: &str) -> Result<Renames, GitError> {
@@ -473,8 +507,18 @@ impl Store {
                 continue;
             };
             let full = folder.join(path.as_path());
-            let Ok(meta) = std::fs::symlink_metadata(&full) else {
-                continue;
+            let meta = match std::fs::symlink_metadata(&full) {
+                Ok(m) => m,
+                Err(e) => {
+                    // Behind a folder that cannot be entered it is unknown, not gone.
+                    if !matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) {
+                        skip(raw, Skipped::Unreadable);
+                    }
+                    continue;
+                }
             };
             if beyond_symlink(folder, &path) {
                 continue;
@@ -492,7 +536,7 @@ impl Store {
                 continue;
             }
             if t.is_file() {
-                if !include.contains(&path) && is_secret(&path, &full) {
+                if !include.contains(&path) && is_secret(folder, &path) {
                     skip(raw, Skipped::Secret);
                     continue;
                 }
@@ -507,9 +551,10 @@ impl Store {
         Ok(s)
     }
 
-    /// Secret files that the ignore rules hide from [`Self::scan`], so that they can be named.
-    /// Folders ignored as a whole are not searched.
-    pub fn ignored_secrets(
+    /// What the ignore rules hide from [`Self::scan`] and the user should know about: secret
+    /// files, and in a plain folder what is taken for build output. Folders ignored as a whole
+    /// are not searched.
+    pub fn ignored(
         &self,
         folder: &Path,
         is_git: bool,
@@ -533,14 +578,23 @@ impl Store {
                 .args(LIST);
             self.out("ls-files", &mut c)?
         };
+        let why = |raw: &[u8]| {
+            if let Some(dir) = raw.strip_suffix(b"/") {
+                let name = RelPath::new(dir)?;
+                let name = std::str::from_utf8(name.name()).ok()?.to_string();
+                return (!is_git && rules::BUILD_OUTPUT.contains(&name.as_str()))
+                    .then_some(Skipped::Build);
+            }
+            let p = RelPath::new(raw)?;
+            (!include.contains(&p) && is_secret(folder, &p)).then_some(Skipped::Secret)
+        };
         Ok(out
             .split(|b| *b == 0)
-            .filter(|p| !p.ends_with(b"/"))
-            .filter_map(RelPath::new)
-            .filter(|p| !include.contains(p) && is_secret(p, &folder.join(p.as_path())))
-            .map(|p| LeftOut {
-                raw: p.bytes().to_vec(),
-                why: Skipped::Secret,
+            .filter_map(|raw| {
+                Some(LeftOut {
+                    raw: raw.to_vec(),
+                    why: why(raw)?,
+                })
             })
             .collect())
     }
@@ -558,9 +612,6 @@ impl Store {
             .env("GIT_INDEX_FILE", &none)
             .current_dir(folder)
             .args(["ls-files", "-z", "--others", "--exclude-standard"]);
-        for x in rules::BUILD_OUTPUT {
-            c.args(["-x", x]);
-        }
         for p in self.out("ls-files", &mut c)?.split(|b| *b == 0) {
             let path = [below, p].concat();
             if !p.ends_with(b"/") {
@@ -631,10 +682,11 @@ fn beyond_symlink(folder: &Path, p: &RelPath) -> bool {
         .any(|d| std::fs::symlink_metadata(folder.join(d.as_path())).is_ok_and(|m| m.is_symlink()))
 }
 
-/// Whether the host file `full`, known in the project as `path`, holds a secret. A file that
+/// Whether the file `path` of the project in `folder` holds a secret. A file that
 /// cannot be read counts as one if its name says so.
-pub fn is_secret(path: &RelPath, full: &Path) -> bool {
-    match rules::secret(path) {
+pub fn is_secret(folder: &Path, path: &RelPath) -> bool {
+    let full = folder.join(path.as_path());
+    match rules::secret_in(folder, path) {
         Secret::No => false,
         Secret::Yes => true,
         Secret::IfContains(needles) => {
@@ -730,13 +782,19 @@ impl Drop for Blobs {
     }
 }
 
-/// Entries of a VM's tree that hold secrets by the same rules as on the host.
-pub fn secrets_in(files: &Files, blobs: &mut Blobs) -> Result<Vec<RelPath>, GitError> {
+/// Entries of a VM's tree that hold secrets by the same rules as on the host. A link counts by
+/// its name: what the user later writes to it would land in a file that is not one.
+pub fn secrets_in(
+    folder: &Path,
+    files: &Files,
+    blobs: &mut Blobs,
+) -> Result<Vec<RelPath>, GitError> {
     let mut out = vec![];
-    for (p, e) in files.iter().filter(|(_, e)| e.kind != Kind::Symlink) {
-        let yes = match rules::secret(p) {
+    for (p, e) in files {
+        let yes = match rules::secret_in(folder, p) {
             Secret::No => false,
             Secret::Yes => true,
+            Secret::IfContains(_) if e.kind == Kind::Symlink => false,
             Secret::IfContains(n) => contains(&blobs.read(&e.oid)?, n),
         };
         if yes {
@@ -1058,7 +1116,7 @@ mod tests {
                 };
                 hostile.insert(rel(p), e);
             }
-            let found = secrets_in(&hostile, &mut l.store.blobs().unwrap()).unwrap();
+            let found = secrets_in(&l.folder, &hostile, &mut l.store.blobs().unwrap()).unwrap();
             assert_eq!(found, [rel(".env"), rel("a.key")]);
         });
     }

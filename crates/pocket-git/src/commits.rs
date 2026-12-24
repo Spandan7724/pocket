@@ -6,8 +6,8 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Stdio;
 
-use crate::files::{Kind, RelPath, printable};
-use crate::rules::{Secret, secret};
+use crate::files::{Entry, Files, Kind, RelPath, git_dir_parts, parse_ls_tree, printable};
+use crate::rules::{Secret, secret_in};
 use crate::write::link_escapes;
 use crate::{GitError, git, text};
 
@@ -61,16 +61,20 @@ pub fn ready(repo: &Path) -> Result<(), CommitsError> {
     Ok(())
 }
 
-/// Paths in `range` that pocket never takes over: names that cannot be, secrets, links out.
-fn refused(
+/// Checks the paths that the commits in `range` touch. `Err` lists what pocket never takes
+/// over: names that cannot be, secrets, links out, made-up repositories.
+fn touched(
     repo: &Path,
     include: &BTreeSet<RelPath>,
     range: &[&str],
-) -> Result<Vec<String>, GitError> {
+    newest: &str,
+) -> Result<Result<BTreeSet<RelPath>, Vec<String>>, GitError> {
     let args = ["log", "--format=", "--raw", "-z", "-m", "--no-abbrev"];
     let args = [&args[..], &["--no-renames", "--no-ext-diff"], range].concat();
     let out = crate::run(repo, &args)?;
     let mut bad = vec![];
+    let mut all = BTreeSet::new();
+    let mut written = BTreeSet::new();
     let mut fields = out.split(|b| *b == 0);
     while let Some(f) = fields.next() {
         let f = f.trim_ascii_start();
@@ -93,11 +97,13 @@ fn refused(
             bad.push(printable(name));
             continue;
         };
+        all.insert(p.clone());
         if deleted || *mode == "160000" {
             continue;
         }
+        written.insert(p.clone());
         let content = || crate::run(repo, &["cat-file", "blob", oid]);
-        let hold = match secret(&p) {
+        let hold = match secret_in(repo, &p) {
             _ if include.contains(&p) => false,
             Secret::Yes => true,
             Secret::IfContains(l) if *mode != Kind::Symlink.mode() => {
@@ -109,9 +115,17 @@ fn refused(
             bad.push(p.to_string());
         }
     }
+    let there = tree(repo, newest)?;
+    let made_up = git_dir_parts(written.iter(), there.keys().chain(&written), repo);
+    bad.extend(made_up.iter().map(|p| p.to_string()));
     bad.sort();
     bad.dedup();
-    Ok(bad)
+    Ok(if bad.is_empty() { Ok(all) } else { Err(bad) })
+}
+
+fn tree(repo: &Path, commit: &str) -> Result<Files, GitError> {
+    let args = ["ls-tree", "-r", "-z", "--full-tree", commit];
+    Ok(parse_ls_tree(&crate::run(repo, &args)?)?.files)
 }
 
 fn commit(
@@ -213,6 +227,8 @@ pub struct Plan {
     pub theirs: String,
     /// `(short id, subject)`, oldest first.
     pub commits: Vec<(String, String)>,
+    /// Every path the commits touch, as HEAD will have it.
+    pub files: Vec<(RelPath, Option<Entry>)>,
 }
 
 /// Works out where HEAD goes for the VM's commits up to `theirs`. Creates objects only.
@@ -240,13 +256,12 @@ pub fn plan(
     if commits.is_empty() {
         return Ok(None);
     }
-    let bad = refused(repo, include, &range)?;
-    if !bad.is_empty() {
-        return Err(CommitsError::NotNow(format!(
+    let touched = touched(repo, include, &range, &new)?.map_err(|bad| {
+        CommitsError::NotNow(format!(
             "the VM's commits contain files that pocket does not take over: {}",
             bad.join(", ")
-        )));
-    }
+        ))
+    })?;
     let subjects = [
         &["log", "--reverse", "--topo-order", "--format=%h%x00%s"],
         &range[..],
@@ -257,14 +272,21 @@ pub fn plan(
         .filter_map(|l| l.split_once('\0'))
         .map(|(id, s)| (id.to_string(), printable(s.as_bytes())))
         .collect();
-    let plan = |to| Plan {
-        moved: Moved {
-            old: old.clone(),
-            new: to,
-            vm_base: vm_base.map(String::from),
-        },
-        theirs: new.clone(),
-        commits: subjects.clone(),
+    let plan = |to: String| -> Result<Plan, GitError> {
+        let there = tree(repo, &to)?;
+        Ok(Plan {
+            moved: Moved {
+                old: old.clone(),
+                new: to,
+                vm_base: vm_base.map(String::from),
+            },
+            theirs: new.clone(),
+            commits: subjects.clone(),
+            files: touched
+                .iter()
+                .map(|p| (p.clone(), there.get(p).cloned()))
+                .collect(),
+        })
     };
     let ahead = match &old {
         None => true,
@@ -275,7 +297,7 @@ pub fn plan(
             .success(),
     };
     if ahead {
-        return Ok(Some(plan(new.clone())));
+        return Ok(Some(plan(new.clone())?));
     }
     if !list(&["--merges"])?.is_empty() {
         return Err(CommitsError::NotNow(
@@ -286,24 +308,30 @@ pub fn plan(
     for c in &commits {
         tip = replay(repo, c, &tip)?;
     }
-    Ok(Some(plan(tip)))
+    Ok(Some(plan(tip)?))
 }
 
+/// Moves HEAD and the index, or neither.
 fn point(repo: &Path, to: Option<&str>, from: Option<&str>) -> Result<(), GitError> {
     // Fails if HEAD is not at `from`; empty: if there is one.
-    let from = from.unwrap_or_default();
-    match to {
-        Some(to) => {
-            crate::run(
+    let head = |to: Option<&str>, from: Option<&str>| {
+        let from = from.unwrap_or_default();
+        match to {
+            Some(to) => crate::run(
                 repo,
                 &["update-ref", "-m", "pocket apply", "HEAD", to, from],
-            )?;
-            crate::run(repo, &["reset", "--quiet", "--mixed"])?;
+            ),
+            None => crate::run(repo, &["update-ref", "-d", "HEAD", from]),
         }
-        None => {
-            crate::run(repo, &["update-ref", "-d", "HEAD", from])?;
-            crate::run(repo, &["read-tree", "--empty"])?;
-        }
+    };
+    head(to, from)?;
+    let index = match to {
+        Some(_) => crate::run(repo, &["reset", "--quiet", "--mixed"]),
+        None => crate::run(repo, &["read-tree", "--empty"]),
+    };
+    if let Err(e) = index {
+        head(from, to)?;
+        return Err(e);
     }
     Ok(())
 }

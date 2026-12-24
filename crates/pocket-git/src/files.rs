@@ -38,6 +38,84 @@ fn like_dot_git(name: &[u8]) -> bool {
     t == ".git" || t == "git~1"
 }
 
+/// What git expects in a repository's folder, besides objects and refs also what it obeys.
+const GIT_DIR: &[&str] = &[
+    "head",
+    "commondir",
+    "objects",
+    "refs",
+    "packed-refs",
+    "config",
+    "config.worktree",
+    "hooks",
+    "info",
+    "worktrees",
+    "modules",
+    "index",
+    "gitdir",
+    "shallow",
+];
+
+/// Which of `changed` would build a git repository out of a folder, without any `.git`. git
+/// takes every folder with `HEAD`, `objects` and `refs` for one and runs commands from its
+/// `config`. `all` are the files the project will have; what is in `folder` counts too, as it
+/// can hold files the project leaves out.
+pub fn git_dir_parts<'a>(
+    changed: impl Iterator<Item = &'a RelPath>,
+    all: impl Iterator<Item = &'a RelPath>,
+    folder: &Path,
+) -> Vec<RelPath> {
+    // Each part of a path with one of the names above: the folder it is in, and the name.
+    type Parts = Vec<(Vec<u8>, String)>;
+    fn parts(p: &RelPath) -> Parts {
+        let mut at = 0;
+        let mut out = vec![];
+        for name in p.0.split(|b| *b == b'/') {
+            let lower = String::from_utf8_lossy(name).to_ascii_lowercase();
+            if GIT_DIR.contains(&lower.as_str()) {
+                out.push((p.0[..at].to_vec(), lower));
+            }
+            at += name.len() + 1;
+        }
+        out
+    }
+    let changed: Vec<(&RelPath, Parts)> = changed
+        .map(|p| (p, parts(p)))
+        .filter(|(_, l)| !l.is_empty())
+        .collect();
+    let mut has: BTreeMap<Vec<u8>, (bool, bool)> = BTreeMap::new();
+    for (dir, _) in changed.iter().flat_map(|(_, l)| l) {
+        has.entry(dir.to_ascii_lowercase()).or_insert_with(|| {
+            let there = std::fs::read_dir(folder.join(OsStr::from_bytes(dir)));
+            let mut found = (false, false);
+            for e in there.into_iter().flatten().flatten() {
+                note(&mut found, &e.file_name().to_string_lossy());
+            }
+            found
+        });
+    }
+    fn note(found: &mut (bool, bool), name: &str) {
+        let is = |n: &str| name.eq_ignore_ascii_case(n);
+        found.0 |= is("head");
+        found.1 |= is("objects") || is("refs") || is("commondir");
+    }
+    if !has.is_empty() {
+        for (dir, name) in all.flat_map(parts) {
+            if let Some(f) = has.get_mut(&dir.to_ascii_lowercase()) {
+                note(f, &name);
+            }
+        }
+    }
+    changed
+        .into_iter()
+        .filter(|(_, l)| {
+            l.iter()
+                .any(|(dir, _)| has.get(&dir.to_ascii_lowercase()) == Some(&(true, true)))
+        })
+        .map(|(p, _)| p.clone())
+        .collect()
+}
+
 fn valid_name(name: &[u8]) -> bool {
     !name.is_empty()
         && name.len() <= 255
@@ -281,6 +359,43 @@ mod tests {
             assert!(RelPath::new(bad.as_bytes()).is_none(), "{bad:?}");
         }
         assert!(RelPath::new(b"caf\xe9.txt").is_some(), "not UTF-8 but fine");
+    }
+
+    #[test]
+    fn a_repository_without_dot_git_is_recognised() {
+        let dir = std::env::temp_dir().join(format!("pocket-parts-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("half/refs")).unwrap();
+        let parts = |new: &[&str], there: &[&str]| -> Vec<String> {
+            let new: Vec<RelPath> = new.iter().map(|s| p(s)).collect();
+            let there: Vec<RelPath> = there.iter().map(|s| p(s)).collect();
+            git_dir_parts(new.iter(), new.iter().chain(&there), &dir)
+                .iter()
+                .map(|p| p.to_string())
+                .collect()
+        };
+        let all = ["d/HEAD", "d/config", "d/objects/x", "d/refs/y"];
+        assert_eq!(parts(&all, &[]), all);
+        assert_eq!(
+            parts(&["HEAD", "commondir", "a"], &[]),
+            ["HEAD", "commondir"]
+        );
+        assert_eq!(parts(&["D/head", "D/Objects/x"], &[]).len(), 2);
+        // Piece by piece, on top of what is in the project or only on the disk.
+        assert_eq!(
+            parts(&["d/config"], &["d/HEAD", "d/objects/x"]),
+            ["d/config"]
+        );
+        assert_eq!(parts(&["half/HEAD"], &[]), ["half/HEAD"]);
+        for fine in [
+            &["HEAD"][..],
+            &["config", "refs/x", "objects/y"],
+            &["a/HEAD", "b/objects/x"],
+            &["d/readme"],
+        ] {
+            assert!(parts(fine, &[]).is_empty(), "{fine:?}");
+        }
+        assert!(parts(&["d/readme"], &["d/HEAD", "d/objects/x"]).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

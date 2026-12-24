@@ -524,8 +524,9 @@ impl Daemon {
             Some(p) => Some(workspace::resolve(p)?),
             None => None,
         };
+        let mut included = vec![];
         if let Some(f) = &folder {
-            crate::project::include(self, &f.path, &req.include, &[])?;
+            included = crate::project::include(self, &f.path, &req.include, &[])?;
             if !req.large {
                 let d = self.clone();
                 let f = f.clone();
@@ -544,6 +545,9 @@ impl Daemon {
             None => None,
         };
         let (saved, saved_memory) = saved.unzip();
+        // Without a folder of its own the VM works in the files the template came with.
+        let project_path =
+            project_path.or_else(|| saved.as_ref().and_then(|t| t.meta.project_path.clone()));
         // Another kernel or pocket version since: start from its files, as a hibernated
         // pocket does.
         let saved_disk = saved
@@ -619,16 +623,22 @@ impl Daemon {
         let snapshot_eligible =
             crate::templates::templates_enabled() && req.share.is_empty() && net_mode != "full";
         let base_key = crate::templates::base_key(self, &layers, shape, account.as_ref());
+        // Between commits there is no state to come back to in a repository without any.
+        let cacheable = repo.as_ref().is_none_or(|r| r.head.is_some());
+        // A template holds the secrets that were included when it was made.
+        let at = [
+            &[project_path.clone().unwrap_or_else(|| "/work".into())][..],
+            &included,
+        ]
+        .concat()
+        .join("\0");
         // A real secret copied in would end up in the snapshot's memory.
         let project_key = req
             .setup
             .as_ref()
             .filter(|_| snapshot_eligible && req.copy_secrets.is_empty())
-            .filter(|_| repo.as_ref().is_some_and(|r| r.head.is_some()))
-            .map(|s| {
-                let at = project_path.as_deref().unwrap_or("/work");
-                crate::templates::project_key(&base_key, s, at)
-            });
+            .filter(|_| cacheable)
+            .map(|s| crate::templates::project_key(&base_key, s, &at));
         let pooled = if snapshot_eligible && req.setup.is_none() && saved.is_none() {
             self.pool.take(&base_key)
         } else {
@@ -715,10 +725,9 @@ impl Daemon {
             let template = req
                 .setup
                 .as_ref()
-                .filter(|_| repo.as_ref().is_some_and(|r| r.head.is_some()))
+                .filter(|_| cacheable)
                 .map(|s| {
-                    let at = project_path.as_deref().unwrap_or("/work");
-                    let key = template_key(&layers.key(), s, rec.info.disk_bytes, at);
+                    let key = template_key(&layers.key(), s, rec.info.disk_bytes, &at);
                     (
                         self.paths.templates().join(format!("project-{key}.raw")),
                         key,
@@ -817,22 +826,23 @@ impl Daemon {
             }
             if let Some(f) = &folder {
                 progress("copying the project");
-                let p = crate::project::open(self, &f.path, f.git.is_some())?;
-                let (_, left) = crate::project::send(p, &live).await?;
+                let notes = crate::project::send(self, &f.path, f.git.is_some(), &live).await?;
                 if repo.as_ref().is_some_and(|r| r.head.is_some()) {
                     workspace::refresh_index(&live).await?;
                 }
-                if let Some(text) = crate::project::left_out(&left) {
-                    progress(&format!("note: {text}"));
+                for n in notes {
+                    progress(&format!("note: {n}"));
                 }
             }
-            if let (false, Some((tpl, key)), Some(setup)) = (from_template, &template, &req.setup) {
+            if let (false, Some(setup)) = (from_template, &req.setup) {
                 progress(&format!("running setup: {}", setup.command));
-                let snapshot = project_key
-                    .as_ref()
-                    .map(|k| (k.as_str(), shape, &layers, preset.as_str()));
-                self.build_template(&live, setup, tpl, key, snapshot)
-                    .await?;
+                run_setup(&live, setup).await?;
+                if let Some((tpl, key)) = &template {
+                    let snapshot = project_key
+                        .as_ref()
+                        .map(|k| (k.as_str(), shape, &layers, preset.as_str()));
+                    self.build_template(&live, tpl, key, snapshot).await?;
+                }
             }
             progress("starting session");
             self.create_session_with(
@@ -1308,48 +1318,10 @@ impl Daemon {
     async fn build_template(
         self: &Arc<Self>,
         live: &Live,
-        setup: &pocket_proto::rpc::Setup,
         tpl: &Path,
         key: &str,
         snapshot: Option<(&str, crate::templates::Shape, &Layers, &str)>,
     ) -> R<()> {
-        let started = std::time::Instant::now();
-        let out = tokio::time::timeout(
-            Duration::from_secs(1800),
-            live.guest.exec(
-                crate::guest::ExecReq {
-                    argv: &["/bin/sh", "-c", &setup.command],
-                    env: vec![],
-                    cwd: &live.dir,
-                    user: live.user.as_deref(),
-                    stdin: None,
-                },
-                1 << 20,
-            ),
-        )
-        .await
-        .map_err(|_| err(ErrorCode::Workspace, "setup ran for more than 30 minutes"))?
-        .map_err(guest_err)?;
-        if !out.ok() {
-            let tail: String = {
-                let t = format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    out.stderr_text()
-                );
-                let lines: Vec<&str> = t.lines().collect();
-                lines[lines.len().saturating_sub(20)..].join("\n")
-            };
-            return Err(err(
-                ErrorCode::Workspace,
-                format!(
-                    "setup `{}` failed ({:?}):\n{tail}",
-                    setup.command, out.status
-                ),
-            )
-            .hint("fix sandbox.setup in pocket.toml; nothing was cached"));
-        }
-        tracing::info!("{}: setup done in {:.1?}", live.name, started.elapsed());
         // Nothing pocket-specific (placeholders, copied agent config) goes into the template.
         // As the user: homes are wherever the host has them.
         for user in [live.user.as_deref(), None] {
@@ -1642,6 +1614,7 @@ impl Daemon {
                 )
             })?;
         self.db(|s| s.delete_pocket(&rec.info.id))?;
+        crate::project::forget(self, &rec);
         self.emit(Event::PocketState {
             name: rec.info.name.clone(),
             from: rec.info.state.clone(),
@@ -1978,6 +1951,47 @@ async fn ensure_terminfo(live: &Live, term: &str, from_client: Option<Vec<u8>>) 
         Ok(_) => tracing::info!("{}: installed the host's terminfo for {term}", live.name),
         Err(e) => tracing::warn!("{}: install terminfo {term}: {e}", live.name),
     }
+}
+
+async fn run_setup(live: &Live, setup: &pocket_proto::rpc::Setup) -> R<()> {
+    let started = std::time::Instant::now();
+    let out = tokio::time::timeout(
+        Duration::from_secs(1800),
+        live.guest.exec(
+            crate::guest::ExecReq {
+                argv: &["/bin/sh", "-c", &setup.command],
+                env: vec![],
+                cwd: &live.dir,
+                user: live.user.as_deref(),
+                stdin: None,
+            },
+            1 << 20,
+        ),
+    )
+    .await
+    .map_err(|_| err(ErrorCode::Workspace, "setup ran for more than 30 minutes"))?
+    .map_err(guest_err)?;
+    if !out.ok() {
+        let tail: String = {
+            let t = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                out.stderr_text()
+            );
+            let lines: Vec<&str> = t.lines().collect();
+            lines[lines.len().saturating_sub(20)..].join("\n")
+        };
+        return Err(err(
+            ErrorCode::Workspace,
+            format!(
+                "setup `{}` failed ({:?}):\n{tail}",
+                setup.command, out.status
+            ),
+        )
+        .hint("fix sandbox.setup in pocket.toml"));
+    }
+    tracing::info!("{}: setup done in {:.1?}", live.name, started.elapsed());
+    Ok(())
 }
 
 /// Environment for every guest process: route HTTP(S) through the in-guest shim.

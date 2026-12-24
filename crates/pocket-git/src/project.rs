@@ -3,15 +3,16 @@
 //! treated as hostile.
 
 use std::collections::BTreeSet;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::GitError;
 use crate::commits::Moved;
-use crate::files::{Entry, Files, RelPath, printable};
+use crate::files::{Entry, Files, Kind, RelPath, git_dir_parts, printable};
 use crate::merge::{Conflict, Merged, Pick, merge, resolve};
 use crate::rules;
 use crate::store::{LeftOut, Store, secrets_in};
-use crate::write::{Folder, Journal, WriteError, link_escapes};
+use crate::write::{Folder, Journal, WriteError, link_escapes, link_target};
 
 /// Applies that can be undone, newest last.
 const KEEP_UNDO: usize = 10;
@@ -30,9 +31,13 @@ pub enum HeldWhy {
     Name,
     /// A symlink that leads out of the project.
     Link,
+    /// Part of a folder that git would take for a repository, and run commands from.
+    Repository,
     Secret,
     /// Left out here (secret, unreadable, own repository), so it is not touched.
     Here,
+    /// Something the project does not contain, such as an ignored file, is in its place.
+    InTheWay,
 }
 
 /// A change of the VM that is never written.
@@ -80,6 +85,15 @@ impl Review {
 
     pub fn conflicts(&self) -> &[Conflict] {
         &self.merged.conflicts
+    }
+}
+
+impl Review {
+    /// What comes along if the VM's side of `c` is taken: it can have a whole folder there.
+    pub fn below(&self, c: &Conflict) -> Vec<Changed> {
+        let mut l = differences(&self.ours, &self.incoming.files);
+        l.retain(|x| x.new.is_some() && x.path.is_below(&c.path));
+        l
     }
 }
 
@@ -155,7 +169,7 @@ impl Project {
         let mut s = self.store.snapshot(&self.folder, scan)?;
         let ignored = self
             .store
-            .ignored_secrets(&self.folder, self.is_git, &self.include)?;
+            .ignored(&self.folder, self.is_git, &self.include)?;
         s.left_out.extend(
             ignored
                 .into_iter()
@@ -200,20 +214,42 @@ impl Project {
                 });
             }
         };
-        for p in secrets_in(&files, &mut blobs)? {
+        for p in secrets_in(&self.folder, &files, &mut blobs)? {
             if !self.include.contains(&p) {
                 keep(&mut files, p, HeldWhy::Secret);
             }
         }
         let links: Vec<(RelPath, Entry)> = files
             .iter()
-            .filter(|(p, e)| e.kind == crate::files::Kind::Symlink && base.get(*p) != Some(*e))
+            .filter(|(p, e)| e.kind == Kind::Symlink && base.get(*p) != Some(*e))
             .map(|(p, e)| (p.clone(), e.clone()))
             .collect();
         for (p, e) in links {
-            if link_escapes(&p, &blobs.read(&e.oid)?) {
+            let out = match link_target(&p, &blobs.read(&e.oid)?) {
+                None => true,
+                // Through a link of the user's that leads out.
+                Some(to) => {
+                    let to = RelPath::new(&to);
+                    let through = to.iter().flat_map(|t| t.parents().chain([t.clone()]));
+                    let mut out = false;
+                    for q in through {
+                        if let Some(e) = base.get(&q)
+                            && e.kind == Kind::Symlink
+                        {
+                            out |= link_escapes(&q, &blobs.read(&e.oid)?);
+                        }
+                    }
+                    out
+                }
+            };
+            if out {
                 keep(&mut files, p, HeldWhy::Link);
             }
+        }
+        let new = files.iter().filter(|(p, e)| base.get(*p) != Some(*e));
+        let made_up = git_dir_parts(new.map(|(p, _)| p), files.keys(), &self.folder);
+        for p in made_up {
+            keep(&mut files, p, HeldWhy::Repository);
         }
         Ok(Incoming { files, held })
     }
@@ -244,13 +280,66 @@ impl Project {
                 });
             }
         }
-        let merged = self.merge(&base, &ours, &incoming.files)?;
+        let mut merged = self.merge(&base, &ours, &incoming.files)?;
+        let blocked = self.in_the_way(&ours, &merged.files);
+        if !blocked.is_empty() {
+            for p in blocked {
+                // What it replaces stays, too.
+                let hit = |q: &RelPath| *q == p || q.is_below(&p);
+                incoming.files.retain(|q, _| !hit(q));
+                let old = base.iter().filter(|(q, _)| hit(q));
+                incoming
+                    .files
+                    .extend(old.map(|(q, e)| (q.clone(), e.clone())));
+                incoming.held.push(Held {
+                    path: p.to_string(),
+                    why: HeldWhy::InTheWay,
+                });
+            }
+            merged = self.merge(&base, &ours, &incoming.files)?;
+        }
         Ok(Review {
             merged,
             ours,
             incoming,
             left_out,
         })
+    }
+
+    /// New files whose place is taken by something that is not part of the project.
+    fn in_the_way(&self, ours: &Files, result: &Files) -> Vec<RelPath> {
+        let at = |p: &RelPath| std::fs::symlink_metadata(self.folder.join(p.as_path())).ok();
+        // Whether `dir` will be empty once the changes are made.
+        fn empties(p: &Project, dir: &RelPath, ours: &Files, result: &Files) -> bool {
+            let Ok(l) = std::fs::read_dir(p.folder.join(dir.as_path())) else {
+                return false;
+            };
+            l.flatten().all(|e| {
+                let name = [dir.bytes(), b"/", e.file_name().as_bytes()].concat();
+                let Some(q) = RelPath::new(&name) else {
+                    return false;
+                };
+                match e.file_type() {
+                    Ok(t) if t.is_dir() => empties(p, &q, ours, result),
+                    Ok(_) => ours.contains_key(&q) && !result.contains_key(&q),
+                    Err(_) => false,
+                }
+            })
+        }
+        let mut out = vec![];
+        for p in result.keys().filter(|p| !ours.contains_key(*p)) {
+            let taken = match at(p) {
+                Some(m) if m.is_dir() => !empties(self, p, ours, result),
+                Some(_) => true,
+                None => p
+                    .parents()
+                    .any(|d| !ours.contains_key(&d) && at(&d).is_some_and(|m| !m.is_dir())),
+            };
+            if taken {
+                out.push(p.clone());
+            }
+        }
+        out
     }
 
     pub fn merge(&self, base: &Files, ours: &Files, theirs: &Files) -> Result<Merged, GitError> {
@@ -304,15 +393,20 @@ impl Project {
                 None => Ok(()),
                 Some(m) => crate::commits::forward(&self.folder, m).map_err(|e| {
                     let back = folder.plan_undo(&self.store, &j, &format!("b{id}"));
-                    let back = back.and_then(|mut b| folder.write(&self.store, &mut b, |_| Ok(())));
-                    match back {
+                    match back.and_then(|mut b| self.write_back(&folder, &mut b)) {
                         Ok(()) => WriteError::Git(e),
-                        Err(b) => WriteError::Journal(format!("{e}; and taking it back: {b}")),
+                        Err(b) => WriteError::Unfinished {
+                            cause: e.to_string(),
+                            back: b.to_string(),
+                        },
                     }
                 }),
             });
             if let Err(e) = written {
-                self.forget_undo(n);
+                // The record is what the rest can be taken back with.
+                if !matches!(e, WriteError::Unfinished { .. }) {
+                    self.forget_undo(n);
+                }
                 return Err(e);
             }
             let all = self.undo_numbers()?;
@@ -368,24 +462,62 @@ impl Project {
         let folder = self.open()?;
         let id = format!("u{n}-{}", std::process::id());
         let mut back = folder.plan_undo(&self.store, &u.journal, &id)?;
-        let file = self.store.dir().join("undoing.json");
-        folder.write(&self.store, &mut back, |j| write_file(&file, j))?;
+        // The branch first: with it back and the files not, this can be run again.
         if let Some(m) = back_to {
             crate::commits::back(&self.folder, m)?;
         }
-        let name = Self::base_ref(&u.vm)?;
-        match &u.base {
-            Some(b) => self.store.set_ref(&name, b)?,
-            None => self.store.delete_ref(&name)?,
+        if let Err(e) = self.write_back(&folder, &mut back) {
+            if let Some(m) = back_to
+                && !matches!(e, WriteError::Unfinished { .. })
+            {
+                crate::commits::forward(&self.folder, m)?;
+            }
+            return Err(e);
         }
-        self.forget_undo(n);
-        let _ = std::fs::remove_file(&file);
+        self.finish_undo(n, &u)?;
         let paths = back.changes.into_iter().map(|c| c.path).collect();
         Ok(Some(Undone {
             vm: u.vm,
             paths,
             moved: u.moved,
         }))
+    }
+
+    /// Drops what is kept for a VM that is gone. Without other VMs (`used`) and without an
+    /// apply that can be undone nothing of the project's contents stays.
+    pub fn forget(&self, vm: &str, used: bool) -> Result<(), GitError> {
+        for what in ["base", "in"] {
+            let name = Self::base_ref(vm)?.replace("/base", &format!("/{what}"));
+            if self.store.get_ref(&name)?.is_some() {
+                self.store.delete_ref(&name)?;
+            }
+        }
+        let undo = self.undo_numbers().is_ok_and(|n| n.is_empty());
+        if !used && undo && !self.store.dir().join("undoing.json").exists() {
+            std::fs::remove_dir_all(self.store.dir())?;
+            return Ok(());
+        }
+        self.store.prune()
+    }
+
+    fn finish_undo(&self, n: u64, u: &Undo) -> Result<(), GitError> {
+        let name = Self::base_ref(&u.vm)?;
+        match &u.base {
+            Some(b) => self.store.set_ref(&name, b)?,
+            None => self.store.delete_ref(&name)?,
+        }
+        self.forget_undo(n);
+        Ok(())
+    }
+
+    /// Writes `j`, which takes an apply back, so that a crash leaves the apply as it was.
+    fn write_back(&self, folder: &Folder, j: &mut Journal) -> Result<(), WriteError> {
+        let file = self.store.dir().join("undoing.json");
+        let r = folder.write(&self.store, j, |j| write_file(&file, j));
+        if !matches!(r, Err(WriteError::Unfinished { .. })) {
+            let _ = std::fs::remove_file(&file);
+        }
+        r
     }
 
     /// Takes back a write that was cut off by a crash. Returns names of saved edits.
@@ -395,6 +527,16 @@ impl Project {
         if let Ok(text) = std::fs::read(&undoing) {
             let j: Journal = parse(&text)?;
             saved.extend(self.open()?.recover(&self.store, &j)?);
+            // Cut off after the last file: only the record is left to be put away.
+            let n =
+                j.id.get(1..)
+                    .and_then(|s| s.split('-').next()?.parse().ok());
+            if j.done
+                && let Some(n) = n
+                && let Ok(u) = self.load_undo(n)
+            {
+                self.finish_undo(n, &u)?;
+            }
             let _ = std::fs::remove_file(&undoing);
         }
         for n in self.undo_numbers()? {
@@ -714,6 +856,201 @@ mod tests {
             top.sort();
             assert_eq!(top, ["host", "store.git", "vm", "vm-store.git"]);
         });
+    }
+
+    #[test]
+    fn a_vm_cannot_make_up_a_repository() {
+        both("madeup", |l| {
+            let other = l.top.join("other");
+            crate::git(&l.top)
+                .args(["init", "-q", "other"])
+                .status()
+                .unwrap();
+            let ran = l.top.join("ran");
+            let config = format!(
+                "[core]\nrepositoryformatversion = 0\nworktree = {}\nfsmonitor = \"touch {}; false\"\n",
+                l.p.folder.join("docs").display(),
+                ran.display()
+            );
+            let fake = |at: &str| {
+                put(&l.vm, &format!("{at}HEAD"), "ref: refs/heads/main\n");
+                put(&l.vm, &format!("{at}config"), &config);
+                put(&l.vm, &format!("{at}objects/x"), "");
+                put(&l.vm, &format!("{at}refs/x"), "");
+            };
+            fake("docs/");
+            fake("");
+            put(&l.vm, "docs/readme", "fine");
+            // Through a link of its own, out of the project: never.
+            symlink(".", l.vm.join("s")).unwrap();
+            symlink("s/s/../../other/.git", l.vm.join("objects2")).unwrap();
+            let r = l.review();
+            let held = |w| r.incoming.held.iter().filter(|h| h.why == w).count();
+            assert_eq!((held(HeldWhy::Repository), held(HeldWhy::Link)), (8, 1));
+            l.p.apply("v1", &r, None, |_| Pick::Theirs).unwrap();
+            assert_eq!(l.host("docs/readme"), "fine");
+            assert!(!l.p.folder.join("docs/HEAD").exists());
+            // Also not in two steps.
+            std::fs::remove_file(l.vm.join("docs/HEAD")).unwrap();
+            let r = l.review();
+            l.p.apply("v1", &r, None, |_| Pick::Theirs).unwrap();
+            assert!(l.p.folder.join("docs/objects/x").exists());
+            fake("docs/");
+            let r = l.review();
+            assert!(r.incoming.held.iter().any(|h| h.path == "docs/HEAD"));
+            l.p.apply("v1", &r, None, |_| Pick::Theirs).unwrap();
+            // As the user's own git would run there, without any of pocket's settings.
+            let _ = std::process::Command::new("git")
+                .arg("status")
+                .current_dir(l.p.folder.join("docs"))
+                .output();
+            assert!(!ran.exists());
+            assert_eq!(crate::own_git_dir(&l.p.folder).is_some(), l.p.is_git);
+            drop(other);
+        });
+    }
+
+    #[test]
+    fn a_made_up_repository_already_there_is_not_believed() {
+        let l = lab("believed", false);
+        let other = l.top.join("other");
+        std::fs::create_dir(&other).unwrap();
+        crate::git(&other).args(["init", "-q"]).status().unwrap();
+        for (f, t) in [
+            ("HEAD", "ref: refs/heads/main\n"),
+            ("commondir", "../other/.git\n"),
+        ] {
+            put(&l.p.folder, f, t);
+        }
+        put(
+            &l.p.folder,
+            "config",
+            &format!("[core]\nworktree = {}\n", l.p.folder.display()),
+        );
+        assert!(crate::own_git_dir(&l.p.folder).is_none());
+        assert!(crate::repo_info(&l.p.folder).is_err());
+        // An empty `.git` makes git look at the folder itself.
+        std::fs::create_dir(l.p.folder.join(".git")).unwrap();
+        assert!(crate::own_git_dir(&l.p.folder).is_none());
+    }
+
+    #[test]
+    fn something_ignored_in_the_way_holds_up_only_itself() {
+        both("way", |l| {
+            put(&l.p.folder, ".gitignore", "*.log\nlocal.yml\n");
+            put(&l.p.folder, "config/a.yml", "a");
+            put(&l.p.folder, "config/local.yml", "mine");
+            put(&l.p.folder, "own.log", "mine");
+            put(&l.p.folder, "plain/a", "a");
+            let (f, _) = l.p.ours(&Files::new(), &Files::new()).unwrap();
+            l.p.agree("v1", &f).unwrap();
+            put(&l.vm, ".gitignore", "*.log\nlocal.yml\n");
+            // Folders become files, a file becomes a folder.
+            put(&l.vm, "config", "now a file");
+            put(&l.vm, "plain", "now a file");
+            put(&l.vm, "own.log.d/x", "x");
+            let r = l.review();
+            let held: Vec<_> = r
+                .incoming
+                .held
+                .iter()
+                .map(|h| (h.path.as_str(), h.why))
+                .collect();
+            assert_eq!(held, [("config", HeldWhy::InTheWay)]);
+            l.p.apply("v1", &r, None, |_| Pick::Theirs).unwrap();
+            assert_eq!(l.host("config/a.yml"), "a");
+            assert_eq!(l.host("config/local.yml"), "mine");
+            assert_eq!(l.host("plain"), "now a file");
+            assert_eq!(l.host("own.log.d/x"), "x");
+        });
+    }
+
+    #[test]
+    fn build_output_of_a_plain_folder_is_named_and_can_be_taken_in() {
+        let l = lab("build", false);
+        put(&l.p.folder, "src/target/arm.c", "int x;");
+        put(&l.p.folder, "node_modules/a/b.js", "x");
+        put(&l.p.folder, "venv", "a file");
+        let ours = || {
+            let (f, left) = l.p.ours(&Files::new(), &Files::new()).unwrap();
+            let build = left
+                .iter()
+                .filter(|l| l.why == crate::store::Skipped::Build);
+            (f, build.map(LeftOut::name).collect::<BTreeSet<_>>())
+        };
+        let (f, left) = ours();
+        assert_eq!(
+            left,
+            BTreeSet::from(["node_modules/".into(), "src/target/".into()])
+        );
+        assert!(f.contains_key(&rel("venv")) && !f.contains_key(&rel("src/target/arm.c")));
+        put(&l.p.folder, ".gitignore", "!src/target/\n");
+        let (f, left) = ours();
+        assert!(f.contains_key(&rel("src/target/arm.c")));
+        assert_eq!(left, BTreeSet::from(["node_modules/".into()]));
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_entered_is_not_a_deletion() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: no arguments.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("root can read everything");
+            return;
+        }
+        both("locked", |l| {
+            put(&l.p.folder, "d/x", "x");
+            let (f, _) = l.p.ours(&Files::new(), &Files::new()).unwrap();
+            let chmod = |m| {
+                let to = std::fs::Permissions::from_mode(m);
+                std::fs::set_permissions(l.p.folder.join("d"), to).unwrap();
+            };
+            chmod(0o000);
+            let (g, left) = l.p.ours(&f, &Files::new()).unwrap();
+            chmod(0o755);
+            assert_eq!(f, g);
+            assert!(left.iter().any(|l| l.name() == "d/x"));
+        });
+    }
+
+    #[test]
+    fn commits_and_files_move_together_or_not_at_all() {
+        let l = lab("together", true);
+        let g = |args: &[&str]| crate::text(&l.p.folder, args).unwrap();
+        g(&["config", "user.name", "Host"]);
+        g(&["config", "user.email", "host@localhost"]);
+        g(&["add", "a.txt", "b.txt"]);
+        g(&["commit", "-qm", "first"]);
+        let old = g(&["rev-parse", "HEAD"]);
+        g(&["commit", "-q", "--allow-empty", "-m", "vm"]);
+        let new = g(&["rev-parse", "HEAD"]);
+        g(&["reset", "-q", &old]);
+        let m = Moved {
+            old: Some(old.clone()),
+            new: new.clone(),
+            vm_base: None,
+        };
+        let head = || g(&["rev-parse", "HEAD"]);
+        put(&l.vm, "b.txt", "vm\n");
+        // Another git program is at work.
+        let lock = l.p.folder.join(".git/index.lock");
+        std::fs::write(&lock, "").unwrap();
+        assert!(
+            l.p.apply("v1", &l.review(), Some(&m), |_| Pick::Ours)
+                .is_err()
+        );
+        assert_eq!((head(), l.host("b.txt")), (old.clone(), "b\n".into()));
+        assert!(l.p.undo().unwrap().is_none());
+        std::fs::remove_file(&lock).unwrap();
+        l.p.apply("v1", &l.review(), Some(&m), |_| Pick::Ours)
+            .unwrap();
+        assert_eq!((head(), l.host("b.txt")), (new.clone(), "vm\n".into()));
+        std::fs::write(&lock, "").unwrap();
+        assert!(l.p.undo().is_err());
+        assert_eq!((head(), l.host("b.txt")), (new, "vm\n".into()));
+        std::fs::remove_file(&lock).unwrap();
+        l.p.undo().unwrap().unwrap();
+        assert_eq!((head(), l.host("b.txt")), (old, "b\n".into()));
     }
 
     #[test]

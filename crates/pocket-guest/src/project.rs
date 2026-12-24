@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 
 use pocket_git::files::Files;
-use pocket_git::store::{Skipped, Store};
+use pocket_git::store::{LeftOut, Skipped, Store};
 use pocket_git::write::{Folder, Journal, WriteError};
 
 const STORE: &str = "/var/lib/pocket/files.git";
@@ -38,7 +38,7 @@ impl Here {
     }
 
     /// The folder as it is, secrets included: the host names the new ones and refuses them.
-    fn now(&self) -> Res<Files> {
+    fn now(&self) -> Res<(Files, Vec<LeftOut>)> {
         let none = BTreeSet::new();
         let known = self.at(BASE)?;
         let scan = |include| self.store.scan(&self.folder, self.git, &known, include);
@@ -52,7 +52,17 @@ impl Here {
         if !secrets.is_empty() {
             s = scan(&secrets)?;
         }
-        Ok(self.store.snapshot(&self.folder, s)?.files)
+        let s = self.store.snapshot(&self.folder, s)?;
+        let (mut files, mut left) = (s.files, s.left_out);
+        // What this user cannot read is unknown, not deleted.
+        for p in left.iter().filter_map(|l| l.path()) {
+            if let Some(e) = known.get(&p) {
+                files.entry(p).or_insert_with(|| e.clone());
+            }
+        }
+        let ignored = self.store.ignored(&self.folder, self.git, &none)?;
+        left.extend(ignored.into_iter().filter(|l| l.why == Skipped::Build));
+        Ok((files, left))
     }
 
     /// Takes back a write that a crash or a stopped VM cut off.
@@ -87,7 +97,7 @@ impl Here {
         let want = self.store.list(to)?.files;
         let first = from == "-";
         let mut have = if first {
-            self.now()?
+            self.now()?.0
         } else {
             self.store.list(from)?.files
         };
@@ -103,18 +113,26 @@ impl Here {
                 known.contains_key(p) || tracked.contains(p) || want.contains_key(p)
             });
             // Secrets that came with the git history stay as committed; the host never
-            // sends its edited copy.
+            // sends its edited copy. Any other is from an earlier VM and has to go.
             let mut blobs = self.store.blobs()?;
-            for p in pocket_git::store::secrets_in(&have, &mut blobs)? {
-                if !want.contains_key(&p) {
+            for p in pocket_git::store::secrets_in(&self.folder, &have, &mut blobs)? {
+                if !want.contains_key(&p) && tracked.contains(&p) {
                     have.remove(&p);
+                }
+            }
+        } else {
+            // Those are not in `from`; one that the user includes now replaces the committed.
+            let start = self.at(START)?;
+            for p in want.keys() {
+                if let Some(e) = start.get(p) {
+                    have.entry(p.clone()).or_insert_with(|| e.clone());
                 }
             }
         }
         let folder = Folder::open(&self.folder)?;
         let plan = folder.plan(&have, &want, "put");
         let done = plan.and_then(|mut j| folder.write(&self.store, &mut j, |j| self.save(j)));
-        if !matches!(done, Err(WriteError::Io { .. } | WriteError::Git(_))) {
+        if !matches!(done, Err(WriteError::Unfinished { .. })) {
             let _ = std::fs::remove_file(self.store.dir().join(WRITING));
         }
         match done {
@@ -129,22 +147,29 @@ impl Here {
         }
         self.store.set_ref(BASE, to)?;
         if first {
-            let all = self.now()?;
-            self.mark(START, &all)?;
+            self.mark(START, &self.now()?.0)?;
         }
         Ok(ExitCode::SUCCESS)
     }
 
     fn get(&self) -> Res<ExitCode> {
-        let mut files = self.now()?;
+        let (mut files, left) = self.now()?;
         let (start, base) = (self.at(START)?, self.at(BASE)?);
         let mut blobs = self.store.blobs()?;
-        for p in pocket_git::store::secrets_in(&files, &mut blobs)? {
+        for p in pocket_git::store::secrets_in(&self.folder, &files, &mut blobs)? {
             if !base.contains_key(&p) && start.get(&p) == files.get(&p) {
                 files.remove(&p);
             }
         }
-        println!("{}", self.mark(OUT, &files)?);
+        self.mark(OUT, &files)?;
+        // For the user to know; the host reads a limited number of lines.
+        for l in &left {
+            match l.why {
+                Skipped::Unreadable => println!("unreadable {}", l.name()),
+                Skipped::Build => println!("build {}", l.name()),
+                _ => {}
+            }
+        }
         Ok(ExitCode::SUCCESS)
     }
 }

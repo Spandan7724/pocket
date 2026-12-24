@@ -56,7 +56,7 @@ enum Cmd {
         repo: Option<PathBuf>,
         /// A secret file of the project (such as .env) its pockets may have, from now on.
         #[arg(long, conflicts_with = "no_repo")]
-        include: Vec<String>,
+        include: Vec<PathBuf>,
         /// Copy the project without asking, even if it is very large.
         #[arg(long, short)]
         yes: bool,
@@ -502,24 +502,26 @@ fn project_folder(pockets: &[PocketInfo]) -> Result<PathBuf> {
         .unwrap_or(cwd))
 }
 
+fn absolute(base: &Path, paths: &[PathBuf]) -> Result<Vec<String>> {
+    let one = |p: &PathBuf| {
+        let full = base.join(p);
+        // The parent only: the file may be a link, or gone.
+        let full = match (full.parent().map(Path::canonicalize), full.file_name()) {
+            (Some(Ok(d)), Some(n)) => d.join(n),
+            _ => full,
+        };
+        let text = full.to_str().map(String::from);
+        text.ok_or_else(|| CliError::usage(format!("{}: not a UTF-8 path", p.display())))
+    };
+    paths.iter().map(one).collect()
+}
+
 fn include(c: &mut Client, paths: Vec<PathBuf>, remove: bool, j: bool) -> Result<u8> {
     let cwd = std::env::current_dir()
         .and_then(|d| d.canonicalize())
         .map_err(|e| CliError::io("current directory", e))?;
     let folder = project_folder(&pockets(c)?)?;
-    let mut names = vec![];
-    for p in &paths {
-        let full = cwd.join(p);
-        // The parent only: the file may be a link, or gone.
-        let full = match (full.parent().map(Path::canonicalize), full.file_name()) {
-            (Some(Ok(d)), Some(n)) => d.join(n),
-            _ => full.clone(),
-        };
-        let rel = full.strip_prefix(&folder).ok().and_then(Path::to_str);
-        names.push(rel.map(String::from).ok_or_else(|| {
-            CliError::usage(format!("{} is not in {}", p.display(), folder.display()))
-        })?);
-    }
+    let names = absolute(&cwd, &paths)?;
     let changed = !names.is_empty();
     let (add, gone) = if remove {
         (vec![], names)
@@ -998,6 +1000,14 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
                     copy_secrets.join(", ")
                 );
             }
+            // From the folder that --repo names, else from where the user is.
+            let base = match &repo {
+                Some(r) => r.canonicalize().unwrap_or_else(|_| r.clone()),
+                None => {
+                    std::env::current_dir().map_err(|e| CliError::io("current directory", e))?
+                }
+            };
+            let include = absolute(&base, &include)?;
             let repo = if no_repo {
                 None
             } else if let Some(r) = repo {
@@ -1058,13 +1068,6 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
                     .ok()
                     .and_then(|t| pocket_proto::rpc::find_terminfo(&t)),
             };
-            if req.net_mode.as_deref() == Some("full") && !j {
-                eprintln!(
-                    "⚠ --net full gives the pocket a real network interface: connections that \
-                     ignore the proxy settings are NOT filtered or logged, and it can reach your \
-                     LAN. Only the host's loopback stays out of reach."
-                );
-            }
             if let Some(repo) = req.repo.clone()
                 && let Some((path, p)) = project::load(&repo)?
             {
@@ -1074,6 +1077,28 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
                     for n in &p.notes {
                         eprintln!("  note: {n}");
                     }
+                }
+            }
+            if [&req.net_mode, &req.net_profile].contains(&&Some("full".to_string())) {
+                if !j {
+                    eprintln!(
+                        "⚠ --net full gives the pocket a real network interface: connections that \
+                         ignore the proxy settings are NOT filtered or logged, and it can reach \
+                         your LAN. Only the host's loopback stays out of reach."
+                    );
+                }
+                // A VM can have written the file.
+                if net.as_deref() != Some("full")
+                    && !confirm("The folder's pocket.toml asks for this. Go on?")
+                {
+                    return Err(CliError::new(
+                        "needs_yes",
+                        2,
+                        "the folder's pocket.toml asks for unfiltered network access",
+                    )
+                    .hint(
+                        "allow it with --net full, or remove `profile = \"full\"` from pocket.toml",
+                    ));
                 }
             }
             let started = std::time::Instant::now();
@@ -1696,13 +1721,12 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
             ..
         } => {
             let p = resolve_pocket(c, &pocket)?;
-            let color = !j && term::is_tty(1) && std::env::var_os("NO_COLOR").is_none();
             let r = c.request_with(
                 Request::Diff {
                     pocket: p,
                     uncommitted,
                     stat,
-                    color,
+                    color: false,
                 },
                 progress_printer(j),
             );
@@ -1715,7 +1739,7 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
             } else if text.is_empty() {
                 println!("no changes");
             } else {
-                print!("{text}");
+                review::print_diff(&text);
             }
             Ok(0)
         }

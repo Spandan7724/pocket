@@ -56,6 +56,9 @@ const HARDEN: &[&str] = &[
     "protocol.allow=never",
     "-c",
     "protocol.file.allow=always",
+    // A folder that merely looks like a repository, such as one a VM made up, is none.
+    "-c",
+    "safe.bareRepository=explicit",
 ];
 
 pub fn git(repo: &Path) -> Command {
@@ -99,8 +102,14 @@ pub struct RepoInfo {
 }
 
 pub fn repo_info(path: &Path) -> Result<RepoInfo, GitError> {
-    let top = text(path, &["rev-parse", "--show-toplevel"]).map_err(|_| GitError::NotARepo {
-        path: path.to_path_buf(),
+    let top = text(path, &["rev-parse", "--show-toplevel"]).map_err(|e| match e {
+        GitError::Failed { msg, .. } if !msg.contains("not a git repository") => GitError::Failed {
+            args: "rev-parse".into(),
+            msg,
+        },
+        _ => GitError::NotARepo {
+            path: path.to_path_buf(),
+        },
     })?;
     let toplevel = PathBuf::from(top);
     let opt = |args: &[&str]| text(&toplevel, args).ok().filter(|s| !s.is_empty());
@@ -130,6 +139,16 @@ pub fn history_bytes(repo: &Path) -> Result<u64, GitError> {
         matches!(k, "size" | "size-pack").then(|| v.parse::<u64>().ok())?
     });
     Ok(kib.sum::<u64>() << 10)
+}
+
+/// The git directory of `folder` itself, `None` if it has no repository of its own. Only what
+/// its `.git` leads to counts: no VM can write that.
+pub fn own_git_dir(folder: &Path) -> Option<PathBuf> {
+    std::fs::symlink_metadata(folder.join(".git")).ok()?;
+    let info = repo_info(folder).ok()?;
+    let dir = git_dir(folder).ok()?;
+    let same = |a: &Path| a.canonicalize().is_ok_and(|a| a == *folder);
+    (same(&info.toplevel) && !same(&dir)).then_some(dir)
 }
 
 /// Absolute git directory of the work tree at `repo` (`upload-pack --strict` needs it).

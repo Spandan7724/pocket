@@ -15,7 +15,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::GitError;
-use crate::files::{Entry, Files, Kind, RelPath, TMP_PREFIX};
+use crate::files::{Entry, Files, Kind, RelPath, TMP_PREFIX, printable};
 use crate::store::{Blobs, Store};
 
 #[derive(Debug, thiserror::Error)]
@@ -36,6 +36,11 @@ pub enum WriteError {
     /// earlier version lies next to it under these names.
     #[error("{cause}; an edit made meanwhile was saved as {}", .saved.join(", "))]
     Saved { cause: String, saved: Vec<String> },
+    /// Neither done nor taken back. The journal must stay, so that [`Folder::recover`] can go on.
+    #[error(
+        "{cause}; taking the changes back stopped too: {back}. The next pocket command for this folder tries again"
+    )]
+    Unfinished { cause: String, back: String },
 }
 
 fn names(l: &[RelPath]) -> String {
@@ -352,23 +357,34 @@ fn unsupported(e: &io::Error) -> bool {
     )
 }
 
-/// A symlink from a VM that would lead out of the project: absolute, or `..` past its root.
+/// A symlink from a VM that could lead out of the project: absolute, `..` past its root, or
+/// `..` after a name. That name can be a link itself, and `..` then starts where it points.
 pub fn link_escapes(path: &RelPath, target: &[u8]) -> bool {
+    link_target(path, target).is_none()
+}
+
+/// Where in the project a link leads, by name; empty for the project folder itself.
+pub fn link_target(path: &RelPath, target: &[u8]) -> Option<Vec<u8>> {
     if target.is_empty() || target.starts_with(b"/") || target.contains(&0) {
-        return true;
+        return None;
     }
-    let mut depth = path.parents().count() as i64;
+    let mut at: Vec<&[u8]> = path.bytes().split(|b| *b == b'/').collect();
+    at.pop();
+    let mut named = false;
     for part in target.split(|b| *b == b'/') {
         match part {
             b"" | b"." => {}
-            b".." => depth -= 1,
-            _ => depth += 1,
-        }
-        if depth < 0 {
-            return true;
+            b".." if named => return None,
+            b".." => {
+                at.pop()?;
+            }
+            _ => {
+                named = true;
+                at.push(part);
+            }
         }
     }
-    false
+    Some(at.join(&b'/'))
 }
 
 /// Where a file taken out of its place waits until the write is complete.
@@ -598,7 +614,21 @@ impl Folder {
             }
             j.done = false;
             // A git process that failed cannot be asked again.
-            let saved = self.roll_back(j, &steps, &mut store.blobs()?)?;
+            let back = store
+                .blobs()
+                .map_err(WriteError::from)
+                .and_then(|mut b| self.roll_back(j, &steps, &mut b));
+            let saved = match back {
+                Ok(s) => s,
+                Err(b) => {
+                    // The last `save` may have said that it was done.
+                    let _ = save(j);
+                    return Err(WriteError::Unfinished {
+                        cause: e.to_string(),
+                        back: b.to_string(),
+                    });
+                }
+            };
             return Err(if saved.is_empty() {
                 e
             } else {
@@ -907,8 +937,17 @@ impl Folder {
                 Step::Replaced(i, k) | Step::Taken(i, k) => {
                     let c = &j.changes[*i];
                     let at = |e| self.io(Some(&c.path), e);
-                    let target = self.spot(&c.path).map_err(at)?;
-                    let kept = self.kept(j, *i, *k).map_err(at)?;
+                    // Gone with the folder it was kept in, or already back.
+                    let Ok(kept) = self.kept(j, *i, *k) else {
+                        continue;
+                    };
+                    if kept.stat().map_err(at)?.is_none() {
+                        continue;
+                    }
+                    let Some(target) = self.spot_again(&c.path) else {
+                        saved.push(self.save(&kept, &c.path).map_err(at)?);
+                        continue;
+                    };
                     if matches!(step, Step::Replaced(..)) {
                         if target.matches(c.new.as_ref(), blobs)? {
                             target.unlink().map_err(at)?;
@@ -945,8 +984,11 @@ impl Folder {
                     }
                 }
                 Step::RemovedDir(d, perm) => {
-                    let r = self.spot(d).and_then(|s| s.mkdir(*perm));
-                    if let Err(e) = r
+                    // Something of the user's is in the way: its files are saved elsewhere.
+                    let Ok(s) = self.spot(d) else {
+                        continue;
+                    };
+                    if let Err(e) = s.mkdir(*perm)
                         && e.kind() != io::ErrorKind::AlreadyExists
                     {
                         return Err(self.io(Some(d), e));
@@ -960,13 +1002,34 @@ impl Folder {
         Ok(saved)
     }
 
+    /// The place of `p`, whose folder may have been removed meanwhile. `None` if something
+    /// else is there now.
+    fn spot_again(&self, p: &RelPath) -> Option<Spot> {
+        if let Ok(s) = self.spot(p) {
+            return Some(s);
+        }
+        let mut dirs: Vec<RelPath> = p.parents().collect();
+        dirs.reverse();
+        for d in dirs {
+            let _ = self.spot(&d).ok()?.mkdir(0o755);
+        }
+        self.spot(p).ok()
+    }
+
+    /// Next to its place, or at the top of the project if its folder is gone.
     fn save(&self, kept: &Spot, p: &RelPath) -> io::Result<String> {
+        let parent = p
+            .parent()
+            .filter(|d| self.spot(d).is_ok_and(|s| s.is_dir()));
         for n in 1..100 {
             let name = [p.name(), format!(".saved-{n}").as_bytes()].concat();
-            let to = self.at(p.parent().as_ref().map_or(&[][..], RelPath::bytes), &name)?;
+            let to = self.at(parent.as_ref().map_or(&[][..], RelPath::bytes), &name)?;
             match place(kept, &to) {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                r => return r.map(|()| format!("{p}.saved-{n}")),
+                r => {
+                    let dir = parent.map_or(String::new(), |d| format!("{d}/"));
+                    return r.map(|()| format!("{dir}{}", printable(&name)));
+                }
             }
         }
         Err(io::ErrorKind::AlreadyExists.into())
@@ -1239,6 +1302,37 @@ mod tests {
         assert!(n > 25, "only {n} steps");
     }
 
+    #[test]
+    fn a_folder_removed_during_a_write_costs_nobody_a_file() {
+        let l = lab("vanish");
+        for f in ["d/a", "d/sub/b", "z"] {
+            l.put(f, f);
+        }
+        let ours = l.ours();
+        let mut t = ours.clone();
+        t.remove(&rel("d/a")).unwrap();
+        t.remove(&rel("d/sub/b")).unwrap();
+        t.insert(rel("z"), l.entry(Kind::File, "new"));
+        let f = Folder::open(&l.folder).unwrap();
+        // Stopped after both files were taken; the user then puts a file where `d` was.
+        let mut j = f.plan(&ours, &t, "t").unwrap();
+        f.crash.set(Some(4));
+        assert!(f.write(&l.store, &mut j, |_| Ok(())).is_err());
+        let _ = std::fs::remove_dir_all(l.folder.join("d"));
+        l.put("d", "mine");
+        let f = Folder::open(&l.folder).unwrap();
+        let mut saved = f.recover(&l.store, &j).unwrap();
+        saved.sort();
+        assert_eq!(saved, ["a.saved-1", "b.saved-1"]);
+        let read = |p: &str| std::fs::read_to_string(l.folder.join(p)).unwrap();
+        assert_eq!(
+            (read("a.saved-1"), read("b.saved-1")),
+            ("d/a".into(), "d/sub/b".into())
+        );
+        assert_eq!((read("d"), read("z")), ("mine".into(), "z".into()));
+        assert_eq!(std::fs::read_dir(&l.folder).unwrap().count(), 4);
+    }
+
     /// The listing parser already refuses these; the writer must not depend on it.
     #[test]
     fn nothing_is_written_through_symlinks_or_outside() {
@@ -1294,7 +1388,9 @@ mod tests {
         for (p, t, out) in [
             ("a", "b", false),
             ("d/a", "../b", false),
-            ("d/a", "../d/./x/../y", false),
+            ("d/e/a", ".././../x", false),
+            // `x` can be a link to anywhere in the project.
+            ("d/a", "../d/./x/../y", true),
             ("a", "../b", true),
             ("d/a", "../../b", true),
             ("a", "/etc/passwd", true),

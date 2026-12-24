@@ -15,6 +15,17 @@ pub enum Secret {
 const PRIVATE_KEY: &[&str] = &["PRIVATE KEY"];
 const NPM_TOKEN: &[&str] = &["_authToken=", "_auth=", "_password="];
 
+/// As [`secret`], for a file of the project in `folder`, which can be a program's own folder
+/// such as `~/.codex`.
+pub fn secret_in(folder: &std::path::Path, path: &RelPath) -> Secret {
+    let full = folder.join(path.as_path());
+    let full = full.to_string_lossy().to_ascii_lowercase();
+    if LOGINS.iter().any(|l| full.ends_with(&format!("/{l}"))) {
+        return Secret::Yes;
+    }
+    secret(path)
+}
+
 /// Decides by the file's name. Certificates and `.npmrc` are often harmless, so their
 /// content counts.
 pub fn secret(path: &RelPath) -> Secret {
@@ -58,7 +69,7 @@ pub fn secret(path: &RelPath) -> Secret {
         "secrets.toml",
     ]
     .contains(&name)
-        || [".aws/credentials", ".docker/config.json", ".kube/config"]
+        || LOGINS
             .iter()
             .any(|e| full == *e || full.ends_with(&format!("/{e}")))
     {
@@ -67,7 +78,26 @@ pub fn secret(path: &RelPath) -> Secret {
     Secret::No
 }
 
-/// Left out of folders without git, where nothing says what is build output.
+/// Logins that programs keep in their own folder, which can be inside a project.
+const LOGINS: &[&str] = &[
+    ".aws/credentials",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+    ".claude/.credentials.json",
+    ".codex/auth.json",
+    ".config/gcloud/application_default_credentials.json",
+    ".config/gh/hosts.yml",
+    ".docker/config.json",
+    ".gem/credentials",
+    ".gemini/oauth_creds.json",
+    ".kube/config",
+    ".local/share/opencode/auth.json",
+    ".mu/auth.json",
+    ".pi/agent/auth.json",
+];
+
+/// Left out of folders without git, where nothing says what is build output. The project's
+/// `.gitignore` has the last word (`!src/target/`).
 pub const BUILD_OUTPUT: &[&str] = &[
     "node_modules",
     ".venv",
@@ -83,16 +113,42 @@ pub const BUILD_OUTPUT: &[&str] = &[
     ".ruff_cache",
 ];
 
+/// Folders whose files [`runs_by_itself`] knows.
+const WATCHED: &[&str] = &[
+    ".vscode",
+    ".idea",
+    ".zed",
+    ".husky",
+    ".githooks",
+    "git-hooks",
+    ".claude",
+    ".codex",
+    ".mu",
+    ".pi",
+    ".opencode",
+    ".cursor",
+    ".gemini",
+    ".github",
+    ".circleci",
+    ".gitea",
+    ".forgejo",
+    ".mise",
+    ".cargo",
+    ".config",
+];
+
 /// Why a changed file deserves a closer look before it is applied: programs on the host run
 /// it without being asked to.
 pub fn runs_by_itself(path: &RelPath, kind: Kind) -> Option<&'static str> {
-    if kind == Kind::Symlink {
-        return None;
-    }
     let full = String::from_utf8_lossy(path.bytes()).to_ascii_lowercase();
     let name = full.rsplit('/').next().unwrap_or(&full);
-    let has =
-        |dir: &str| full.starts_with(&format!("{dir}/")) || full.contains(&format!("/{dir}/"));
+    // A link can stand for a whole folder of such files.
+    if kind == Kind::Symlink && WATCHED.contains(&name) {
+        return Some("programs look for settings and commands in a folder of this name");
+    }
+    let slash = if kind == Kind::Symlink { "/" } else { "" };
+    let below = format!("/{full}{slash}");
+    let has = |dir: &str| below.contains(&format!("/{dir}/"));
     let is = |p: &str| full == p || full.ends_with(&format!("/{p}"));
     if name == ".envrc" {
         return Some("direnv runs it when you enter the folder");
@@ -171,6 +227,9 @@ pub fn runs_by_itself(path: &RelPath, kind: Kind) -> Option<&'static str> {
     {
         return Some("your tools read it on their own and may run commands from it");
     }
+    if name == "pocket.toml" {
+        return Some("new VMs of this folder follow it: their network, setup commands and more");
+    }
     if ["conftest.py", "sitecustomize.py", "build.rs", "setup.py"].contains(&name) {
         return Some("it runs when you build or test");
     }
@@ -198,6 +257,9 @@ mod tests {
             "certs/me.p12",
             "infra/prod.tfvars",
             ".aws/credentials",
+            ".codex/auth.json",
+            "sub/.claude/.credentials.json",
+            ".mu/auth.json",
             "x/.docker/config.json",
             "credentials.json",
         ] {
@@ -226,6 +288,24 @@ mod tests {
 
     #[test]
     fn files_that_run_by_themselves() {
+        let link = |s: &str| runs_by_itself(&p(s), Kind::Symlink).is_some();
+        for yes in [
+            ".husky/pre-commit",
+            ".vscode",
+            "app/.claude",
+            ".github/workflows",
+            ".claude/settings.json",
+            ".envrc",
+        ] {
+            assert!(link(yes), "{yes}");
+        }
+        let codex = std::path::Path::new("/home/me/.codex");
+        assert_eq!(secret_in(codex, &p("auth.json")), Secret::Yes);
+        assert_eq!(
+            secret_in(std::path::Path::new("/w"), &p("auth.json")),
+            Secret::No
+        );
+        assert!(!link("docs/a.md") && !link("vscode"));
         let f = |s: &str| runs_by_itself(&p(s), Kind::File).is_some();
         for yes in [
             ".envrc",

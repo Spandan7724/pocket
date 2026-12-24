@@ -59,6 +59,38 @@ async fn read_msg(r: &mut tokio::net::unix::OwnedReadHalf) -> std::io::Result<Op
     rpc::decode(&buf).map(Some)
 }
 
+/// Texts can quote a VM: file names, commit messages, what its programs said. None of it may
+/// drive the terminal of whoever reads it.
+fn for_terminal(m: DaemonMsg) -> DaemonMsg {
+    let safe = |s: String| pocket_git::files::printable_text(s.as_bytes());
+    match m {
+        DaemonMsg::Response {
+            id,
+            result: Ok(Response::Text { text, url }),
+        } => DaemonMsg::Response {
+            id,
+            result: Ok(Response::Text {
+                text: safe(text),
+                url: url.map(safe),
+            }),
+        },
+        DaemonMsg::Response { id, result: Err(e) } => DaemonMsg::Response {
+            id,
+            result: Err(RpcError {
+                message: safe(e.message),
+                hint: e.hint.map(safe),
+                ..e
+            }),
+        },
+        DaemonMsg::Progress { id, stage, pct } => DaemonMsg::Progress {
+            id,
+            stage: safe(stage),
+            pct,
+        },
+        m => m,
+    }
+}
+
 async fn connection(
     d: Arc<Daemon>,
     s: UnixStream,
@@ -68,7 +100,16 @@ async fn connection(
     let (tx, mut rx) = mpsc::unbounded_channel::<DaemonMsg>();
     let writer = tokio::spawn(async move {
         while let Some(m) = rx.recv().await {
-            let Ok(frame) = rpc::encode(&m) else { continue };
+            let m = for_terminal(m);
+            let frame = rpc::encode(&m).or_else(|e| match &m {
+                // Too large: the client must not wait for ever.
+                DaemonMsg::Response { id, .. } => rpc::encode(&DaemonMsg::Response {
+                    id: *id,
+                    result: Err(err(ErrorCode::Internal, format!("the answer: {e}"))),
+                }),
+                _ => Err(e),
+            });
+            let Ok(frame) = frame else { continue };
             if w.write_all(&frame).await.is_err() {
                 break;
             }

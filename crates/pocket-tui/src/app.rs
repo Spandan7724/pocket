@@ -25,9 +25,21 @@ pub enum Action {
     Stop,
     Start,
     Remove,
-    Apply,
+    /// With the token of the review that was on the screen.
+    Apply(String),
     Pr,
     NewSession,
+}
+
+/// What an apply would do, as shown before it is confirmed.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Shown {
+    pub lines: Vec<String>,
+    /// What stays out, and other things to know.
+    pub notes: Vec<String>,
+    pub token: String,
+    /// Questions that only `pocket apply` can ask.
+    pub conflicts: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -68,7 +80,7 @@ pub enum Update {
     Pockets(Vec<PocketInfo>),
     Sessions(String, Vec<SessionInfo>),
     Diff(String, Result<String, String>),
-    Stat(String, Result<String, String>),
+    Stat(String, Result<Shown, String>),
     Net(String, Result<Vec<NetEntry>, String>),
     Ports(String, Result<Vec<PortInfo>, String>),
     Approvals(Vec<ApprovalInfo>),
@@ -218,7 +230,7 @@ pub struct App {
     pub connected: bool,
     pub loaded: bool,
     pub prefs: NewSpec,
-    pub stat: HashMap<String, Loaded<String>>,
+    pub stat: HashMap<String, Loaded<Shown>>,
     /// Host RAM, for the header.
     pub host_mem: u64,
     /// Last frame's render time.
@@ -802,7 +814,9 @@ impl App {
                 }
             }
             KeyCode::Char('x') => self.confirm_pocket(Action::Remove),
-            KeyCode::Char('a') if self.tab == Tab::Diff => self.confirm_pocket(Action::Apply),
+            KeyCode::Char('a') if self.tab == Tab::Diff => {
+                self.confirm_pocket(Action::Apply(String::new()))
+            }
             KeyCode::Char('P') if self.tab == Tab::Diff => self.confirm_pocket(Action::Pr),
             KeyCode::Char('r') => {
                 if let Some(p) = self.current_pocket().map(|p| p.info.name.clone()) {
@@ -979,7 +993,7 @@ impl App {
                 )],
                 false,
             ),
-            Action::Apply => (
+            Action::Apply(_) => (
                 format!("Apply {name}'s work?"),
                 vec![
                     "Writes these changes into your folder as uncommitted edits.".into(),
@@ -994,7 +1008,7 @@ impl App {
             ),
             _ => return self.on_pocket(a),
         };
-        if p.info.repo_path.is_none() && matches!(a, Action::Apply | Action::Pr) {
+        if p.info.repo_path.is_none() && matches!(a, Action::Apply(_) | Action::Pr) {
             self.set_status(format!("{name} has no repository"), true);
             return vec![];
         }
@@ -1128,7 +1142,7 @@ impl App {
                 key: "a",
                 run: |a| {
                     a.tab = Tab::Diff;
-                    a.confirm_pocket(Action::Apply)
+                    a.confirm_pocket(Action::Apply(String::new()))
                 },
             },
             PaletteItem {
@@ -1231,6 +1245,29 @@ impl App {
                 cmd,
             } => match k.code {
                 KeyCode::Char('y') | KeyCode::Enter => {
+                    let mut cmd = cmd;
+                    if let Cmd::Pocket(n, Action::Apply(token)) = &mut cmd {
+                        // Only what is on the screen can be confirmed.
+                        match self.stat.get(n) {
+                            Some(Loaded::Ready(s)) if s.conflicts > 0 => {
+                                let m = format!(
+                                    "you both changed the same things; choose with `pocket apply {n}`"
+                                );
+                                self.set_status(m, true);
+                                return (vec![], None);
+                            }
+                            Some(Loaded::Ready(s)) => *token = s.token.clone(),
+                            _ => {
+                                self.overlay = Some(Overlay::Confirm {
+                                    title,
+                                    lines,
+                                    stat_for,
+                                    cmd,
+                                });
+                                return (vec![], None);
+                            }
+                        }
+                    }
                     if let Cmd::Pocket(n, a) = &cmd {
                         self.set_status(format!("{} {n}…", verb(a)), false);
                     }
@@ -1351,7 +1388,7 @@ pub fn verb(a: &Action) -> &'static str {
         Action::Stop => "stopping",
         Action::Start => "starting",
         Action::Remove => "removing",
-        Action::Apply => "applying",
+        Action::Apply(_) => "applying",
         Action::Pr => "opening a pull request for",
         Action::NewSession => "opening a shell in",
     }
