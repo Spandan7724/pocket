@@ -882,6 +882,8 @@ pub struct SetupInfo {
     pub languages: Vec<LanguageChoice>,
     pub shells: Vec<ShellChoice>,
     pub logins: Vec<HostLogin>,
+    /// Providers with a credential in pocket's own store, such as `github`.
+    pub stored: Vec<String>,
     pub host_cpus: u16,
     pub host_memory_mib: u64,
 }

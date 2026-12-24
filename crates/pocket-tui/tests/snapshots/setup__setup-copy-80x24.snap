@@ -1,0 +1,28 @@
+---
+source: crates/pocket-tui/tests/setup.rs
+expression: "screen(&f, 80, 24)"
+---
+ pocket setup  change any of it later with `pocket config`
+
+ Agents          [x] mu                                used on this machine
+                 [x] Claude Code                       used on this machine
+                 [ ] Codex
+                 [ ] OpenCode
+                 [x] Pi                                used on this machine
+
+ Log╭ Copy the amazon-bedrock login of Pi into VMs? ───────────────────────╮…
+    │This login cannot stay outside: it would be copied into every new VM. │
+    │Anything that runs in the VM can read it, send it elsewhere and use it│
+    │later, and pocket cannot take it back.                                │
+    │                                                                      │
+ Git│y copy it   any other key keep it out                                 │
+    │                                                                      │
+    ╰──────────────────────────────────────────────────────────────────────╯
+
+ Shell           Shell   ‹ fish ›                                             ↓
+╭──────────────────────────────────────────────────────────────────────────────╮
+│Why it cannot stay outside: its key signs requests, so it has to be in the VM.│
+│This login cannot stay outside: it would be copied into every new VM. Anything│
+│that runs in the VM can read it, send it elsewhere and use it later, and      │
+╰──────────────────────────────────────────────────────────────────────────────╯
+ ↑↓ move  space choose  ←→ change  enter save and install  esc cancel

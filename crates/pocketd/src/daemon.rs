@@ -1625,7 +1625,7 @@ impl Daemon {
         Ok(rec)
     }
 
-    pub fn resize(
+    pub async fn resize(
         &self,
         name: &str,
         cpus: Option<u8>,
@@ -1633,6 +1633,8 @@ impl Daemon {
         reset: bool,
     ) -> R<PocketInfo> {
         crate::setup::check_size(cpus, memory_mib)?;
+        let lock = self.op_lock(&self.find(name)?.info.id);
+        let _g = lock.lock().await;
         let rec = self.find(name)?;
         let mut meta = Self::meta(&rec);
         if reset {

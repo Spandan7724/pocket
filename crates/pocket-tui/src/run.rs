@@ -25,10 +25,10 @@ pub trait Source {
 
 /// Puts the terminal back however `run` ends (return, error or panic), before anything
 /// else — an attach — writes to it.
-struct Guard;
+pub(crate) struct Guard;
 
 impl Guard {
-    fn enter() -> io::Result<Guard> {
+    pub(crate) fn enter() -> io::Result<Guard> {
         enable_raw_mode()?;
         let g = Guard;
         execute!(

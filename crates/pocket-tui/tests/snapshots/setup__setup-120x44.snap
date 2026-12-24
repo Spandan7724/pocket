@@ -1,0 +1,48 @@
+---
+source: crates/pocket-tui/tests/setup.rs
+expression: "screen(&f, 120, 44)"
+---
+ pocket setup  change any of it later with `pocket config`
+
+ Agents        ▸ [x] mu                                used on this machine
+                 [x] Claude Code                       used on this machine
+                 [ ] Codex
+                 [ ] OpenCode
+                 [x] Pi                                used on this machine
+
+ Logins          [x] mu                                ChatGPT login, anthropic API key
+                 [x] Pi                                anthropic API key
+                 [ ] Give Claude Code a token          asked for next
+                 [ ] Copy amazon-bedrock for Pi        ⚠ readable in the VM
+
+ Git             [ ] GitHub as you                     push, pull requests
+                 Name    Sam Doe
+                 Email   sam@example.com
+
+ Shell           Shell   ‹ fish ›
+                 [x] Copy its settings                 2 files, 1 line with keys left out
+
+ Languages       [ ] Go
+                 [ ] Rust
+
+ Size of a VM    CPUs    ‹ 4 ›                         of 32
+                 Memory  ‹ 7 GB ›                      of 30 GB, used as needed
+                 Disk    ‹ 50 GB ›                     used as needed
+
+ Local models    [ ] Open a port of this machine
+
+
+
+
+
+
+
+
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│Installed once and shared by all VMs. Each VM can update its own. Others can be installed inside a VM as usual.       │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ ↑↓ move  space choose  ←→ change  enter save and install  esc cancel

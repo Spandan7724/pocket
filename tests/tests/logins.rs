@@ -530,6 +530,15 @@ fn api_keys_work_and_stay_outside() {
     assert_eq!(failed(&env, &p, vm, &["mu"]), "");
     assert_eq!(p.wrong(), Vec::<String>::new());
 
+    // Switched off, a login is out of reach at once, also for the VM that runs already.
+    env.ok(&["config", "--logins", "codex,opencode,pi"]);
+    let before = p.state.lock().unwrap().asked.len();
+    assert_ne!(failed(&env, &p, vm, &["mu"]), "");
+    assert_eq!(p.state.lock().unwrap().asked.len(), before);
+    assert_eq!(failed(&env, &p, vm, &["pi"]), "");
+    env.ok(&["config", "--logins", "mu,codex,opencode,pi"]);
+    assert_eq!(failed(&env, &p, vm, &["mu"]), "");
+
     let real: Vec<String> = keys.values().cloned().chain([claude, fresh]).collect();
     search(&env, vm, &real, "control-value-1234567890-abcdefghijklmn");
 }

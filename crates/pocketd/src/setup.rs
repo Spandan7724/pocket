@@ -163,6 +163,11 @@ pub fn info(d: &Daemon) -> R<SetupInfo> {
             .collect(),
         shells,
         logins,
+        stored: d
+            .db(|s| s.secrets())?
+            .into_iter()
+            .map(|r| r.provider)
+            .collect(),
         host_cpus: cpus,
         host_memory_mib: memory,
     })

@@ -26,11 +26,18 @@ fn file(a: Agent) -> Option<&'static str> {
     }
 }
 
-/// The logins of `found` this VM was not given yet, with their entries.
-pub fn new_ones(agent: Agent, found: &Found, copy: &[String], have: &[Given]) -> Vec<(Given, Add)> {
+/// The logins of `found` this VM was not given yet, with their entries. Without `stand_ins`
+/// only the copies the user agreed to.
+pub fn new_ones(
+    agent: Agent,
+    found: &Found,
+    stand_ins: bool,
+    copy: &[String],
+    have: &[Given],
+) -> Vec<(Given, Add)> {
     let mut out = vec![];
     let earlier = |id: &str| have.iter().find(|g| g.agent == agent && g.id == id);
-    for l in &found.logins {
+    for l in found.logins.iter().filter(|_| stand_ins) {
         let account = matches!(l.secret, Secret::Account(_));
         let old = earlier(&l.id);
         if old.is_some_and(|g| !g.copied && g.access.is_some() == account) {
@@ -89,12 +96,17 @@ pub async fn deliver(
     let choice = crate::config::login_choice().map_err(|e| err(ErrorCode::BadRequest, e))?;
     let user = meta.user.clone();
     let user = user.as_deref();
-    for agent in choice.agents {
+    for agent in super::AGENTS {
+        let stand_ins = choice.agents.contains(&agent);
+        let copies = |c: &String| c.split('/').next() == Some(agent.name());
+        if !stand_ins && !choice.copy.iter().any(copies) {
+            continue;
+        }
         let logins = d.logins.clone();
         let found = tokio::task::spawn_blocking(move || logins.of(agent))
             .await
             .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
-        let new = new_ones(agent, &found, &choice.copy, &meta.logins);
+        let new = new_ones(agent, &found, stand_ins, &choice.copy, &meta.logins);
         let copied = |id: &str| new.iter().any(|(g, _)| g.copied && g.id == id);
         for r in found.refused.iter().filter(|r| !copied(&r.id)) {
             tracing::info!(

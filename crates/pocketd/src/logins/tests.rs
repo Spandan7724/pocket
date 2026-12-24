@@ -508,7 +508,7 @@ fn a_vm_gets_working_files_without_real_values() {
     let mut all = vec![];
     for a in AGENTS {
         let found = l.of(a);
-        let new = deliver::new_ones(a, &found, &[], &[]);
+        let new = deliver::new_ones(a, &found, true, &[], &[]);
         assert_eq!(new.len(), found.logins.len());
         let (given, adds): (Vec<_>, Vec<_>) = new.into_iter().unzip();
         let text = match a {
@@ -541,7 +541,7 @@ fn a_vm_gets_working_files_without_real_values() {
             }
         }
         // Nothing more to give at the next start.
-        assert!(deliver::new_ones(a, &found, &[], &given).is_empty());
+        assert!(deliver::new_ones(a, &found, true, &[], &given).is_empty());
         all.extend(given);
     }
     let mut tokens: Vec<_> = all.iter().map(|g| &g.stand_in).collect();
@@ -561,7 +561,7 @@ fn what_happened_inside_stays() {
         )
     };
     auth(json!({"groq": {"type": "apiKey", "apiKey": "gsk_12345678"}}));
-    let first = deliver::new_ones(Agent::Mu, &l.of(Agent::Mu), &[], &[]);
+    let first = deliver::new_ones(Agent::Mu, &l.of(Agent::Mu), true, &[], &[]);
     let (given, adds): (Vec<_>, Vec<_>) = first.into_iter().unzip();
     let inside = merge(Agent::Mu, None, &adds, Some("groq")).unwrap();
     assert!(inside.contains("\"activeProvider\": \"groq\""));
@@ -570,7 +570,7 @@ fn what_happened_inside_stays() {
     auth(json!({"groq": {"type": "apiKey", "apiKey": "gsk_12345678"},
                 "xai": {"type": "apiKey", "apiKey": "xai-12345678"},
                 "mistral": {"type": "apiKey", "apiKey": "mis-12345678"}}));
-    let next = deliver::new_ones(Agent::Mu, &l.of(Agent::Mu), &[], &given);
+    let next = deliver::new_ones(Agent::Mu, &l.of(Agent::Mu), true, &[], &given);
     let adds: Vec<_> = next.into_iter().map(|(_, a)| a).collect();
     let own = r#"{"version":1,"providers":{"xai":{"type":"apiKey","apiKey":"my own"}}}"#;
     let v: Value =
@@ -592,7 +592,7 @@ fn what_happened_inside_stays() {
         serde_json::from_value(json!({"token": "t", "id_token": null, "old": [], "of": ""}))
             .unwrap(),
     );
-    let next = deliver::new_ones(Agent::Mu, &l.of(Agent::Mu), &[], &[changed]);
+    let next = deliver::new_ones(Agent::Mu, &l.of(Agent::Mu), true, &[], &[changed]);
     let adds: Vec<_> = next.into_iter().map(|(_, a)| a).collect();
     assert!(merge(Agent::Mu, Some(&inside), &adds, None).is_some());
     let own = r#"{"version":1,"providers":{"groq":{"type":"apiKey","apiKey":"my own"}}}"#;
@@ -611,11 +611,26 @@ fn copies_only_what_the_user_agreed_to() {
         .to_string(),
     );
     let found = l.of(Agent::Mu);
-    assert!(deliver::new_ones(Agent::Mu, &found, &[], &[]).is_empty());
-    assert!(deliver::new_ones(Agent::Mu, &found, &["pi/amazon-bedrock".into()], &[]).is_empty());
-    let new = deliver::new_ones(Agent::Mu, &found, &["mu/amazon-bedrock".into()], &[]);
+    assert!(deliver::new_ones(Agent::Mu, &found, true, &[], &[]).is_empty());
+    assert!(
+        deliver::new_ones(Agent::Mu, &found, true, &["pi/amazon-bedrock".into()], &[]).is_empty()
+    );
+    let new = deliver::new_ones(Agent::Mu, &found, true, &["mu/amazon-bedrock".into()], &[]);
     assert_eq!(new.len(), 1);
     assert!(new[0].0.copied && new[0].1.value["apiKey"] == "bedrock-key-123");
+    // An agent with nothing but such a login: no other login of it comes along.
+    h.put(
+        ".mu/auth.json",
+        &json!({"version": 1, "providers": {
+        "amazon-bedrock": {"type": "apiKey", "apiKey": "bedrock-key-123"},
+        "anthropic": {"type": "apiKey", "apiKey": "sk-ant-api03-other"}}})
+        .to_string(),
+    );
+    let l = Logins::at(&h.0);
+    let copy = ["mu/amazon-bedrock".to_string()];
+    let new = deliver::new_ones(Agent::Mu, &l.of(Agent::Mu), false, &copy, &[]);
+    assert_eq!(new.len(), 1);
+    assert!(new[0].0.copied && new[0].1.id == "amazon-bedrock");
 }
 
 #[test]
@@ -629,7 +644,7 @@ fn opencode_rows_cannot_break_out_of_the_sql() {
         json!({"type": "key", "key": "sk-12345678"}),
     )]);
     let found = l.of(Agent::OpenCode);
-    let mut new = deliver::new_ones(Agent::OpenCode, &found, &[], &[]);
+    let mut new = deliver::new_ones(Agent::OpenCode, &found, true, &[], &[]);
     let evil = "x'); DROP TABLE credential; --\n.shell touch /tmp/no";
     let row = new[0].1.row.as_mut().unwrap();
     row.label = evil.into();
@@ -678,7 +693,7 @@ async fn a_login_goes_to_its_own_provider_and_nowhere_else() {
                 "expiresAt": 5, "accountId": "acc-now"}}})
         .to_string(),
     );
-    let given: Vec<Given> = deliver::new_ones(Agent::Mu, &l.of(Agent::Mu), &[], &[])
+    let given: Vec<Given> = deliver::new_ones(Agent::Mu, &l.of(Agent::Mu), true, &[], &[])
         .into_iter()
         .map(|(g, _)| g)
         .collect();
