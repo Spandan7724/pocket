@@ -8,18 +8,18 @@
   "image": "sha256:c5ca053cfe1d85c5b96dff8b9bc57045f7f184a30ffb6b65776409ca90388677",
   "metrics": {
     "attach_rtt_added_us": {
-      "max": 716.0,
-      "min": 30.57,
+      "max": 763.48,
+      "min": 32.55,
       "n": 1000,
-      "p50": 37.78,
-      "p95": 57.58
+      "p50": 42.22,
+      "p95": 65.28
     },
     "attach_rtt_us": {
-      "max": 723.8,
-      "min": 38.37,
+      "max": 768.7,
+      "min": 37.77,
       "n": 1000,
-      "p50": 45.58,
-      "p95": 65.38
+      "p50": 47.43,
+      "p95": 70.49
     },
     "cold_boot_ms": {
       "max": 104.63,
@@ -96,5 +96,5 @@
     "size_mib": 516
   },
   "version": 1,
-  "baseline_note": "per metric, the highest p50 of three `pocket bench --preset test --runs 20 --density 0 --mem 512M` runs (debug build, tmpfs, dev box)"
+  "baseline_note": "per metric, the highest p50 of seven `pocket bench --preset test --runs 20 --density 0 --mem 512M` runs (debug build, tmpfs, dev box)"
 }
