@@ -26,10 +26,10 @@ struct Test {
     id: String,
 }
 
-/// Eight at a time took 11 GB, in VMs and in a tmpfs `/tmp`. Free memory counts, not all of it:
-/// a developer's machine has more to do.
+/// Four at a time on 4 CPUs beat two (132 s against 193 s). Eight took 11 GB, in VMs and in a
+/// tmpfs `/tmp`. Free memory counts, not all of it: a developer's machine has more to do.
 fn default_jobs(cpus: usize, free_gib: usize) -> usize {
-    (cpus / 4).min(free_gib / 2).clamp(2, 8)
+    cpus.min(free_gib / 2).clamp(2, 8)
 }
 
 fn jobs() -> Result<usize> {
@@ -176,7 +176,8 @@ mod tests {
     fn as_many_at_a_time_as_the_machine_takes() {
         assert_eq!(default_jobs(32, 18), 8);
         assert_eq!(default_jobs(32, 12), 6);
-        assert_eq!(default_jobs(4, 14), 2);
+        assert_eq!(default_jobs(4, 14), 4);
+        assert_eq!(default_jobs(4, 5), 2);
         assert_eq!(default_jobs(2, 1), 2);
         assert_eq!(default_jobs(128, 512), 8);
     }
