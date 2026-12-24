@@ -98,7 +98,7 @@ fn inner() -> Result {
         .args(["test", "--package", "pocket-tests", "--locked"]))?;
     bench_gate()?;
     actionlint()?;
-    fuzz_smoke(15)?;
+    fuzz_smoke(30)?;
     Ok(())
 }
 
@@ -530,18 +530,39 @@ pub fn fuzz_smoke(secs: u32) -> Result {
             .current_dir(&fuzz_dir)
             .args(["+nightly", "fuzz", "list"]),
     )?;
-    for t in targets.lines().filter(|l| !l.trim().is_empty()) {
-        run(Command::new("cargo")
-            .current_dir(&fuzz_dir)
+    let fuzz = |args: &[&str]| {
+        let mut c = Command::new("cargo");
+        c.current_dir(&fuzz_dir)
             .env_remove("RUSTUP_TOOLCHAIN")
-            .args([
-                "+nightly",
-                "fuzz",
-                "run",
-                t,
-                "--",
-                &format!("-max_total_time={secs}"),
-            ]))?;
+            .args(["+nightly", "fuzz"])
+            .args(args);
+        c
+    };
+    run(&mut fuzz(&["build"]))?;
+    let limit = format!("-max_total_time={secs}");
+    let targets: Vec<&str> = targets.lines().filter(|l| !l.trim().is_empty()).collect();
+    let results = std::thread::scope(|s| {
+        let all: Vec<_> = targets
+            .iter()
+            .map(|t| s.spawn(|| fuzz(&["run", t, "--", &limit]).output()))
+            .collect();
+        all.into_iter()
+            .map(|h| h.join().expect("fuzz thread"))
+            .collect::<Vec<_>>()
+    });
+    let mut failed = vec![];
+    for (t, r) in targets.iter().zip(results) {
+        let o = r.map_err(|e| format!("cargo fuzz run {t}: {e}"))?;
+        let said = String::from_utf8_lossy(&o.stderr);
+        if o.status.success() {
+            eprintln!("{t}: {}", said.lines().last().unwrap_or("done"));
+        } else {
+            eprintln!("{said}");
+            failed.push(*t);
+        }
+    }
+    if !failed.is_empty() {
+        bail!("fuzzing found a problem in: {}", failed.join(", "));
     }
     Ok(())
 }
