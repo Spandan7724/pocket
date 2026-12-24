@@ -622,7 +622,7 @@ fn setup_builds_a_project_template() {
     let t1 = std::time::Instant::now();
     assert!(new(&a1).contains("running setup"));
     let first = t1.elapsed();
-    let stamp = sh(&a1, "cat /work/.setup-stamp");
+    let stamp = sh(&a1, "cat .setup-stamp");
     let t2 = std::time::Instant::now();
     let out = new(&a2);
     eprintln!(
@@ -634,18 +634,15 @@ fn setup_builds_a_project_template() {
         "{out}"
     );
     assert_eq!(
-        sh(&a2, "cat /work/.setup-stamp"),
+        sh(&a2, "cat .setup-stamp"),
         stamp,
         "setup output came from the template"
     );
-    assert_eq!(
-        sh(&a2, "git -C /work branch --show-current"),
-        format!("pocket/{a2}")
-    );
+    assert_eq!(sh(&a2, "git branch --show-current"), format!("pocket/{a2}"));
     assert_eq!(
         sh(
             &a2,
-            "git -C /work branch --format='%(refname:short)' | grep '^pocket/'"
+            "git branch --format='%(refname:short)' | grep '^pocket/'"
         ),
         format!("pocket/{a2}")
     );
@@ -656,14 +653,17 @@ fn setup_builds_a_project_template() {
         .output()
         .unwrap();
     assert_eq!(
-        sh(&a2, "git -C /work rev-parse HEAD"),
+        sh(&a2, "git rev-parse HEAD"),
         String::from_utf8_lossy(&head.stdout).trim()
     );
-    // An uncommitted edit doesn't reach the pocket, so the template still applies…
+    // An edit reaches the pocket, committed or not, so setup runs again for it…
     std::fs::write(repo.join("deps.txt"), "left-pad 2\n").unwrap();
     let a4 = format!("s4-{p}");
-    assert!(!new(&a4).contains("running setup"));
-    // …a committed change to an input means a new template.
+    assert!(new(&a4).contains("running setup"));
+    assert_eq!(sh(&a4, "cat .setup-deps"), "left-pad 2");
+    let stamp2 = sh(&a4, "cat .setup-stamp");
+    assert_ne!(stamp2, stamp);
+    // …once: committing the same content changes nothing.
     git(
         &repo,
         &[
@@ -676,7 +676,7 @@ fn setup_builds_a_project_template() {
             "deps",
         ],
     );
-    assert!(new(&a3).contains("running setup"));
-    assert_eq!(sh(&a3, "cat /work/.setup-deps"), "left-pad 2");
-    assert_ne!(sh(&a3, "cat /work/.setup-stamp"), stamp);
+    assert!(!new(&a3).contains("running setup"));
+    assert_eq!(sh(&a3, "cat .setup-deps"), "left-pad 2");
+    assert_eq!(sh(&a3, "cat .setup-stamp"), stamp2);
 }

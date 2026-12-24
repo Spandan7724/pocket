@@ -12,4 +12,6 @@ workspace = true
 
 [dependencies]
 libc = "0.2"
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+pocket-git = { path = "../pocket-git", default-features = false }
 pocket-proto = { path = "../pocket-proto" }

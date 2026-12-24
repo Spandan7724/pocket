@@ -32,7 +32,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("pocket-git", &["pocket-proto"]),
     ("pocket-store", &["pocket-proto"]),
     ("pocket-init", &["pocket-proto"]),
-    ("pocket-guest", &["pocket-proto"]),
+    ("pocket-guest", &["pocket-git", "pocket-proto"]),
     (
         "pocket-tests",
         &["pocket-proto", "pocket-vmm", "pocket-image"],

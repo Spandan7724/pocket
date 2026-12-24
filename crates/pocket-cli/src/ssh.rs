@@ -195,9 +195,30 @@ fn write_config(
     Ok((conf, added))
 }
 
+fn project_dir(c: &mut Client, pocket: &str) -> Result<String> {
+    let Response::Pockets(list) = c.request(Request::List)? else {
+        return Ok("/work".into());
+    };
+    Ok(list
+        .into_iter()
+        .find(|p| p.name == pocket)
+        .map_or_else(|| "/work".into(), |p| p.dir))
+}
+
+fn url_path(p: &str) -> String {
+    p.bytes()
+        .map(|b| match b {
+            b'/' | b'-' | b'.' | b'_' | b'~' => (b as char).to_string(),
+            b if b.is_ascii_alphanumeric() => (b as char).to_string(),
+            b => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
 pub fn code(c: &mut Client, pocket: &str, editor: Option<&str>, print: bool) -> Result<u8> {
     let (_, user, host_key, k) = prepare(c, pocket)?;
     let kh = pin(pocket, &host_key)?;
+    let dir = &project_dir(c, pocket)?;
     let (conf, added) = write_config(pocket, &user, &k, &kh)?;
     if added {
         eprintln!("· added `Include pocket/config` to ~/.ssh/config (entries for pocket hosts)");
@@ -217,9 +238,9 @@ pub fn code(c: &mut Client, pocket: &str, editor: Option<&str>, print: bool) -> 
     let a = alias(pocket);
     let args: Vec<String> = match editor.as_str() {
         "code" | "cursor" | "codium" => {
-            vec!["--remote".into(), format!("ssh-remote+{a}"), "/work".into()]
+            vec!["--remote".into(), format!("ssh-remote+{a}"), dir.clone()]
         }
-        "zed" => vec![format!("ssh://{user}@{a}/work")],
+        "zed" => vec![format!("ssh://{user}@{a}{}", url_path(dir))],
         other => {
             return Err(CliError::usage(format!("unknown editor {other:?}"))
                 .hint("use --editor code, cursor or zed (or `pocket ssh` for anything else)"));
@@ -233,6 +254,6 @@ pub fn code(c: &mut Client, pocket: &str, editor: Option<&str>, print: bool) -> 
     Command::new(&editor).args(&args).spawn().map_err(|e| {
         CliError::io(&format!("start {editor}"), e).hint("install it or pass --editor")
     })?;
-    eprintln!("opened {editor} on {a}:/work");
+    eprintln!("opened {editor} on {a}:{dir}");
     Ok(0)
 }

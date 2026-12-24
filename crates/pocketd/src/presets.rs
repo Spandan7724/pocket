@@ -483,6 +483,7 @@ async fn build(
             image_digest: recipe.layers.base.digest.clone(),
             tools_digest: None,
             repo_path: None,
+            dir: "/work".into(),
             base_ref: None,
             branch: None,
             vcpus: 4,

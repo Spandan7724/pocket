@@ -55,9 +55,6 @@ enum Cmd {
         repo: Option<PathBuf>,
         #[arg(long)]
         no_repo: bool,
-        /// Copy uncommitted changes (tracked edits and untracked files) into the pocket.
-        #[arg(long)]
-        carry: bool,
         #[arg(long)]
         cpus: Option<u8>,
         /// Guest memory, e.g. 4G or 2048M.
@@ -500,7 +497,6 @@ fn default_new(name: Option<String>, preset: Option<String>, repo: Option<PathBu
         name,
         preset,
         repo,
-        carry_changes: false,
         cpus: None,
         memory_mib: None,
         disk_mib: None,
@@ -800,7 +796,6 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
             preset,
             repo,
             no_repo,
-            carry,
             cpus,
             mem,
             disk,
@@ -883,7 +878,6 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
                 name,
                 preset,
                 repo,
-                carry_changes: carry,
                 cpus,
                 memory_mib: mem
                     .as_deref()

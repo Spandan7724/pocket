@@ -79,7 +79,7 @@ fn host_repo(root: &Path) -> std::path::PathBuf {
 }
 
 #[test]
-fn clone_in_branch_remotes_carry_and_host_untouched() {
+fn clone_in_branch_remotes_edits_and_host_untouched() {
     let Some(a) = kvm_or_skip() else { return };
     let env = Env::new("ws", a.system.parent().unwrap());
     let repo = host_repo(&env.root);
@@ -89,7 +89,7 @@ fn clone_in_branch_remotes_carry_and_host_untouched() {
 
     let mut c = env.cmd("pocket");
     c.current_dir(&repo)
-        .args(["new", &name, "--preset", "base", "--carry", "--detach"]);
+        .args(["new", &name, "--preset", "base", "--detach"]);
     let o = c.output().unwrap();
     eprintln!(
         "{}{}",
@@ -100,39 +100,34 @@ fn clone_in_branch_remotes_carry_and_host_untouched() {
 
     let sh = |script: &str| env.ok(&["exec", &name, "--", "sh", "-c", script]);
     assert_eq!(
-        sh("git -C /work branch --show-current").trim(),
+        sh("git branch --show-current").trim(),
         format!("pocket/{name}")
     );
-    assert_eq!(sh("git -C /work rev-parse HEAD").trim(), head);
-    let status = sh("git -C /work status --porcelain");
+    assert_eq!(sh("git rev-parse HEAD").trim(), head);
+    let status = sh("git status --porcelain");
     assert_eq!(status, " M README.md\n?? notes.txt\n", "carried changes");
-    assert_eq!(sh("cat /work/notes.txt"), "untracked\n");
-    let remotes = sh("git -C /work remote -v");
+    assert_eq!(sh("cat notes.txt"), "untracked\n");
+    let remotes = sh("git remote -v");
     assert!(
         remotes.contains("origin\thttps://github.com/example/webapp.git (fetch)"),
         "{remotes}"
     );
     assert!(remotes.contains("host\tpocket://host (fetch)"), "{remotes}");
-    assert_eq!(sh("git -C /work log --format=%s").trim(), "second\ninitial");
+    assert_eq!(sh("git log --format=%s").trim(), "second\ninitial");
+    assert_eq!(sh("git config user.email").trim(), "host@example.com");
     assert_eq!(
-        sh("git -C /work config user.email").trim(),
-        "host@example.com"
-    );
-    assert_eq!(
-        sh("stat -c %U /work/README.md").trim(),
+        sh("stat -c %U README.md").trim(),
         pocket_tests::cli::host_user()
     );
 
     // The guest can fetch from the host again, but never push to it.
     git(&repo, &["branch", "feature"]);
-    sh("git -C /work fetch -q host && git -C /work branch -r | grep -q host/feature");
+    sh("git fetch -q host && git branch -r | grep -q host/feature");
     let o = env.pocket(&[
         "exec",
         &name,
         "--",
         "git",
-        "-C",
-        "/work",
         "push",
         "host",
         "HEAD:refs/heads/evil",
@@ -143,7 +138,7 @@ fn clone_in_branch_remotes_carry_and_host_untouched() {
 
     // The guest owns its repo, hooks included; none of it reaches the host.
     sh(
-        "printf '#!/bin/sh\\ntouch /tmp/x\\n' > /work/.git/hooks/pre-commit; chmod +x /work/.git/hooks/pre-commit; git -C /work config core.fsmonitor 'touch /tmp/pwned'",
+        "printf '#!/bin/sh\\ntouch /tmp/x\\n' > .git/hooks/pre-commit; chmod +x .git/hooks/pre-commit; git config core.fsmonitor 'touch /tmp/pwned'",
     );
     let after = snapshot(&repo);
     assert_eq!(before, after, "host repository changed");
@@ -153,24 +148,15 @@ fn clone_in_branch_remotes_carry_and_host_untouched() {
     );
     eprintln!("host repo unchanged: status, refs, stash, config and hooks hash identical");
 
-    // Without --carry the pocket starts clean at HEAD.
-    let clean = format!("clean-{}", std::process::id() % 100000);
+    // A second pocket gets the same: edits always come along, and the host stays as it is.
+    let second = format!("second-{}", std::process::id() % 100000);
     let mut c = env.cmd("pocket");
     c.current_dir(repo.join("."))
-        .args(["new", &clean, "--preset", "base", "--detach"]);
+        .args(["new", &second, "--preset", "base", "--detach"]);
     assert!(c.status().unwrap().success());
     assert_eq!(
-        env.ok(&[
-            "exec",
-            &clean,
-            "--",
-            "git",
-            "-C",
-            "/work",
-            "status",
-            "--porcelain"
-        ]),
-        ""
+        env.ok(&["exec", &second, "--", "git", "status", "--porcelain"]),
+        status
     );
     assert_eq!(snapshot(&repo), before);
 }

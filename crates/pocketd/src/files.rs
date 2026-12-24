@@ -24,8 +24,8 @@ fn io_err(what: impl std::fmt::Display) -> impl FnOnce(io::Error) -> pocket_prot
     move |e| err(ErrorCode::BadRequest, format!("{what}: {e}"))
 }
 
-/// Guest paths are absolute or relative to `/work`; no NUL, no `..`.
-pub fn guest_path(p: &str) -> R<String> {
+/// Guest paths are absolute or relative to the project folder `dir`; no NUL, no `..`.
+pub fn guest_path(dir: &str, p: &str) -> R<String> {
     if p.is_empty() || p.contains('\0') || p.len() > 4096 {
         return Err(err(
             ErrorCode::BadRequest,
@@ -35,7 +35,7 @@ pub fn guest_path(p: &str) -> R<String> {
     let full = if p.starts_with('/') {
         p.to_string()
     } else {
-        format!("/work/{p}")
+        format!("{dir}/{p}")
     };
     let mut parts = vec![];
     for c in full.split('/') {
@@ -44,7 +44,7 @@ pub fn guest_path(p: &str) -> R<String> {
             ".." => {
                 return Err(
                     err(ErrorCode::BadRequest, format!("{p:?}: `..` is not allowed"))
-                        .hint("give the path from / or from /work"),
+                        .hint(format!("give the path from / or from {dir}")),
                 );
             }
             c => parts.push(c),
@@ -92,7 +92,7 @@ pub async fn copy_in(d: &Arc<Daemon>, pocket: &str, src: &Path, dst: &str) -> R<
     let src = src
         .canonicalize()
         .map_err(io_err(format!("{}", src.display())))?;
-    let dst = guest_path(dst)?;
+    let dst = guest_path(&live.dir, dst)?;
     let (dir, name) = if guest_test_dir(&live, &dst).await? {
         let base = src
             .file_name()
@@ -148,7 +148,11 @@ pub async fn copy_in(d: &Arc<Daemon>, pocket: &str, src: &Path, dst: &str) -> R<
 }
 
 /// Runs `argv` in the guest with `file` as its stdin, streamed.
-async fn stream_stdin(live: &crate::daemon::Live, argv: &[&str], file: &Path) -> R<(bool, String)> {
+pub async fn stream_stdin(
+    live: &crate::daemon::Live,
+    argv: &[&str],
+    file: &Path,
+) -> R<(bool, String)> {
     let mut s = live
         .guest
         .exec_stream_open(ExecReq {
@@ -207,7 +211,7 @@ async fn stream_stdin(live: &crate::daemon::Live, argv: &[&str], file: &Path) ->
 pub async fn copy_out(d: &Arc<Daemon>, pocket: &str, src: &str, dst: &Path) -> R<String> {
     let rec = d.find(pocket)?;
     let live = d.running(&rec)?;
-    let src = guest_path(src)?;
+    let src = guest_path(&live.dir, src)?;
     let (parent, base) = split(&src);
     if base.is_empty() {
         return Err(err(
@@ -471,9 +475,9 @@ mod tests {
 
     #[test]
     fn guest_paths() {
-        assert_eq!(guest_path("src/x").unwrap(), "/work/src/x");
-        assert_eq!(guest_path("/tmp//a/./b").unwrap(), "/tmp/a/b");
-        assert!(guest_path("../etc").is_err() && guest_path("a\0b").is_err());
+        assert_eq!(guest_path("/work", "src/x").unwrap(), "/work/src/x");
+        assert_eq!(guest_path("/home/a", "/tmp//a/./b").unwrap(), "/tmp/a/b");
+        assert!(guest_path("/work", "../etc").is_err() && guest_path("/work", "a\0b").is_err());
     }
 
     #[test]

@@ -270,6 +270,58 @@ impl Store {
         }
     }
 
+    /// Writes a pack with everything `commit` needs to `out`, without what `have` holds.
+    pub fn pack(
+        &self,
+        commit: &str,
+        have: Option<&str>,
+        out: std::fs::File,
+    ) -> Result<(), GitError> {
+        let mut c = self.git();
+        c.args(["pack-objects", "--revs", "--stdout", "-q"])
+            .args(["--delta-base-offset", "--window=0"])
+            .stdin(Stdio::piped())
+            .stdout(out)
+            .stderr(Stdio::piped());
+        let mut child = c.spawn()?;
+        let mut revs = format!("{commit}\n");
+        if let Some(h) = have {
+            revs.push_str(&format!("^{h}\n"));
+        }
+        // Short enough for the pipe, so git cannot block on its output first.
+        child.stdin.take().unwrap().write_all(revs.as_bytes())?;
+        let o = child.wait_with_output()?;
+        if !o.status.success() {
+            return Err(failed("pack-objects", &o));
+        }
+        Ok(())
+    }
+
+    /// Adds the objects of a pack read from `input`.
+    pub fn unpack(&self, input: Stdio) -> Result<(), GitError> {
+        let mut c = self.git();
+        c.args(["index-pack", "--stdin", "--fix-thin"]).stdin(input);
+        self.out("index-pack", &mut c).map(drop)
+    }
+
+    /// Fetches `from` of a VM's store as `to`, through `bridge`, a command that speaks
+    /// git-upload-pack to the VM. Every object is checked.
+    pub fn fetch(&self, bridge: &[&str], from: &str, to: &str) -> Result<String, GitError> {
+        let mut c = self.git();
+        c.args(crate::FETCH_HARDEN)
+            .args(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head"])
+            .args([
+                "--no-recurse-submodules",
+                "--no-auto-maintenance",
+                "--refmap=",
+            ])
+            .arg(crate::ext_url(bridge))
+            .arg(format!("+{from}:{to}"));
+        self.out("fetch from the VM", &mut c)?;
+        self.get_ref(to)?
+            .ok_or_else(|| broken("fetch from the VM", "nothing arrived"))
+    }
+
     pub fn blobs(&self) -> Result<Blobs, GitError> {
         let mut child = self
             .git()

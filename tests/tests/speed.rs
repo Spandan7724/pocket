@@ -345,7 +345,7 @@ fn unusable_hibernation_memory_costs_no_files() {
         "--",
         "sh",
         "-c",
-        "echo saved > /work/last; echo root > /etc/last",
+        "echo saved > last; echo root > /etc/last",
     ]);
     env.ok(&["hibernate", "hib"]);
     let dir = env.root.join("data/pocket/pockets").join(&id);
@@ -359,7 +359,7 @@ fn unusable_hibernation_memory_costs_no_files() {
         }
     }
     assert!(broken > 0, "no hibernation files in {}", dir.display());
-    let got = env.ok(&["exec", "hib", "--", "cat", "/work/last", "/etc/last"]);
+    let got = env.ok(&["exec", "hib", "--", "cat", "last", "/etc/last"]);
     assert_eq!(got, "saved\nroot\n");
     assert!(env.log().contains("booting the disk"));
 }
@@ -485,16 +485,13 @@ fn project_setup_becomes_a_snapshot_template() {
         sh("ps-2", "cat /etc/machine-id"),
         sh("ps-1", "cat /etc/machine-id")
     );
-    assert_eq!(
-        sh("ps-2", "git -C /work branch --show-current"),
-        "pocket/ps-2"
-    );
+    assert_eq!(sh("ps-2", "git branch --show-current"), "pocket/ps-2");
     // The original keeps running after its snapshot, with its own identity.
     assert_eq!(sh("ps-1", "hostname"), "ps-1");
     std::fs::write(repo.join("deps.txt"), "left-pad 2\n").unwrap();
     git(&repo, &["commit", "-qam", "deps"]);
     assert!(new("ps-3").contains("running setup"));
-    assert_eq!(sh("ps-3", "cat /work/.setup-deps"), "left-pad 2");
+    assert_eq!(sh("ps-3", "cat .setup-deps"), "left-pad 2");
     let v = env.json(&["templates"]);
     let keys: Vec<&str> = v["templates"]
         .as_array()

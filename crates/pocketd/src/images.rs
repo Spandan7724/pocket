@@ -308,6 +308,7 @@ mod tests {
                 image_digest: digest.into(),
                 tools_digest: None,
                 repo_path: None,
+                dir: "/work".into(),
                 base_ref: None,
                 branch: None,
                 vcpus: 2,

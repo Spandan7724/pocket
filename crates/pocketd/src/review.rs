@@ -17,7 +17,7 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(600);
 /// Snapshot of uncommitted work as a commit at `refs/pocket/uncommitted`, built with a
 /// temporary index so the guest's own index and branch stay untouched.
 const SNAPSHOT: &str = r#"set -e
-cd /work
+cd "$1"
 idx=$(mktemp)
 trap 'rm -f "$idx"' EXIT
 [ -f .git/index ] && cp .git/index "$idx"
@@ -68,7 +68,7 @@ pub async fn fetch(d: &Arc<Daemon>, rec: &PocketRecord, uncommitted: bool) -> R<
             .guest
             .exec(
                 ExecReq {
-                    argv: &["/bin/sh", "-c", SNAPSHOT],
+                    argv: &["/bin/sh", "-c", SNAPSHOT, "sh", &live.dir],
                     env: vec![],
                     cwd: "/",
                     user: live.user.as_deref(),
@@ -88,13 +88,14 @@ pub async fn fetch(d: &Arc<Daemon>, rec: &PocketRecord, uncommitted: bool) -> R<
     let exe = std::env::current_exe().map_err(|e| ws_err(format!("pocketd path: {e}")))?;
     let uds = live.vm.vsock_uds.clone();
     let name = rec.info.name.clone();
+    let inside = format!("{}/.git", live.dir);
     let r2 = repo.clone();
     let job = tokio::task::spawn_blocking(move || {
         let exe = exe.to_string_lossy().into_owned();
         let uds = uds.to_string_lossy().into_owned();
         pocket_git::fetch_from_guest(
             &r2,
-            &[&exe, "git-bridge", &uds, "/work/.git"],
+            &[&exe, "git-bridge", &uds, &inside],
             &name,
             uncommitted,
         )
@@ -383,13 +384,13 @@ pub async fn sync(d: &Arc<Daemon>, pocket: &str, rebase: bool) -> R<String> {
     }
     let op = if rebase { "rebase" } else { "merge --no-edit" };
     let script = format!(
-        "set -e; cd /work; git fetch --quiet host \"$1\"; git {op} FETCH_HEAD 2>&1; git log -1 --format='%h %s'"
+        "set -e; cd \"$2\"; git fetch --quiet host \"$1\"; git {op} FETCH_HEAD 2>&1; git log -1 --format='%h %s'"
     );
     let out = live
         .guest
         .exec(
             ExecReq {
-                argv: &["/bin/sh", "-c", &script, "sh", &base],
+                argv: &["/bin/sh", "-c", &script, "sh", &base, &live.dir],
                 env: vec![("GIT_TERMINAL_PROMPT".into(), "0".into())],
                 cwd: "/",
                 user: live.user.as_deref(),

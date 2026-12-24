@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::guest::{ExitStatus, SessionInfo};
 
 /// Bump on every incompatible change to the types in this module.
-pub const RPC_VERSION: u32 = 5;
+pub const RPC_VERSION: u32 = 6;
 pub const MAX_RPC_FRAME: usize = 16 << 20;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -92,10 +92,9 @@ pub struct NewPocket {
     pub kind: PocketKind,
     pub name: Option<String>,
     pub preset: Option<String>,
-    /// Host repository to clone in; `None` = scratch pocket.
+    /// Host folder to bring in, git or not; `None` = scratch pocket. In a git folder, its
+    /// whole work tree.
     pub repo: Option<PathBuf>,
-    /// Copy uncommitted host changes (tracked diffs + untracked files) into `/work`.
-    pub carry_changes: bool,
     pub cpus: Option<u8>,
     pub memory_mib: Option<u32>,
     pub disk_mib: Option<u64>,
@@ -726,6 +725,10 @@ impl PocketState {
     }
 }
 
+fn work() -> String {
+    "/work".into()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PocketInfo {
     pub id: String,
@@ -740,6 +743,9 @@ pub struct PocketInfo {
     #[serde(default)]
     pub tools_digest: Option<String>,
     pub repo_path: Option<PathBuf>,
+    /// Where the project is inside the VM.
+    #[serde(default = "work")]
+    pub dir: String,
     pub base_ref: Option<String>,
     pub branch: Option<String>,
     pub vcpus: u8,
@@ -1020,7 +1026,6 @@ mod tests {
                     name: Some("a".into()),
                     preset: None,
                     repo: Some("/r".into()),
-                    carry_changes: true,
                     cpus: Some(2),
                     memory_mib: None,
                     disk_mib: None,

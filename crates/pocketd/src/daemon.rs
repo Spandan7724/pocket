@@ -100,6 +100,8 @@ pub struct Live {
     pub vm: VmHandle,
     pub guest: Arc<GuestConn>,
     pub user: Option<String>,
+    /// Where the project is inside, and where commands start.
+    pub dir: String,
     pub proxy: Arc<pocket_net::proxy::ProxyCtx>,
     pub hooks: Arc<PocketHooks>,
     pub host: crate::host::HostState,
@@ -452,6 +454,7 @@ impl Daemon {
         let m = Self::meta(&r);
         r.info.started_from = m.started_from;
         r.info.template = m.snapshot_template;
+        r.info.dir = m.project_path.unwrap_or_else(|| "/work".into());
         r.info.net_mode = Some(m.net_mode.unwrap_or_else(|| "proxy".into()));
         r.info
     }
@@ -517,13 +520,14 @@ impl Daemon {
         req: NewPocket,
         progress: &(dyn Fn(&str) + Send + Sync),
     ) -> R<PocketInfo> {
-        let repo = match &req.repo {
-            Some(p) => Some(pocket_git::repo_info(p).map_err(|e| {
-                err(ErrorCode::Workspace, e.to_string())
-                    .hint("run inside a git repository, pass --repo PATH, or use --no-repo")
-            })?),
+        let folder = match &req.repo {
+            Some(p) => Some(workspace::resolve(p)?),
             None => None,
         };
+        let repo = folder.as_ref().and_then(|f| f.git.clone());
+        let project_path = folder
+            .as_ref()
+            .map(|f| crate::project::path_inside(&f.path));
         let mut req = req;
         let saved = match req.template.as_deref() {
             Some(n) => Some(crate::templates::saved(self, n)?),
@@ -569,7 +573,7 @@ impl Daemon {
                 .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
         }
         let injected = self.select_secrets(&req)?;
-        let name = self.pick_name(&req, repo.as_ref().map(|r| r.toplevel.as_path()))?;
+        let name = self.pick_name(&req, folder.as_ref().map(|f| f.path.as_path()))?;
         let shape = crate::templates::Shape {
             vcpus: req.cpus.unwrap_or(DEFAULT_CPUS).clamp(1, 64),
             memory_mib: req
@@ -611,7 +615,10 @@ impl Daemon {
             .as_ref()
             .filter(|_| snapshot_eligible && req.copy_secrets.is_empty())
             .filter(|_| repo.as_ref().is_some_and(|r| r.head.is_some()))
-            .map(|s| crate::templates::project_key(&base_key, s));
+            .map(|s| {
+                let at = project_path.as_deref().unwrap_or("/work");
+                crate::templates::project_key(&base_key, s, at)
+            });
         let pooled = if snapshot_eligible && req.setup.is_none() && saved.is_none() {
             self.pool.take(&base_key)
         } else {
@@ -632,7 +639,8 @@ impl Daemon {
                 preset: preset.clone(),
                 image_digest: layers.base.digest.clone(),
                 tools_digest: layers.tools_digest(),
-                repo_path: repo.as_ref().map(|r| r.toplevel.clone()),
+                repo_path: folder.as_ref().map(|f| f.path.clone()),
+                dir: "/work".into(),
                 base_ref: repo.as_ref().and_then(|r| r.head.clone()),
                 branch: None,
                 vcpus: shape.vcpus,
@@ -650,6 +658,7 @@ impl Daemon {
             vm_json: None,
             meta_json: serde_json::to_string(&Meta {
                 account: account.clone(),
+                project_path: project_path.clone(),
                 allow: req.allow.clone(),
                 secrets: injected,
                 sync_config: req.sync_config,
@@ -698,7 +707,8 @@ impl Daemon {
                 .as_ref()
                 .filter(|_| repo.as_ref().is_some_and(|r| r.head.is_some()))
                 .map(|s| {
-                    let key = template_key(&layers.key(), s, rec.info.disk_bytes);
+                    let at = project_path.as_deref().unwrap_or("/work");
+                    let key = template_key(&layers.key(), s, rec.info.disk_bytes, at);
                     (
                         self.paths.templates().join(format!("project-{key}.raw")),
                         key,
@@ -788,12 +798,23 @@ impl Daemon {
             if let Some(info) = &repo {
                 let branch = if from_template {
                     progress("updating the template's repository");
-                    workspace::refresh(self, &live, info, req.carry_changes).await?
+                    workspace::refresh(&live, info).await?
                 } else {
                     progress("cloning repository");
-                    workspace::clone_in(self, &live, info, req.carry_changes).await?
+                    workspace::clone_in(&live, info).await?
                 };
                 self.db(|s| s.set_workspace(&id, info.head.as_deref(), Some(&branch)))?;
+            }
+            if let Some(f) = &folder {
+                progress("copying the project");
+                let p = crate::project::open(self, &f.path, f.git.is_some())?;
+                let (_, left) = crate::project::send(p, &live).await?;
+                if repo.as_ref().is_some_and(|r| r.head.is_some()) {
+                    workspace::refresh_index(&live).await?;
+                }
+                if let Some(text) = crate::project::left_out(&left) {
+                    progress(&text);
+                }
             }
             if let (false, Some((tpl, key)), Some(setup)) = (from_template, &template, &req.setup) {
                 progress(&format!("running setup: {}", setup.command));
@@ -1124,6 +1145,7 @@ impl Daemon {
             vm: vm.clone(),
             guest,
             user: meta.user,
+            dir: meta.project_path.unwrap_or_else(|| "/work".into()),
             proxy,
             hooks,
             host: crate::host::HostState::new(auto_forward),
@@ -1272,7 +1294,7 @@ impl Daemon {
         }
     }
 
-    /// Runs `setup` in `/work` and keeps the resulting disk as the project template.
+    /// Runs `setup` in the project and keeps the resulting disk as the project template.
     async fn build_template(
         self: &Arc<Self>,
         live: &Live,
@@ -1288,7 +1310,7 @@ impl Daemon {
                 crate::guest::ExecReq {
                     argv: &["/bin/sh", "-c", &setup.command],
                     env: vec![],
-                    cwd: "/work",
+                    cwd: &live.dir,
                     user: live.user.as_deref(),
                     stdin: None,
                 },
@@ -1639,7 +1661,7 @@ impl Daemon {
                 HostReq::Exec {
                     argv,
                     env,
-                    cwd: cwd.unwrap_or_else(|| "/work".into()),
+                    cwd: cwd.unwrap_or_else(|| live.dir.clone()),
                     pty: tty.map(|(rows, cols)| PtySize { rows, cols }),
                     user: if root { None } else { live.user.clone() },
                 },
@@ -1711,7 +1733,7 @@ impl Daemon {
                 name: name.clone(),
                 argv,
                 env,
-                cwd: "/work".into(),
+                cwd: live.dir.clone(),
                 size: PtySize {
                     rows: rows.max(1),
                     cols: cols.max(1),
@@ -1814,10 +1836,17 @@ impl Daemon {
 }
 
 /// Project template key: base image, setup command and the content of its inputs, disk size.
-pub fn template_key(image: &str, s: &pocket_proto::rpc::Setup, disk_bytes: u64) -> String {
+pub fn template_key(
+    image: &str,
+    s: &pocket_proto::rpc::Setup,
+    disk_bytes: u64,
+    dir: &str,
+) -> String {
     use sha2::Digest;
     let mut h = sha2::Sha256::new();
-    h.update(b"pocket-project-template-v1\0");
+    h.update(b"pocket-project-template-v2\0");
+    h.update(dir.as_bytes());
+    h.update(b"\0");
     h.update(image.as_bytes());
     h.update(b"\0");
     h.update(s.command.as_bytes());

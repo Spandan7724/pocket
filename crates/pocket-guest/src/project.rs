@@ -1,0 +1,175 @@
+//! `pocket-guest project put|get`: the VM's half of exchanging project files with the host.
+//! Runs as the VM's user. The host trusts nothing that comes out of here; the checks on this
+//! side keep the user's and the agent's work in the VM from being overwritten.
+
+use std::collections::BTreeSet;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{ExitCode, Stdio};
+
+use pocket_git::files::Files;
+use pocket_git::store::{Skipped, Store};
+use pocket_git::write::{Folder, Journal, WriteError};
+
+const STORE: &str = "/var/lib/pocket/files.git";
+/// What the host last sent; what the project held when it first arrived; what `get` found.
+const BASE: &str = "refs/pocket/base";
+const START: &str = "refs/pocket/start";
+const OUT: &str = "refs/pocket/out";
+/// The journal of a write that has not finished, in the store's folder.
+const WRITING: &str = "writing";
+/// Files changed while they were being replaced; nothing was written.
+const CHANGED: u8 = 3;
+
+struct Here {
+    store: Store,
+    folder: PathBuf,
+    git: bool,
+}
+
+type Res<T> = Result<T, Box<dyn std::error::Error>>;
+
+impl Here {
+    fn at(&self, name: &str) -> Res<Files> {
+        Ok(match self.store.get_ref(name)? {
+            Some(c) => self.store.list(&c)?.files,
+            None => Files::new(),
+        })
+    }
+
+    /// The folder as it is, secrets included: the host names the new ones and refuses them.
+    fn now(&self) -> Res<Files> {
+        let none = BTreeSet::new();
+        let known = self.at(BASE)?;
+        let scan = |include| self.store.scan(&self.folder, self.git, &known, include);
+        let mut s = scan(&none)?;
+        let secrets: BTreeSet<_> = s
+            .left_out
+            .iter()
+            .filter(|l| l.why == Skipped::Secret)
+            .filter_map(|l| l.path())
+            .collect();
+        if !secrets.is_empty() {
+            s = scan(&secrets)?;
+        }
+        Ok(self.store.snapshot(&self.folder, s)?.files)
+    }
+
+    /// Takes back a write that a crash or a stopped VM cut off.
+    fn recover(&self) -> Res<()> {
+        let file = self.store.dir().join(WRITING);
+        let Ok(text) = std::fs::read(&file) else {
+            return Ok(());
+        };
+        let j: Journal = postcard::from_bytes(&text)?;
+        Folder::open(&self.folder)?.recover(&self.store, &j)?;
+        Ok(std::fs::remove_file(&file)?)
+    }
+
+    fn save(&self, j: &Journal) -> io::Result<()> {
+        let file = self.store.dir().join(WRITING);
+        let tmp = file.with_extension("tmp");
+        let mut f = std::fs::File::create(&tmp)?;
+        io::Write::write_all(&mut f, &postcard::to_allocvec(j).map_err(io::Error::other)?)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, &file)
+    }
+
+    fn mark(&self, name: &str, files: &Files) -> Res<String> {
+        let c = self.store.commit(&self.store.write_tree(files)?, None)?;
+        self.store.set_ref(name, &c)?;
+        Ok(c)
+    }
+
+    /// Turns the folder from `from` (`-`: whatever is there) into `to`.
+    fn put(&self, from: &str, to: &str) -> Res<ExitCode> {
+        self.store.unpack(Stdio::inherit())?;
+        let want = self.store.list(to)?.files;
+        let first = from == "-";
+        let mut have = if first {
+            self.now()?
+        } else {
+            self.store.list(from)?.files
+        };
+        if first {
+            // The disk may come from a project template: what its setup made stays.
+            let known = self.at(BASE)?;
+            let tracked = if self.git {
+                pocket_git::tracked(&self.folder)?
+            } else {
+                BTreeSet::new()
+            };
+            have.retain(|p, _| {
+                known.contains_key(p) || tracked.contains(p) || want.contains_key(p)
+            });
+            // Secrets that came with the git history stay as committed; the host never
+            // sends its edited copy.
+            let mut blobs = self.store.blobs()?;
+            for p in pocket_git::store::secrets_in(&have, &mut blobs)? {
+                if !want.contains_key(&p) {
+                    have.remove(&p);
+                }
+            }
+        }
+        let folder = Folder::open(&self.folder)?;
+        let plan = folder.plan(&have, &want, "put");
+        let done = plan.and_then(|mut j| folder.write(&self.store, &mut j, |j| self.save(j)));
+        if !matches!(done, Err(WriteError::Io { .. } | WriteError::Git(_))) {
+            let _ = std::fs::remove_file(self.store.dir().join(WRITING));
+        }
+        match done {
+            Ok(()) => {}
+            Err(WriteError::Changed(l)) => {
+                for p in l {
+                    println!("{p}");
+                }
+                return Ok(ExitCode::from(CHANGED));
+            }
+            Err(e) => return Err(e.into()),
+        }
+        self.store.set_ref(BASE, to)?;
+        if first {
+            let all = self.now()?;
+            self.mark(START, &all)?;
+        }
+        Ok(ExitCode::SUCCESS)
+    }
+
+    fn get(&self) -> Res<ExitCode> {
+        let mut files = self.now()?;
+        let (start, base) = (self.at(START)?, self.at(BASE)?);
+        let mut blobs = self.store.blobs()?;
+        for p in pocket_git::store::secrets_in(&files, &mut blobs)? {
+            if !base.contains_key(&p) && start.get(&p) == files.get(&p) {
+                files.remove(&p);
+            }
+        }
+        println!("{}", self.mark(OUT, &files)?);
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
+pub fn main(args: &[String]) -> io::Result<ExitCode> {
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (kind, folder, rest) = match a.as_slice() {
+        [_, kind @ ("git" | "plain"), folder, rest @ ..] => (*kind, *folder, rest),
+        _ => {
+            eprintln!("usage: pocket-guest project put|get git|plain FOLDER [FROM TO]");
+            return Ok(ExitCode::from(2));
+        }
+    };
+    let run = || -> Res<ExitCode> {
+        let h = Here {
+            store: Store::open(Path::new(STORE))?,
+            folder: folder.into(),
+            git: kind == "git",
+        };
+        h.recover()?;
+        match (a[0], rest) {
+            ("put", [from, to]) => h.put(from, to),
+            ("get", []) => h.get(),
+            _ => Err("unknown command".into()),
+        }
+    };
+    run().map_err(|e| io::Error::other(e.to_string()))
+}

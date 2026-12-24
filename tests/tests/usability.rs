@@ -110,7 +110,6 @@ fn sidekernel_checklist() {
         "base",
         "--repo",
         repo.to_str().unwrap(),
-        "--carry",
         "--detach",
         "--share-dir",
         &format!("{}:/mnt/shared", share.display()),
@@ -236,13 +235,13 @@ fn sidekernel_checklist() {
     ));
 
     // UB-3 T6: a new host file shows up in the pocket's repository.
-    let st = out("cd /work && git status --porcelain");
-    let df = out("cd /work && git diff --stat");
+    let st = out("git status --porcelain");
+    let df = out("git diff --stat");
     let t6 = st.contains("?? new-on-host.txt") && df.contains("a.txt");
     card.push((
         "UB-3 T6 host changes visible to git in the pocket",
         t6,
-        "pocket new --carry".into(),
+        "pocket new".into(),
     ));
     // UB-3 T1, T3, T4, T5: agent preinstalled, state across a restart.
     let t1u = sh("claude --version").status.success();

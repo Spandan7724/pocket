@@ -530,10 +530,10 @@ pub async fn build_now(
 
 /// Project template key: the base key (image, assets, host, shape) plus the setup command
 /// and the content of its inputs.
-pub fn project_key(base_key: &str, setup: &pocket_proto::rpc::Setup) -> String {
+pub fn project_key(base_key: &str, setup: &pocket_proto::rpc::Setup, dir: &str) -> String {
     use sha2::Digest;
     let mut h = sha2::Sha256::new();
-    for part in [FORMAT, "project", base_key, &setup.command] {
+    for part in [FORMAT, "project", base_key, dir, &setup.command] {
         h.update(part.as_bytes());
         h.update(b"\0");
     }

@@ -192,9 +192,9 @@ pub fn listen(
             });
         }
     }));
-    if let Some(repo) = rec.info.repo_path.clone() {
-        let repo =
-            pocket_git::git_dir(&repo).map_err(|e| err(ErrorCode::Workspace, e.to_string()))?;
+    // Folders without git have nothing to clone.
+    let repo = rec.info.repo_path.as_deref();
+    if let Some(repo) = repo.and_then(|r| pocket_git::git_dir(r).ok()) {
         let l = bind(&host_listener_path(vsock_uds, GIT_PORT))?;
         let name = rec.info.name.clone();
         let _ = d;

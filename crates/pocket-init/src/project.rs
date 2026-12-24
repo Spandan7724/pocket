@@ -43,9 +43,7 @@ pub fn mount(path: &str, user: Option<&str>) -> io::Result<()> {
     for d in missing.iter().rev() {
         fs::create_dir(d).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", d.display())))?;
         fs::set_permissions(d, fs::Permissions::from_mode(0o755))?;
-        if let Some(u) = &user
-            && d.starts_with(&u.home)
-        {
+        if let Some(u) = &user {
             sys::lchown(d, u.uid, u.gid)?;
         }
     }

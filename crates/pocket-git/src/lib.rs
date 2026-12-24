@@ -6,6 +6,7 @@ use std::process::{Command, Stdio};
 
 pub mod files;
 pub mod merge;
+#[cfg(feature = "host")]
 pub mod project;
 pub mod rules;
 pub mod store;
@@ -109,6 +110,14 @@ pub fn repo_info(path: &Path) -> Result<RepoInfo, GitError> {
         user_email: opt(&["config", "--get", "user.email"]),
         toplevel,
     })
+}
+
+/// Paths in the index of the work tree at `repo`.
+pub fn tracked(repo: &Path) -> Result<std::collections::BTreeSet<files::RelPath>, GitError> {
+    Ok(run(repo, &["ls-files", "-z", "--cached"])?
+        .split(|b| *b == 0)
+        .filter_map(files::RelPath::new)
+        .collect())
 }
 
 /// Absolute git directory of the work tree at `repo` (`upload-pack --strict` needs it).

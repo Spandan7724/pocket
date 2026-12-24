@@ -18,6 +18,7 @@ mod net;
 mod paths;
 mod pool;
 mod presets;
+mod project;
 mod provision;
 mod review;
 mod rpc;

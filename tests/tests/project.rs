@@ -36,7 +36,7 @@ fn the_project_is_at_the_hosts_path() {
     let dir = scratch_dir("project");
     for (n, (path, parent, owner)) in [
         ("/home/sam/code/web app \u{fc}", "/home/sam/code", "sam"),
-        ("/tmp/x/site", "/tmp/x", "root"),
+        ("/tmp/x/site", "/tmp/x", "sam"),
         ("/work/etc-thing", "/work", "root"),
         ("/data", "/", "root"),
     ]

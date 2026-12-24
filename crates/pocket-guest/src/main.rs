@@ -9,6 +9,8 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::process::ExitCode;
 
+mod project;
+
 use pocket_proto::frame::send;
 use pocket_proto::guest::{ApprovalKind, GIT_PORT, GitOpen, GitService, GuestEvent};
 
@@ -299,6 +301,7 @@ fn main() -> ExitCode {
         "xdg-open" | "sensible-browser" | "x-www-browser" => open(rest),
         "xclip" | "wl-paste" | "wl-copy" => clipboard(name, rest),
         _ => match rest.first().map(String::as_str) {
+            Some("project") => project::main(&rest[1..]),
             Some("open") => open(&rest[1..]),
             Some("notify") => notify(&rest[1..]),
             Some("allow") => allow(&rest[1..]),

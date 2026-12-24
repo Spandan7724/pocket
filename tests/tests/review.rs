@@ -193,7 +193,7 @@ fn review_loop_escape_tests_guardrails_and_ssh_rewrite() {
     let m = mark.display();
 
     // Planted escape vectors. Every one would create a file under MARK if it ran.
-    let mut plant = String::from("set -e; cd /work\n");
+    let mut plant = String::from("set -e; ");
     for h in HOOKS {
         plant.push_str(&format!(
             "printf '#!/bin/sh\\nmkdir -p {m} && touch {m}/hook-%s\\n' {h} > .git/hooks/{h}; chmod +x .git/hooks/{h}\n"
@@ -215,7 +215,7 @@ fn review_loop_escape_tests_guardrails_and_ssh_rewrite() {
     sh(&plant);
     // Positive control: in the pocket the planted config is live.
     let ctl = sh(&format!(
-        "cd /work && git status >/dev/null; git checkout -q -b probe && git checkout -q -; ls {m}"
+        "git status >/dev/null; git checkout -q -b probe && git checkout -q -; ls {m}"
     ));
     eprintln!(
         "ran inside the pocket: {}",
@@ -326,10 +326,10 @@ fn review_loop_escape_tests_guardrails_and_ssh_rewrite() {
     std::fs::write(repo.join("d.txt"), "from host\n").unwrap();
     git(&repo, &["add", "d.txt"]);
     git(&repo, &["commit", "-qm", "host change"]);
-    sh("cd /work && git stash -q -u");
+    sh("git stash -q -u");
     let out = env.ok(&["sync", &n]);
     eprintln!("{out}");
-    assert_eq!(sh("cat /work/d.txt").trim(), "from host");
+    assert_eq!(sh("cat d.txt").trim(), "from host");
 
     // Push guardrails at the proxy (guest git → fake github.com through interception).
     git(&bare, &["update-ref", "refs/heads/release/1", "main"]);
@@ -342,7 +342,7 @@ fn review_loop_escape_tests_guardrails_and_ssh_rewrite() {
             "--",
             "bash",
             "-c",
-            &format!("cd /work && git push {args} 2>&1"),
+            &format!("git push {args} 2>&1"),
         ])
     };
     let ok = push(&format!("origin HEAD:refs/heads/pocket/{n}-guest"));
@@ -352,7 +352,7 @@ fn review_loop_escape_tests_guardrails_and_ssh_rewrite() {
             &bare,
             &["rev-parse", &format!("refs/heads/pocket/{n}-guest")]
         ),
-        sh("cd /work && git rev-parse HEAD").trim()
+        sh("git rev-parse HEAD").trim()
     );
     for (args, why) in [
         ("--force origin HEAD:main", "protected branch"),

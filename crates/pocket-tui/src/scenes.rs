@@ -28,6 +28,7 @@ fn info(name: &str, state: PocketState, repo: bool) -> PocketInfo {
         preset: "base".into(),
         image_digest: "sha256:cd549319b1741248f0aa".into(),
         repo_path: repo.then(|| "/home/dev/code/webapp".into()),
+        dir: "/work".into(),
         base_ref: repo.then(|| "4f2a9c1e0b7d".into()),
         branch: repo.then(|| format!("pocket/{name}")),
         vcpus: 2,
