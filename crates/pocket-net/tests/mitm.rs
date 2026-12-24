@@ -333,3 +333,62 @@ async fn unbound_domain_sees_the_real_certificate() {
     // A client trusting only the pocket CA cannot talk to an un-bound domain.
     assert!(tunnel(&h, "free.test", &h.pocket_ca).await.is_err());
 }
+
+/// With the open web any address may be reached, but not a site pocket looks into.
+#[tokio::test]
+async fn a_bound_domain_cannot_be_reached_around_the_interception() {
+    let h = harness().await;
+    *h.ctx.policy.write().unwrap() = Policy::profile("open").unwrap();
+    for (host, name, passes) in [
+        ("93.184.215.14", "bound.test", false),
+        ("free.test", "bound.test", false),
+        ("93.184.215.14", "free.test", true),
+    ] {
+        let (mut client, server) = duplex(1 << 16);
+        let task = tokio::spawn(serve(server, h.ctx.clone()));
+        client
+            .write_all(format!("CONNECT {host}:443 HTTP/1.1\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut b = [0u8; 256];
+        let n = client.read(&mut b).await.unwrap();
+        assert!(b[..n].starts_with(b"HTTP/1.1 200"));
+        let mut roots = RootCertStore::empty();
+        roots.add(h.upstream_ca.clone()).unwrap();
+        let tls = TlsConnector::from(pocket_net::tls::client_config(roots))
+            .connect(ServerName::try_from(name).unwrap(), client)
+            .await;
+        assert_eq!(tls.is_ok(), passes, "{name} at {host}");
+        drop(tls);
+        task.await.unwrap();
+        let e = h.log.lock().unwrap().pop().unwrap();
+        assert_eq!(e.verdict == Verdict::Allowed, passes, "{}", e.reason);
+    }
+}
+
+#[tokio::test]
+async fn an_intercepted_request_that_breaks_off_is_logged() {
+    let h = harness().await;
+    let (mut t, _) = tunnel(&h, "bound.test", &h.pocket_ca).await.unwrap();
+    t.write_all(b"PUT /up HTTP/1.1\r\nHost: bound.test\r\nContent-Length: 900\r\n\r\nproject")
+        .await
+        .unwrap();
+    let (t2, _) = tunnel(&h, "bound.test", &h.pocket_ca).await.unwrap();
+    for mut t in [t, t2] {
+        // Closed for sending only, so that the server's side of the handshake can end.
+        t.shutdown().await.unwrap();
+        let _ = t.read_to_end(&mut vec![]).await;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while h.log.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let log = h.log.lock().unwrap();
+    let mut said: Vec<&str> = log.iter().map(|e| e.reason.as_str()).collect();
+    said.sort();
+    assert_eq!(
+        said,
+        ["allowed, broken off while sending", "allowed, no request"]
+    );
+    assert!(log.iter().any(|e| e.bytes_up > 7));
+}

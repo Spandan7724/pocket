@@ -19,8 +19,9 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::ca::Ca;
 use crate::proxy::{
-    Framing, HOP_BY_HOP, Head, IDLE, Outcome, ProxyCtx, Src, body_framing, connect_checked,
-    has_token, header, read_head_with, read_resp_head, respond, split_authority,
+    BROKEN_OFF, Counted, Framing, HOP_BY_HOP, Head, IDLE, Outcome, ProxyCtx, Src, answer_body,
+    body_framing, connect_checked, has_token, header, read_head_with, read_resp_head, respond,
+    splice, split_authority, watched,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -151,7 +152,7 @@ where
     let tcp = match connect_checked(ctx, host, port, &mut o).await {
         Ok(s) => s,
         Err(why) => {
-            let code = if why.contains("always denied") {
+            let code = if why.contains("always denied") || why.contains("denied by rule") {
                 403
             } else {
                 502
@@ -210,7 +211,8 @@ where
         .await
         .is_err()
     {
-        return None;
+        o.entry.reason = "the VM closed the connection".into();
+        return Some(o);
     }
     let pre = Prefixed {
         pre: head.rest,
@@ -236,6 +238,10 @@ where
     let mut up = upstream;
     let mut up_buf = Vec::new();
     let mut leftover = Vec::new();
+    // Requests are logged one by one; a connection without any is logged itself.
+    let mut asked = false;
+    o.entry.verdict = Verdict::Allowed;
+    o.entry.reason = "allowed, no request".into();
     loop {
         let head = match tokio::time::timeout(
             IDLE,
@@ -252,7 +258,7 @@ where
                     &format!("pocket proxy: {e}\n"),
                 )
                 .await;
-                return None;
+                return (!asked).then_some(o);
             }
             _ => break,
         };
@@ -269,6 +275,7 @@ where
         )
         .await;
         if let Some(e) = entry {
+            asked = true;
             (ctx.log)(e.entry);
         }
         if !keep {
@@ -276,7 +283,7 @@ where
         }
     }
     let _ = gtls.shutdown().await;
-    None
+    (!asked).then_some(o)
 }
 
 /// Reads up to `need` decoded body bytes, keeping the raw (framed) bytes to forward.
@@ -554,22 +561,29 @@ where
             {
                 return (None, false);
             }
-            let sent = async {
-                up.write_all(out.as_bytes()).await?;
-                up.write_all(&raw).await?;
-                let body = match framing {
-                    Framing::Length(_) => gsrc.copy_n(remaining, up).await?,
-                    Framing::Chunked if !complete => gsrc.copy_chunked(up).await?,
-                    _ => 0,
-                };
-                Ok::<u64, io::Error>((out.len() + raw.len()) as u64 + body)
-            }
-            .await;
-            *leftover = std::mem::take(&mut gsrc.buf);
-            let Ok(sent) = sent else {
-                return (None, false);
+            o.entry.verdict = Verdict::Allowed;
+            o.entry.reason = if injected {
+                "allowed, credentials injected".into()
+            } else {
+                "allowed".into()
             };
-            o.entry.bytes_up = sent;
+            let mut to = Counted::new(&mut *up);
+            let sent = watched(ctx, &o.entry, async {
+                to.write_all(out.as_bytes()).await?;
+                to.write_all(&raw).await?;
+                match framing {
+                    Framing::Length(_) => gsrc.copy_n(remaining, &mut to).await,
+                    Framing::Chunked if !complete => gsrc.copy_chunked(&mut to).await,
+                    _ => Ok(0),
+                }
+            })
+            .await;
+            o.entry.bytes_up = to.written;
+            *leftover = std::mem::take(&mut gsrc.buf);
+            if sent.is_err() {
+                o.entry.reason = BROKEN_OFF.into();
+                return (Some(o), false);
+            }
             let mut usrc = Src {
                 r: &mut *up,
                 buf: std::mem::take(up_buf),
@@ -593,12 +607,6 @@ where
                 }
             };
             o.entry.status = Some(resp.status);
-            o.entry.verdict = Verdict::Allowed;
-            o.entry.reason = if injected {
-                "allowed, credentials injected".into()
-            } else {
-                "allowed".into()
-            };
             if guest.write_all(&resp.raw).await.is_err() {
                 return (Some(o), false);
             }
@@ -609,11 +617,8 @@ where
                 if !leftover.is_empty() {
                     let _ = up.write_all(leftover).await;
                 }
-                let (a, b) = tokio::io::copy_bidirectional(guest, up)
-                    .await
-                    .unwrap_or((0, 0));
-                o.entry.bytes_up += a;
-                o.entry.bytes_down = down + pending.len() as u64 + b;
+                splice(ctx, &mut o, guest, up).await;
+                o.entry.bytes_down += down + pending.len() as u64;
                 return (Some(o), false);
             }
             let framing = if req.method == "HEAD" || resp.status == 204 || resp.status == 304 {
@@ -622,22 +627,12 @@ where
                 body_framing(&resp.headers, false)
             };
             let until_close = matches!(framing, Ok(Framing::UntilClose));
-            let copied = match framing {
-                Ok(Framing::Empty) => Ok(0),
-                Ok(Framing::Length(n)) => usrc.copy_n(n, guest).await,
-                Ok(Framing::Chunked) => usrc.copy_chunked(guest).await,
-                Ok(Framing::UntilClose) => usrc.copy_to_end(guest).await,
-                Err(e) => Err(e),
-            };
+            let copied = answer_body(ctx, &o, &mut usrc, framing, guest, &mut down).await;
             *up_buf = std::mem::take(&mut usrc.buf);
-            match copied {
-                Ok(n) => down += n,
-                Err(_) => {
-                    o.entry.bytes_down = down;
-                    return (Some(o), false);
-                }
-            }
             o.entry.bytes_down = down;
+            if copied.is_err() {
+                return (Some(o), false);
+            }
             let _ = guest.flush().await;
             let upstream_close = until_close || has_token(&resp.headers, "connection", "close");
             (Some(o), !(client_close || upstream_close))

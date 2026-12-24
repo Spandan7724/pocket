@@ -16,7 +16,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::policy::{Policy, forbidden_ip, normalize_host};
-use crate::sni;
+use crate::sni::{self, Greeting};
 
 const MAX_HEAD: usize = 64 * 1024;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
@@ -192,7 +192,7 @@ fn parse_head(buf: &[u8], end: usize) -> io::Result<Head> {
 /// Every parser the proxy runs on guest bytes before any policy check; the fuzz target
 /// drives this.
 pub fn fuzz_parsers(data: &[u8]) {
-    let _ = sni::client_hello_sni(data);
+    let _ = sni::greeting(data);
     let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") else {
         return;
     };
@@ -294,6 +294,16 @@ pub(crate) async fn connect_checked(
             "{host} resolves to {ip}, which is {why} (always denied)"
         ));
     }
+    let denied = {
+        let policy = ctx.policy.read().unwrap();
+        addrs
+            .iter()
+            .find_map(|ip| policy.denied_ip(*ip, Some(port)).map(|w| (*ip, w)))
+    };
+    if let Some((ip, why)) = denied {
+        o.entry.ip = Some(ip.to_string());
+        return Err(format!("{host} resolves to {ip}: {why}"));
+    }
     let mut last = String::new();
     for ip in addrs {
         o.entry.ip = Some(ip.to_string());
@@ -389,7 +399,7 @@ where
         Ok(s) => s,
         Err(why) => {
             o.entry.reason = why.clone();
-            let code = if why.contains("always denied") {
+            let code = if why.contains("always denied") || why.contains("denied by rule") {
                 403
             } else {
                 502
@@ -413,19 +423,8 @@ where
     {
         return Some(o);
     }
-    let tunnel = tunnel(guest, &mut up, head.rest, ctx, &host);
-    tokio::pin!(tunnel);
-    let early = tokio::time::timeout(LONG_LIVED, &mut tunnel).await;
-    let t = match early {
-        Ok(t) => t,
-        Err(_) => {
-            // Seen while it lasts, not only once it ends.
-            let mut open = o.entry.clone();
-            open.reason = "allowed, still open".into();
-            (ctx.log)(open);
-            tunnel.await
-        }
-    };
+    let t = tunnel(guest, &mut up, head.rest, ctx, &host, port);
+    let t = watched(ctx, &o.entry, t).await;
     o.entry.bytes_up = t.up;
     o.entry.bytes_down = t.down;
     if let Some(why) = t.refused {
@@ -437,6 +436,72 @@ where
 
 /// Connections that last longer are logged when they get this old, and again at the end.
 const LONG_LIVED: Duration = Duration::from_secs(10);
+/// A connection on which neither side has said anything is closed after this long: it would
+/// keep the VM from ever counting as idle.
+const SILENT: Duration = Duration::from_secs(300);
+
+/// Runs `f`, and logs `entry` as still open if it takes long: seen while it lasts, not only
+/// once it ends.
+pub(crate) async fn watched<F: Future>(ctx: &ProxyCtx, entry: &NetEntry, f: F) -> F::Output {
+    tokio::pin!(f);
+    match tokio::time::timeout(LONG_LIVED, &mut f).await {
+        Ok(r) => r,
+        Err(_) => {
+            let mut open = entry.clone();
+            open.reason = "allowed, still open".into();
+            (ctx.log)(open);
+            f.await
+        }
+    }
+}
+
+/// Counts what is written, also when a copy ends in an error.
+pub(crate) struct Counted<'a, S: ?Sized> {
+    inner: &'a mut S,
+    pub(crate) written: u64,
+}
+
+impl<'a, S: ?Sized> Counted<'a, S> {
+    pub(crate) fn new(inner: &'a mut S) -> Self {
+        Counted { inner, written: 0 }
+    }
+}
+
+impl<S: AsyncRead + Unpin + ?Sized> AsyncRead for Counted<'_, S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin + ?Sized> AsyncWrite for Counted<'_, S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let r = std::pin::Pin::new(&mut *self.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = &r {
+            self.written += *n as u64;
+        }
+        r
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
 
 #[derive(Default)]
 struct Tunnel {
@@ -445,56 +510,118 @@ struct Tunnel {
     refused: Option<String>,
 }
 
-/// Copies both ways. Unless every name is allowed anyway, the name in a TLS greeting must be the
-/// one the policy allowed (no domain fronting).
+/// Copies both ways, after a look at the name in a TLS greeting.
 async fn tunnel<S>(
     guest: &mut S,
     up: &mut Box<dyn Upstream>,
-    mut first: Vec<u8>,
+    first: Vec<u8>,
     ctx: &ProxyCtx,
     host: &str,
+    port: u16,
 ) -> Tunnel
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut t = Tunnel::default();
-    if first.is_empty() {
-        let mut from_guest = vec![0u8; 16 * 1024 + 5];
-        let mut from_server = vec![0u8; 16 * 1024];
-        // Either side may speak first: ssh, mail and database servers greet their clients.
-        tokio::select! {
-            r = guest.read(&mut from_guest) => {
-                from_guest.truncate(r.unwrap_or(0));
-                first = from_guest;
-            }
-            r = up.read(&mut from_server) => {
-                let n = r.unwrap_or(0);
-                if n == 0 || guest.write_all(&from_server[..n]).await.is_err() {
-                    return t;
-                }
-                t.down = n as u64;
-            }
-        }
-    }
-    if let Some(name) = sni::client_hello_sni(&first) {
-        let name = normalize_host(&name);
-        if name != host && !ctx.policy.read().unwrap().unrestricted() {
-            t.refused = Some(format!(
-                "TLS SNI {name} does not match CONNECT target {host}"
-            ));
-            return t;
-        }
-    }
-    if up.write_all(&first).await.is_err() {
-        return t;
-    }
-    t.up = first.len() as u64;
-    let (a, b) = tokio::io::copy_bidirectional(guest, up)
+    let (mut guest, mut up) = (Counted::new(guest), Counted::new(up));
+    let refused = pass(&mut guest, &mut up, first, ctx, host, port)
         .await
-        .unwrap_or((0, 0));
-    t.up += a;
-    t.down += b;
-    t
+        .err();
+    Tunnel {
+        up: up.written,
+        down: guest.written,
+        refused,
+    }
+}
+
+/// `Err` says why the connection is refused. Unless every name is allowed anyway, the name in a
+/// TLS greeting must be the one the policy allowed (no domain fronting). A site pocket has to
+/// look into is never reached under another name or by its address.
+async fn pass<G, U>(
+    guest: &mut G,
+    up: &mut U,
+    mut first: Vec<u8>,
+    ctx: &ProxyCtx,
+    host: &str,
+    port: u16,
+) -> Result<(), String>
+where
+    G: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut from_guest = vec![0u8; 16 * 1024 + 5];
+    let mut from_server = vec![0u8; 16 * 1024];
+    let mut silent = true;
+    // Either side may speak first: ssh, mail and database servers greet their clients.
+    while first.is_empty() {
+        let next = async {
+            tokio::select! {
+                r = guest.read(&mut from_guest) => (true, r.unwrap_or(0)),
+                r = up.read(&mut from_server) => (false, r.unwrap_or(0)),
+            }
+        };
+        let (by_guest, n) = if silent {
+            match tokio::time::timeout(SILENT, next).await {
+                Ok(r) => r,
+                Err(_) => return Ok(()),
+            }
+        } else {
+            next.await
+        };
+        if n == 0 && by_guest {
+            // The client may only be done sending: pass on what the server still says.
+            let _ = up.shutdown().await;
+            while let Ok(Ok(n @ 1..)) =
+                tokio::time::timeout(SILENT, up.read(&mut from_server)).await
+            {
+                if guest.write_all(&from_server[..n]).await.is_err() {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        if by_guest {
+            first.extend_from_slice(&from_guest[..n]);
+        } else if n == 0 || guest.write_all(&from_server[..n]).await.is_err() {
+            return Ok(());
+        }
+        silent = false;
+    }
+
+    let restricted = || !ctx.policy.read().unwrap().unrestricted();
+    let limit = tokio::time::Instant::now() + HEAD_TIMEOUT;
+    let greeting = loop {
+        match sni::greeting(&first) {
+            Greeting::Partial => {}
+            g => break g,
+        }
+        match tokio::time::timeout_at(limit, guest.read(&mut from_guest)).await {
+            Ok(Ok(n @ 1..)) => first.extend_from_slice(&from_guest[..n]),
+            _ => break Greeting::Partial,
+        }
+    };
+    match greeting {
+        Greeting::Hello(Some(name)) => {
+            let name = normalize_host(&name);
+            let looked_into = || {
+                ctx.mitm
+                    .as_ref()
+                    .is_some_and(|m| m.hooks.intercepts(&name, port))
+            };
+            if name != host && (restricted() || looked_into()) {
+                return Err(format!(
+                    "TLS SNI {name} does not match CONNECT target {host}"
+                ));
+            }
+        }
+        Greeting::Partial | Greeting::Malformed if restricted() => {
+            return Err("the TLS greeting is not complete, so its SNI cannot be checked".into());
+        }
+        _ => {}
+    }
+    if up.write_all(&first).await.is_ok() {
+        let _ = tokio::io::copy_bidirectional(guest, up).await;
+    }
+    Ok(())
 }
 
 /// Transparent mode: a TCP stream the guest redirected to `host:port` (a name its DNS shim
@@ -542,6 +669,10 @@ pub async fn dns_check(ctx: &ProxyCtx, name: &str) -> Result<(), String> {
         o.entry.ip = addrs.first().map(|a| a.to_string());
         if !addrs.is_empty() && addrs.iter().all(|a| ctx.forbidden(*a).is_some()) {
             return Err(format!("{name} resolves only to always-denied addresses"));
+        }
+        let denied = |a: &IpAddr| ctx.policy.read().unwrap().denied_ip(*a, None);
+        if let Some(why) = addrs.iter().find_map(denied) {
+            return Err(format!("{name}: {why}"));
         }
         if addrs.is_empty() {
             return Err(format!("{name} has no addresses"));
@@ -821,6 +952,48 @@ pub(crate) async fn read_resp_head<R: AsyncRead + Unpin>(
     })
 }
 
+pub(crate) const BROKEN_OFF: &str = "allowed, broken off while sending";
+
+/// Passes raw bytes both ways after a protocol switch, adding to the counts of `o`.
+pub(crate) async fn splice<G, U>(ctx: &ProxyCtx, o: &mut Outcome, guest: &mut G, up: &mut U)
+where
+    G: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut guest, mut up) = (Counted::new(guest), Counted::new(up));
+    let copy = tokio::io::copy_bidirectional(&mut guest, &mut up);
+    let _ = watched(ctx, &o.entry, copy).await;
+    o.entry.bytes_up += up.written;
+    o.entry.bytes_down += guest.written;
+}
+
+/// Copies a response body, adding to `down` what arrived, also of one that broke off.
+pub(crate) async fn answer_body<R, G>(
+    ctx: &ProxyCtx,
+    o: &Outcome,
+    from: &mut Src<'_, R>,
+    framing: io::Result<Framing>,
+    guest: &mut G,
+    down: &mut u64,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    G: AsyncWrite + Unpin,
+{
+    let mut to = Counted::new(guest);
+    let r = watched(ctx, &o.entry, async {
+        match framing? {
+            Framing::Empty => Ok(0),
+            Framing::Length(n) => from.copy_n(n, &mut to).await,
+            Framing::Chunked => from.copy_chunked(&mut to).await,
+            Framing::UntilClose => from.copy_to_end(&mut to).await,
+        }
+    })
+    .await;
+    *down += to.written;
+    r.map(|_| ())
+}
+
 struct UpstreamConn {
     host: String,
     port: u16,
@@ -972,7 +1145,7 @@ where
                 })
             }
             Err(why) => {
-                let code = if why.contains("always denied") {
+                let code = if why.contains("always denied") || why.contains("denied by rule") {
                     403
                 } else {
                     502
@@ -989,6 +1162,8 @@ where
             }
         }
     }
+    o.entry.verdict = Verdict::Allowed;
+    o.entry.reason = "allowed".into();
     let u = up.as_mut().unwrap();
     let upgrade = header(&head.headers, "upgrade").map(String::from);
     let client_close = has_token(&head.headers, "connection", "close")
@@ -1018,28 +1193,30 @@ where
             .await
             .is_err()
     {
-        return (None, false);
+        o.entry.reason = BROKEN_OFF.into();
+        return (Some(o), false);
     }
     let mut gsrc = Src {
         r: &mut *guest,
         buf: head.rest,
     };
-    let sent = async {
-        u.io.write_all(req.as_bytes()).await?;
-        let body = match req_body {
-            Framing::Length(n) => gsrc.copy_n(n, &mut u.io).await?,
-            Framing::Chunked => gsrc.copy_chunked(&mut u.io).await?,
-            _ => 0,
-        };
-        Ok::<u64, io::Error>(req.len() as u64 + body)
-    }
+    let mut to = Counted::new(&mut u.io);
+    let sent = watched(ctx, &o.entry, async {
+        to.write_all(req.as_bytes()).await?;
+        match req_body {
+            Framing::Length(n) => gsrc.copy_n(n, &mut to).await,
+            Framing::Chunked => gsrc.copy_chunked(&mut to).await,
+            _ => Ok(0),
+        }
+    })
     .await;
+    o.entry.bytes_up = to.written;
     *leftover = std::mem::take(&mut gsrc.buf);
-    let Ok(sent) = sent else {
+    if sent.is_err() {
+        o.entry.reason = BROKEN_OFF.into();
         *up = None;
-        return (None, false);
-    };
-    o.entry.bytes_up = sent;
+        return (Some(o), false);
+    }
     let mut usrc = Src {
         r: &mut u.io,
         buf: std::mem::take(&mut u.buf),
@@ -1057,8 +1234,6 @@ where
         }
     };
     o.entry.status = Some(resp.status);
-    o.entry.verdict = Verdict::Allowed;
-    o.entry.reason = "allowed".into();
     if guest.write_all(&resp.raw).await.is_err() {
         *up = None;
         return (Some(o), false);
@@ -1072,11 +1247,8 @@ where
         if !leftover.is_empty() {
             let _ = io.write_all(leftover).await;
         }
-        let (a, b) = tokio::io::copy_bidirectional(guest, &mut io)
-            .await
-            .unwrap_or((0, 0));
-        o.entry.bytes_up += a;
-        o.entry.bytes_down = down + pending.len() as u64 + b;
+        splice(ctx, &mut o, guest, &mut io).await;
+        o.entry.bytes_down += down + pending.len() as u64;
         return (Some(o), false);
     }
     let framing = if is_head || resp.status == 204 || resp.status == 304 {
@@ -1085,24 +1257,14 @@ where
         body_framing(&resp.headers, false)
     };
     let until_close = matches!(framing, Ok(Framing::UntilClose));
-    let copied = match framing {
-        Ok(Framing::Empty) => Ok(0),
-        Ok(Framing::Length(n)) => usrc.copy_n(n, guest).await,
-        Ok(Framing::Chunked) => usrc.copy_chunked(guest).await,
-        // The body ends at close: this connection cannot carry another response.
-        Ok(Framing::UntilClose) => usrc.copy_to_end(guest).await,
-        Err(e) => Err(e),
-    };
+    // A body that ends at close: this connection cannot carry another response.
+    let copied = answer_body(ctx, &o, &mut usrc, framing, guest, &mut down).await;
     u.buf = std::mem::take(&mut usrc.buf);
-    match copied {
-        Ok(n) => down += n,
-        Err(_) => {
-            o.entry.bytes_down = down;
-            *up = None;
-            return (Some(o), false);
-        }
-    }
     o.entry.bytes_down = down;
+    if copied.is_err() {
+        *up = None;
+        return (Some(o), false);
+    }
     let upstream_close = until_close || has_token(&resp.headers, "connection", "close");
     if upstream_close {
         *up = None;

@@ -76,11 +76,16 @@ async fn harness(policy: Policy) -> Harness {
             let got = got.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 65536];
+                let mut upload = false;
                 loop {
                     let n = s.read(&mut buf).await.unwrap_or(0);
                     got.lock().unwrap().push(buf[..n].to_vec());
                     if n == 0 {
                         break;
+                    }
+                    upload |= buf.starts_with(b"POST ");
+                    if upload {
+                        continue;
                     }
                     if buf.starts_with(b"GET /chunked") {
                         let _ = s
@@ -474,4 +479,142 @@ async fn plain_http_keep_alive_reuses_the_upstream_and_logs_each_request() {
         ]
     );
     assert_eq!(log[1].status, Some(200));
+}
+
+/// Sends `parts` with a pause between them, then hangs up.
+async fn drip(h: &Harness, parts: &[&[u8]]) -> String {
+    let (mut client, server) = duplex(1 << 20);
+    let task = tokio::spawn(serve(server, h.ctx.clone()));
+    let mut out = vec![];
+    let mut buf = vec![0u8; 65536];
+    for p in parts {
+        if client.write_all(p).await.is_err() {
+            break;
+        }
+        let wait = std::time::Duration::from_millis(20);
+        while let Ok(Ok(n @ 1..)) = tokio::time::timeout(wait, client.read(&mut buf)).await {
+            out.extend_from_slice(&buf[..n]);
+        }
+    }
+    drop(client);
+    task.await.unwrap();
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn sent(h: &Harness) -> usize {
+    h.upstream_got.lock().unwrap().iter().map(Vec::len).sum()
+}
+
+/// A request that breaks off has already carried data out: it is in the log, with its size.
+#[tokio::test]
+async fn a_request_that_breaks_off_is_logged() {
+    let post = "POST http://allowed.test/up HTTP/1.1\r\n";
+    for (head, body) in [
+        (
+            "Transfer-Encoding: chunked\r\n\r\n",
+            "7\r\nproject\r\nzz\r\n",
+        ),
+        ("Content-Length: 5000\r\n\r\n", "project"),
+    ] {
+        let h = harness(Policy::profile("open").unwrap()).await;
+        let head = format!("{post}{head}");
+        drip(&h, &[head.as_bytes(), body.as_bytes()]).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let got = String::from_utf8_lossy(&h.upstream_got.lock().unwrap().concat()).into_owned();
+        assert!(got.contains("project"), "{got}");
+        let log = h.log.lock().unwrap();
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert_eq!(log[0].verdict, Verdict::Allowed);
+        assert!(log[0].reason.contains("broken off"), "{}", log[0].reason);
+        assert_eq!(log[0].bytes_up, got.len() as u64);
+    }
+}
+
+#[tokio::test]
+async fn a_slow_upload_is_logged_while_it_lasts() {
+    let h = harness(Policy::profile("open").unwrap()).await;
+    let (mut client, server) = duplex(1 << 16);
+    let task = tokio::spawn(serve(server, h.ctx.clone()));
+    client
+        .write_all(b"POST http://allowed.test/up HTTP/1.1\r\nContent-Length: 50\r\n\r\nsome")
+        .await
+        .unwrap();
+    while sent(&h) == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    tokio::time::pause();
+    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    assert!(h.log.lock().unwrap()[0].reason.contains("still open"));
+    drop(client);
+    task.await.unwrap();
+    assert_eq!(h.log.lock().unwrap().len(), 2);
+}
+
+/// `pocket deny` with an address range holds for every way to write an address in it.
+#[tokio::test]
+async fn a_denied_range_holds_for_names_too() {
+    for rule in ["93.184.215.0/24", PUBLIC, "93.184.215.0/24:443"] {
+        let mut pol = Policy::profile("open").unwrap();
+        pol.deny.push(Rule::parse(rule).unwrap());
+        let h = harness(pol).await;
+        for target in ["allowed.test:443", "93.184.215.14:443"] {
+            let req = format!("CONNECT {target} HTTP/1.1\r\n\r\n");
+            let out = talk(&h, req.as_bytes(), b"").await;
+            assert!(out.starts_with("HTTP/1.1 403"), "{rule} {target}: {out}");
+        }
+        let looked_up = pocket_net::proxy::dns_check(&h.ctx, "allowed.test").await;
+        assert_eq!(looked_up.is_ok(), rule.ends_with(":443"), "{rule}");
+        assert!(h.conn.seen.lock().unwrap().is_empty());
+    }
+    let mut pol = Policy::profile("open").unwrap();
+    pol.deny.push(Rule::parse("93.184.215.0/24").unwrap());
+    for ip in ["64:ff9b::5db8:d70e", "2002:5db8:d70e::1"] {
+        assert!(pol.denied_ip(ip.parse().unwrap(), Some(443)).is_some());
+    }
+    assert!(pol.denied_ip("1.1.1.1".parse().unwrap(), None).is_none());
+}
+
+/// Neither pieces nor a server that speaks first get a greeting past the check of its name.
+#[tokio::test]
+async fn a_greeting_in_pieces_is_still_checked() {
+    let connect = b"CONNECT allowed.test:443 HTTP/1.1\r\n\r\n";
+    let evil = hello("evil.test");
+    let records: Vec<u8> = evil[5..]
+        .iter()
+        .flat_map(|b| [0x16, 3, 1, 0, 1, *b])
+        .collect();
+    for parts in [
+        vec![&connect[..], &evil[..1], &evil[1..]],
+        vec![&connect[..], &evil[..5], &evil[5..60], &evil[60..]],
+        vec![&connect[..], &records[..]],
+        vec![&connect[..], &evil[..40]],
+        vec![&connect[..], &[0x16, 3, 1, 0, 0], &evil[..]],
+    ] {
+        let h = harness(wildcard()).await;
+        drip(&h, &parts).await;
+        assert_eq!(sent(&h), 0, "bytes were forwarded");
+        let e = h.log.lock().unwrap()[0].clone();
+        assert_eq!(e.verdict, Verdict::Denied);
+        assert!(e.reason.contains("SNI"), "{}", e.reason);
+    }
+    let h = harness(wildcard()).await;
+    let good = hello("allowed.test");
+    let out = drip(&h, &[connect, &good[..3], &good[3..]]).await;
+    assert!(out.ends_with("tls-reply"), "{out}");
+}
+
+#[tokio::test]
+async fn a_connection_without_a_word_does_not_stay_open() {
+    let h = harness(Policy::profile("open").unwrap()).await;
+    let (mut client, server) = duplex(1 << 16);
+    let task = tokio::spawn(serve(server, h.ctx.clone()));
+    client
+        .write_all(b"CONNECT allowed.test:9000 HTTP/1.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut b = [0u8; 256];
+    assert!(client.read(&mut b).await.unwrap() > 0);
+    tokio::time::pause();
+    let hour = std::time::Duration::from_secs(3600);
+    tokio::time::timeout(hour, task).await.unwrap().unwrap();
 }

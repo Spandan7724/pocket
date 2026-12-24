@@ -166,29 +166,24 @@ pub fn forbidden_ip(ip: IpAddr) -> Option<&'static str> {
             if seg[0] == 0x2001 && seg[1] == 0 {
                 return Some("Teredo tunnel");
             }
-            // NAT64 (64:ff9b::/96) and 6to4 (2002::/16) embed IPv4 addresses.
-            if seg[0] == 0x64 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0] {
-                let v4 = Ipv4Addr::new(
-                    (seg[6] >> 8) as u8,
-                    seg[6] as u8,
-                    (seg[7] >> 8) as u8,
-                    seg[7] as u8,
-                );
-                return forbidden_v4(v4);
-            }
-            if seg[0] == 0x2002 {
-                let v4 = Ipv4Addr::new(
-                    (seg[1] >> 8) as u8,
-                    seg[1] as u8,
-                    (seg[2] >> 8) as u8,
-                    seg[2] as u8,
-                );
-                if let Some(r) = forbidden_v4(v4) {
-                    return Some(r);
-                }
-            }
-            forbidden_v6(v6)
+            embedded_v4(v6)
+                .and_then(forbidden_v4)
+                .or_else(|| match seg {
+                    [0x64, 0xff9b, 0, 0, 0, 0, ..] => None,
+                    _ => forbidden_v6(v6),
+                })
         }
+    }
+}
+
+/// The IPv4 address inside a NAT64 (64:ff9b::/96), 6to4 (2002::/16) or mapped address.
+fn embedded_v4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    let s = v6.segments();
+    let v4 = |a: u16, b: u16| Ipv4Addr::from(u32::from(a) << 16 | u32::from(b));
+    match s {
+        [0x64, 0xff9b, 0, 0, 0, 0, a, b] => Some(v4(a, b)),
+        [0x2002, a, b, ..] => Some(v4(a, b)),
+        _ => v6.to_ipv4_mapped(),
     }
 }
 
@@ -385,6 +380,26 @@ impl Policy {
         self.any_port
             && self.deny.is_empty()
             && self.allow.iter().any(|r| r.pattern == Pattern::Any)
+    }
+
+    /// The rule that denies a resolved address, however its name was written. `None` as the port
+    /// asks for rules that deny every port.
+    pub fn denied_ip(&self, ip: IpAddr, port: Option<u16>) -> Option<String> {
+        let inner = match ip {
+            IpAddr::V6(v6) => embedded_v4(v6).map(IpAddr::V4),
+            IpAddr::V4(_) => None,
+        };
+        self.deny
+            .iter()
+            .filter(|r| r.port.is_none() || r.port == port)
+            .find(|r| match &r.pattern {
+                Pattern::Cidr(net, len) => [Some(ip), inner]
+                    .into_iter()
+                    .flatten()
+                    .any(|ip| in_cidr(ip, *net, *len)),
+                _ => false,
+            })
+            .map(|r| format!("denied by rule {:?}", r.pattern))
     }
 
     /// Whether `host` may be looked up at all (transparent-mode DNS): not denied, and some
