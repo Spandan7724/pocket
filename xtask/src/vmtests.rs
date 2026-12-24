@@ -34,6 +34,11 @@ const LARGE: &[(&str, u64)] = &[
         "layers::two_vms_share_one_tools_layer_and_update_apart",
         4300,
     ),
+    (
+        "setup::every_agent_updates_itself_and_languages_are_there",
+        3000,
+    ),
+    ("hostport::one_host_port_and_only_while_it_is_open", 2200),
     ("speed::unusable_hibernation_memory_costs_no_files", 2100),
     (
         "egress::package_managers_work_through_the_dev_profile",
