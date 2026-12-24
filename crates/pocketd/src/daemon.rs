@@ -224,6 +224,9 @@ pub struct Meta {
     /// Otherwise its size is that of the settings, at each full start.
     #[serde(default)]
     pub follows_settings: bool,
+    /// The repository inside has no copy of the host's identity (any more).
+    #[serde(default)]
+    pub repo_identity: bool,
 }
 
 pub type EventRx = tokio::sync::mpsc::UnboundedReceiver<GuestEvent>;

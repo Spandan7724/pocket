@@ -250,7 +250,7 @@ pub async fn refresh_index(live: &Live) -> R<()> {
         .map(drop)
 }
 
-/// User identity.
+/// The repository's own identity; without one, the one from `setup` holds, which the whole VM has.
 async fn finish(live: &Live, info: &RepoInfo) -> R<()> {
     let set = async |key, value: &Option<String>| match value {
         Some(v) => run(
@@ -261,7 +261,12 @@ async fn finish(live: &Live, info: &RepoInfo) -> R<()> {
         )
         .await
         .map(drop),
-        None => Ok(()),
+        // A template's repository can have the one of an earlier VM.
+        None => {
+            let script = "git -C \"$1\" config --local --unset-all \"$2\" || true";
+            let argv = ["/bin/sh", "-c", script, "sh", &live.dir, key];
+            run(live, &argv, None, "git config").await.map(drop)
+        }
     };
     set("user.name", &info.user_name).await?;
     set("user.email", &info.user_email).await

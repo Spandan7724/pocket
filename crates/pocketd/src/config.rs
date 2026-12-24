@@ -2,7 +2,7 @@
 //! environment overrides (`POCKET_POOL_SIZE`, `POCKET_POOL_MAX_MEMORY`, `POCKET_IDLE_PAUSE`,
 //! `POCKET_IDLE_HIBERNATE`, `POCKET_IDLE_TICK`; the tick also drives session-state notifications).
 
-use pocket_proto::rpc::parse_duration_ms;
+use pocket_proto::rpc::{Settings, parse_duration_ms};
 
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -95,10 +95,10 @@ pub const VM: VmSize = VmSize {
 /// `[vm]`. `None`: the file cannot be read and never could.
 pub fn vm_size() -> Option<VmSize> {
     let doc = settled().ok()?;
-    Some(doc.map_or(VM, |d| vm_size_from(&d)))
+    Some(doc.map_or(VM, |d| vm_size_from(&d, VM)))
 }
 
-fn vm_size_from(doc: &toml_edit::DocumentMut) -> VmSize {
+fn vm_size_from(doc: &toml_edit::DocumentMut, other: VmSize) -> VmSize {
     let get = |k: &str| doc.get("vm").and_then(|t| t.get(k));
     let mib = |k: &str| get(k).and_then(|v| v.as_str()).and_then(parse_mib);
     VmSize {
@@ -106,44 +106,50 @@ fn vm_size_from(doc: &toml_edit::DocumentMut) -> VmSize {
             .and_then(|v| v.as_integer())
             .and_then(|n| u8::try_from(n).ok())
             .filter(|n| (1..=64).contains(n))
-            .unwrap_or(VM.cpus),
+            .unwrap_or(other.cpus),
         memory_mib: mib("memory")
             .and_then(|n| u32::try_from(n).ok())
             .filter(|n| (256..=1 << 20).contains(n))
-            .unwrap_or(VM.memory_mib),
+            .unwrap_or(other.memory_mib),
         disk_mib: mib("disk")
             .filter(|n| (1024..=1 << 24).contains(n))
-            .unwrap_or(VM.disk_mib),
+            .unwrap_or(other.disk_mib),
     }
 }
 
 /// `[shell]`: program and whether its settings go along.
 pub fn shell() -> (Option<String>, bool) {
-    settled()
-        .ok()
-        .flatten()
-        .map_or((None, false), |d| shell_from(&d))
+    settled().ok().flatten().map_or((None, false), |d| {
+        let (program, copy) = shell_from(&d);
+        (program, copy.unwrap_or(false))
+    })
 }
 
-fn shell_from(doc: &toml_edit::DocumentMut) -> (Option<String>, bool) {
+fn shell_from(doc: &toml_edit::DocumentMut) -> (Option<String>, Option<bool>) {
     let get = |k: &str| doc.get("shell").and_then(|t| t.get(k));
     (
         get("program")
             .and_then(|v| v.as_str())
             .filter(|s| crate::shellcfg::SHELLS.contains(s))
             .map(String::from),
-        get("copy_settings")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
+        get("copy_settings").and_then(|v| v.as_bool()),
     )
 }
 
-/// `[git]` name and email.
+/// Whether `setup` ever saved its answers.
+fn set_up(doc: &toml_edit::DocumentMut) -> bool {
+    doc.get("vm").is_some()
+}
+
+/// `[git]` name and email; before `setup`, the host's own.
 pub fn git_identity() -> (Option<String>, Option<String>) {
-    settled()
-        .ok()
-        .flatten()
-        .map_or((None, None), |d| git_from(&d))
+    let doc = settled().ok().flatten();
+    let (name, email) = doc.as_ref().map_or((None, None), git_from);
+    if doc.as_ref().is_some_and(set_up) {
+        return (name, email);
+    }
+    let host = pocket_git::identity();
+    (name.or(host.0), email.or(host.1))
 }
 
 fn git_from(doc: &toml_edit::DocumentMut) -> (Option<String>, Option<String>) {
@@ -154,41 +160,69 @@ fn git_from(doc: &toml_edit::DocumentMut) -> (Option<String>, Option<String>) {
     (get("name"), get("email"))
 }
 
-/// The saved answers of `setup`; `None` when it never ran.
-pub fn settings() -> Result<Option<pocket_proto::rpc::Settings>, String> {
-    read()?.map_or(Ok(None), |d| settings_from(&d))
+/// The answers in the file, and whether `setup` saved them. Until it did, `suggest` fills in
+/// what is not there; it is given the agents that are.
+pub fn settings(
+    suggest: impl FnOnce(Option<Vec<String>>) -> Settings,
+) -> Result<(Settings, bool), String> {
+    let doc = read()?.unwrap_or_default();
+    if set_up(&doc) {
+        return Ok((settings_from(&doc, nothing_chosen())?, true));
+    }
+    let other = suggest(strings_in(&doc, "tools", "agents"));
+    Ok((settings_from(&doc, other)?, false))
 }
 
-fn settings_from(
-    doc: &toml_edit::DocumentMut,
-) -> Result<Option<pocket_proto::rpc::Settings>, String> {
-    if doc.get("vm").is_none() {
-        return Ok(None);
-    }
-    let size = vm_size_from(doc);
-    let (shell, shell_settings) = shell_from(doc);
-    let (git_name, git_email) = git_from(doc);
-    Ok(Some(pocket_proto::rpc::Settings {
-        agents: strings(doc, "tools", "agents"),
-        languages: strings(doc, "tools", "languages"),
-        logins: strings(doc, "logins", "agents"),
-        copy_logins: strings(doc, "logins", "copy"),
-        git_name,
-        git_email,
-        shell: shell
-            .or_else(crate::account::login_shell)
+/// What a file means that leaves everything out.
+fn nothing_chosen() -> Settings {
+    Settings {
+        agents: vec![],
+        languages: vec![],
+        logins: vec![],
+        copy_logins: vec![],
+        git_name: None,
+        git_email: None,
+        shell: crate::account::login_shell()
             .filter(|s| crate::shellcfg::SHELLS.contains(&s.as_str()))
             .unwrap_or_else(|| "bash".into()),
-        shell_settings,
+        shell_settings: false,
+        cpus: VM.cpus,
+        memory_mib: VM.memory_mib,
+        disk_mib: VM.disk_mib,
+        model_port: None,
+    }
+}
+
+fn settings_from(doc: &toml_edit::DocumentMut, other: Settings) -> Result<Settings, String> {
+    let size = vm_size_from(
+        doc,
+        VmSize {
+            cpus: other.cpus,
+            memory_mib: other.memory_mib,
+            disk_mib: other.disk_mib,
+        },
+    );
+    let (shell, shell_settings) = shell_from(doc);
+    let (git_name, git_email) = git_from(doc);
+    let list = |table, key, other| strings_in(doc, table, key).unwrap_or(other);
+    Ok(Settings {
+        agents: list("tools", "agents", other.agents),
+        languages: list("tools", "languages", other.languages),
+        logins: list("logins", "agents", other.logins),
+        copy_logins: list("logins", "copy", other.copy_logins),
+        git_name: git_name.or(other.git_name),
+        git_email: git_email.or(other.git_email),
+        shell: shell.unwrap_or(other.shell),
+        shell_settings: shell_settings.unwrap_or(other.shell_settings),
         cpus: size.cpus,
         memory_mib: size.memory_mib,
         disk_mib: size.disk_mib,
-        model_port: model_port_from(doc)?,
-    }))
+        model_port: model_port_from(doc)?.or(other.model_port),
+    })
 }
 
 /// Writes the answers into the file, leaving everything else in it as it is.
-pub fn save(s: &pocket_proto::rpc::Settings) -> Result<(), String> {
+pub fn save(s: &Settings) -> Result<(), String> {
     let mut doc = read()?.unwrap_or_default();
     write_settings(&mut doc, s);
     let path = path();
@@ -207,7 +241,7 @@ pub fn save(s: &pocket_proto::rpc::Settings) -> Result<(), String> {
         })
 }
 
-fn write_settings(doc: &mut toml_edit::DocumentMut, s: &pocket_proto::rpc::Settings) {
+fn write_settings(doc: &mut toml_edit::DocumentMut, s: &Settings) {
     use toml_edit::{Array, Item, value};
     let list = |v: &[String]| value(v.iter().collect::<Array>());
     let gb = |mib: u64| match mib % 1024 {
@@ -318,15 +352,16 @@ fn model_port_from(doc: &toml_edit::DocumentMut) -> Result<Option<u16>, String> 
 }
 
 fn strings(doc: &toml_edit::DocumentMut, table: &str, key: &str) -> Vec<String> {
-    doc.get(table)
-        .and_then(|t| t.get(key))
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default()
+    strings_in(doc, table, key).unwrap_or_default()
+}
+
+fn strings_in(doc: &toml_edit::DocumentMut, table: &str, key: &str) -> Option<Vec<String>> {
+    let a = doc.get(table)?.get(key)?.as_array()?;
+    Some(
+        a.iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect(),
+    )
 }
 
 fn tools_from(doc: &toml_edit::DocumentMut) -> crate::tools::Choice {
@@ -412,12 +447,8 @@ mod tests {
             "# mine\n[idle]\npause_after = \"10m\"\n\n[vm]\ncpus = 2 # few\n"
                 .parse()
                 .unwrap();
-        assert!(
-            settings_from(&"[idle]\n".parse().unwrap())
-                .unwrap()
-                .is_none()
-        );
-        let s = pocket_proto::rpc::Settings {
+        assert!(!set_up(&"[idle]\n".parse().unwrap()));
+        let s = Settings {
             agents: vec!["mu".into(), "pi@1.2.3".into()],
             languages: vec!["go".into()],
             logins: vec!["mu".into()],
@@ -439,8 +470,9 @@ mod tests {
         );
         assert!(text.contains("cpus = 6 # few"), "{text}");
         let again: toml_edit::DocumentMut = text.parse().unwrap();
-        assert_eq!(settings_from(&again).unwrap(), Some(s.clone()));
-        let less = pocket_proto::rpc::Settings {
+        assert!(set_up(&again));
+        assert_eq!(settings_from(&again, nothing_chosen()).unwrap(), s);
+        let less = Settings {
             git_name: None,
             git_email: None,
             model_port: None,
@@ -453,7 +485,36 @@ mod tests {
             !text.contains("[git]") && !text.contains("[host]"),
             "{text}"
         );
-        assert_eq!(settings_from(&doc).unwrap(), Some(less));
+        assert_eq!(settings_from(&doc, nothing_chosen()).unwrap(), less);
+    }
+
+    /// Written by hand before `setup` ever ran.
+    #[test]
+    fn suggestions_only_fill_what_the_file_leaves_out() {
+        let doc = "[tools]\nagents = [\"pi\"]\n[logins]\nagents = []\n[git]\nname = \"Sam\"\n\
+                   [shell]\ncopy_settings = false\n[host]\nmodel_port = 8000\n";
+        let doc = doc.parse().unwrap();
+        assert!(!set_up(&doc));
+        let suggested = Settings {
+            agents: vec!["mu".into()],
+            languages: vec!["go".into()],
+            logins: vec!["mu".into()],
+            git_name: Some("Other".into()),
+            git_email: Some("other@example.com".into()),
+            shell: "fish".into(),
+            shell_settings: true,
+            memory_mib: 8192,
+            ..nothing_chosen()
+        };
+        let want = Settings {
+            agents: vec!["pi".into()],
+            logins: vec![],
+            git_name: Some("Sam".into()),
+            shell_settings: false,
+            model_port: Some(8000),
+            ..suggested.clone()
+        };
+        assert_eq!(settings_from(&doc, suggested).unwrap(), want);
     }
 
     #[test]

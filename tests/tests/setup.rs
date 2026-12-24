@@ -399,3 +399,103 @@ fn copies_stay_out_of_disk_templates() {
 fn copies_stay_out_of_snapshots() {
     copies_stay_out_of_templates(true);
 }
+
+/// Settings written by hand count before `setup` ever ran, and nothing replaces them.
+#[test]
+fn settings_written_by_hand_before_setup_stay() {
+    let env = Env::new("byhand", &std::env::temp_dir()).untouched();
+    let text = "# mine\n[tools]\nagents = [\"pi\"]\n\n[host]\nmodel_port = 8123\n";
+    std::fs::create_dir_all(env.config().parent().unwrap()).unwrap();
+    std::fs::write(env.config(), text).unwrap();
+    let o = env.pocket(&["config", "--cpus", "1"]);
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(
+        !o.status.success() && said.contains("pocket setup"),
+        "{said}"
+    );
+    assert_eq!(std::fs::read_to_string(env.config()).unwrap(), text);
+    let shown = env.json(&["config"]);
+    assert_eq!(shown["agents"], serde_json::json!(["pi"]), "{shown}");
+    assert_eq!(shown["model_port"], 8123, "{shown}");
+    env.ok(&["daemon", "stop"]);
+}
+
+fn git(dir: &Path, home: &Path, args: &[&str]) {
+    let o = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("HOME", home)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{args:?}: {o:?}");
+}
+
+/// The name from `setup` signs commits in a project, unless the project has its own.
+#[test]
+fn commits_in_a_project_have_the_name_from_setup() {
+    let Some(a) = kvm_or_skip() else { return };
+    let env = Env::new("whose", a.system.parent().unwrap());
+    let home = env.root.join("home");
+    let conf = "[user]\nname = Host Name\nemail = host@example.com\n\
+                [includeIf \"gitdir:~/work/\"]\npath = work.inc\n";
+    put(&env, ".gitconfig", conf);
+    put(&env, "work.inc", "[user]\nemail = sam@work.example.com\n");
+    for (dir, own) in [("app", false), ("work/api", false), ("own", true)] {
+        put(&env, &format!("{dir}/a.txt"), "a\n");
+        let dir = home.join(dir);
+        git(&dir, &home, &["init", "-q", "-b", "main"]);
+        git(&dir, &home, &["add", "."]);
+        git(&dir, &home, &["commit", "-qm", "first"]);
+        if own {
+            git(&dir, &home, &["config", "user.name", "Project Name"]);
+        }
+    }
+    let set = [
+        "config",
+        "--git-name",
+        "Sam",
+        "--git-email",
+        "sam@example.com",
+    ];
+    env.ok(&set);
+    let vm = |n: &str| format!("who-{n}-{}", std::process::id());
+    let who =
+        "git -C \"$1\" commit -q --allow-empty -m x && git -C \"$1\" log -1 --format='%an <%ae>'";
+    let new = |n: &str, dir: &str| {
+        let repo = home.join(dir);
+        let repo = repo.to_str().unwrap();
+        env.ok(&["new", &vm(n), "--repo", repo, "--detach"]);
+    };
+    let commits = |n: &str| {
+        let dir = inside(&env, &vm(n), &["pwd"]);
+        inside(&env, &vm(n), &["sh", "-c", who, "sh", &dir])
+    };
+    std::thread::scope(|s| {
+        for (n, dir) in [("app", "app"), ("work", "work/api"), ("own", "own")] {
+            s.spawn(move || new(n, dir));
+        }
+    });
+    assert_eq!(commits("app"), "Sam <sam@example.com>");
+    assert_eq!(commits("work"), "Sam <sam@work.example.com>");
+    assert_eq!(commits("own"), "Project Name <sam@example.com>");
+
+    // A VM from before has the host's name in its repository.
+    let dir = inside(&env, &vm("app"), &["pwd"]);
+    let old = "git -C \"$1\" config user.name 'Host Name'; git -C \"$1\" config user.email host@example.com";
+    inside(&env, &vm("app"), &["sh", "-c", old, "sh", &dir]);
+    assert_eq!(commits("app"), "Host Name <host@example.com>");
+    env.ok(&["stop", &vm("app")]);
+    env.ok(&["daemon", "stop"]);
+    let py = "import json,sqlite3,sys\nc=sqlite3.connect(sys.argv[1])\n\
+              for i,m in c.execute('select id,meta_json from pockets').fetchall():\n\
+              \x20m=json.loads(m); assert m.pop('repo_identity')\n\
+              \x20c.execute('update pockets set meta_json=? where id=?',(json.dumps(m),i))\nc.commit()";
+    let db = env.root.join("data/pocket/state.db");
+    let o = std::process::Command::new("python3")
+        .args(["-c", py, db.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    env.ok(&["start", &vm("app")]);
+    assert_eq!(commits("app"), "Sam <sam@example.com>");
+}

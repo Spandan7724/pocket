@@ -97,8 +97,20 @@ pub struct RepoInfo {
     pub head: Option<String>,
     pub branch: Option<String>,
     pub origin: Option<String>,
+    /// Only where this repository has its own, see [`identity`].
     pub user_name: Option<String>,
     pub user_email: Option<String>,
+}
+
+/// The user's name and email outside any repository.
+pub fn identity() -> (Option<String>, Option<String>) {
+    (everywhere("user.name"), everywhere("user.email"))
+}
+
+fn everywhere(key: &str) -> Option<String> {
+    text(Path::new("/"), &["config", "--get", key])
+        .ok()
+        .filter(|s| !s.is_empty())
 }
 
 pub fn repo_info(path: &Path) -> Result<RepoInfo, GitError> {
@@ -113,12 +125,18 @@ pub fn repo_info(path: &Path) -> Result<RepoInfo, GitError> {
     })?;
     let toplevel = PathBuf::from(top);
     let opt = |args: &[&str]| text(&toplevel, args).ok().filter(|s| !s.is_empty());
+    // Its own is in the repository, or comes with an `includeIf` for its folder.
+    let own = |key: &str| {
+        let here = opt(&["config", "--get", key])?;
+        let local = opt(&["config", "--local", "--get", key]).is_some();
+        (local || everywhere(key).as_ref() != Some(&here)).then_some(here)
+    };
     Ok(RepoInfo {
         head: opt(&["rev-parse", "--verify", "-q", "HEAD"]),
         branch: opt(&["symbolic-ref", "--short", "-q", "HEAD"]),
         origin: opt(&["config", "--get", "remote.origin.url"]),
-        user_name: opt(&["config", "--get", "user.name"]),
-        user_email: opt(&["config", "--get", "user.email"]),
+        user_name: own("user.name"),
+        user_email: own("user.email"),
         toplevel,
     })
 }

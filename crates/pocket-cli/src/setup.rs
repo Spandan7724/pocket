@@ -330,6 +330,11 @@ pub fn config(c: &mut Client, args: &ConfigArgs, j: bool) -> Result<u8> {
         show(&info, j);
         return Ok(0);
     }
+    if given && !info.configured {
+        return Err(CliError::usage("pocket is not set up yet").hint(
+            "run `pocket setup` first; it takes the same options, and `--yes` for the suggestions",
+        ));
+    }
     let answers = match given {
         true => args.settings.apply(&info)?,
         false => match form(&info)? {

@@ -284,6 +284,10 @@ pub async fn provision(
         "configure git",
     )
     .await?;
+    if !meta.repo_identity {
+        old_identity(guest, rec, meta).await?;
+        meta.repo_identity = true;
+    }
     crate::logins::deliver(d, guest, &rec.info.name, meta, hooks).await?;
     if let Some(auth) = chat {
         write_home_file(
@@ -303,6 +307,33 @@ pub async fn provision(
         meta.provisioned = true;
     }
     Ok(())
+}
+
+/// VMs made earlier have the host's identity in their repository, where it hides the one from
+/// `setup`.
+async fn old_identity(guest: &GuestConn, rec: &PocketRecord, meta: &Meta) -> R<()> {
+    let Some(repo) = &rec.info.repo_path else {
+        return Ok(());
+    };
+    let own = pocket_git::repo_info(repo).map_or((None, None), |i| (i.user_name, i.user_email));
+    let host = pocket_git::identity();
+    let old = |own: Option<String>, host: Option<String>| match own {
+        Some(_) => String::new(),
+        None => host.unwrap_or_default(),
+    };
+    let dir = meta.project_path.as_deref().unwrap_or("/work");
+    let script = "cd \"$1\" 2>/dev/null && [ -e .git ] || exit 0\n\
+         for p in \"user.name=$2\" \"user.email=$3\"; do\n\
+           k=\"${p%%=*}\"; v=\"${p#*=}\"\n\
+           [ -z \"$v\" ] || [ \"$(git config --local --get \"$k\")\" != \"$v\" ] || git config --local --unset-all \"$k\"\n\
+         done; exit 0";
+    let (name, email) = (old(own.0, host.0), old(own.1, host.1));
+    let args = [dir, &name, &email];
+    let user = meta.user.as_deref();
+    let what = "update the repository's git identity";
+    sh_args(guest, user, script, &args, vec![], what)
+        .await
+        .map(drop)
 }
 
 /// The settings of the chosen shell (V29), once, when the VM is made.

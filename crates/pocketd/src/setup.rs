@@ -16,8 +16,10 @@ use crate::logins::{self, Secret};
 use crate::{presets, shellcfg, tools};
 
 /// Suggested limits (V13): 4 CPUs, a quarter of the memory between 2 and 8 GB, 50 GB disk.
+/// Never more than [`check_size`] takes: "2 GB" machines have a little less.
 fn suggested_size(cpus: u16, memory_mib: u64) -> (u8, u32, u64) {
     let memory = (memory_mib / 4 / 1024).clamp(2, 8) * 1024;
+    let memory = memory.min((memory_mib / 512).max(1) * 512);
     (cpus.clamp(1, 4) as u8, memory as u32, 50 << 10)
 }
 
@@ -80,16 +82,6 @@ fn host_logins(d: &Daemon) -> Vec<HostLogin> {
     out
 }
 
-fn git_config(key: &str) -> Option<String> {
-    let o = std::process::Command::new("git")
-        .args(["config", "--global", "--get", key])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    let v = String::from_utf8(o.stdout).ok()?.trim().to_string();
-    (o.status.success() && !v.is_empty()).then_some(v)
-}
-
 pub fn info(d: &Daemon) -> R<SetupInfo> {
     let home = crate::provision::home();
     let logins = host_logins(d);
@@ -115,31 +107,31 @@ pub fn info(d: &Daemon) -> R<SetupInfo> {
                 .collect(),
         })
         .collect();
-    let saved = config::settings().map_err(|e| err(ErrorCode::BadRequest, e))?;
-    let configured = saved.is_some();
-    let settings = saved.unwrap_or_else(|| {
-        let mut chosen: Vec<String> = agents
-            .iter()
-            .filter(|a| a.found)
-            .map(|a| a.name.clone())
-            .collect();
-        if chosen.is_empty() {
-            chosen.push(agents[0].name.clone());
-        }
+    let suggest = |chosen: Option<Vec<String>>| {
+        let chosen = chosen.unwrap_or_else(|| {
+            let found = agents.iter().filter(|a| a.found).map(|a| a.name.clone());
+            let mut v: Vec<String> = found.collect();
+            if v.is_empty() {
+                v.push(agents[0].name.clone());
+            }
+            v
+        });
+        let has = |n: &str| chosen.iter().any(|c| c.split('@').next() == Some(n));
         let (cpus, memory_mib, disk_mib) = suggested_size(cpus, memory);
         let shell = crate::account::login_shell().unwrap_or_default();
+        let (git_name, git_email) = pocket_git::identity();
         Settings {
             logins: logins::AGENTS
                 .iter()
                 .map(|a| a.name().to_string())
-                .filter(|a| chosen.contains(a))
+                .filter(|a| has(a))
                 .filter(|a| logins.iter().any(|l| &l.agent == a && l.problem.is_none()))
                 .collect(),
             agents: chosen,
             languages: vec![],
             copy_logins: vec![],
-            git_name: git_config("user.name"),
-            git_email: git_config("user.email"),
+            git_name,
+            git_email,
             shell: match shellcfg::SHELLS.contains(&shell.as_str()) {
                 true => shell,
                 false => "bash".into(),
@@ -150,7 +142,9 @@ pub fn info(d: &Daemon) -> R<SetupInfo> {
             disk_mib,
             model_port: None,
         }
-    });
+    };
+    let (settings, configured) =
+        config::settings(suggest).map_err(|e| err(ErrorCode::BadRequest, e))?;
     Ok(SetupInfo {
         configured,
         settings,
@@ -343,6 +337,9 @@ mod tests {
         assert_eq!(suggested_size(32, 31_000), (4, 7 << 10, 50 << 10));
         assert_eq!(suggested_size(2, 4_000), (2, 2 << 10, 50 << 10));
         assert_eq!(suggested_size(64, 256_000), (4, 8 << 10, 50 << 10));
+        // What the kernel keeps for itself is missing from a "2 GB" machine.
+        assert_eq!(suggested_size(2, 1_950), (2, 1536, 50 << 10));
+        assert_eq!(suggested_size(1, 900), (1, 512, 50 << 10));
         assert_eq!(
             (size(4096).as_str(), size(1536).as_str()),
             ("4 GB", "1536 MB")
