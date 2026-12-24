@@ -57,9 +57,25 @@ fn read() -> Result<Option<toml_edit::DocumentMut>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
-    text.parse()
-        .map(Some)
-        .map_err(|e| format!("{}: {e}", path.display()))
+    let doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    *last_good() = Some(doc.clone());
+    Ok(Some(doc))
+}
+
+fn last_good() -> std::sync::MutexGuard<'static, Option<toml_edit::DocumentMut>> {
+    static LAST: std::sync::Mutex<Option<toml_edit::DocumentMut>> = std::sync::Mutex::new(None);
+    LAST.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// For VMs on their way while the file is being edited: what it said when it could last be
+/// read. Not for what must hold at once, such as a login that was switched off.
+fn settled() -> Result<Option<toml_edit::DocumentMut>, String> {
+    read().or_else(|e| match last_good().clone() {
+        Some(doc) => Ok(Some(doc)),
+        None => Err(e),
+    })
 }
 
 /// The size of a VM that asks for none.
@@ -70,15 +86,16 @@ pub struct VmSize {
     pub disk_mib: u64,
 }
 
-const VM: VmSize = VmSize {
+pub const VM: VmSize = VmSize {
     cpus: crate::daemon::DEFAULT_CPUS,
     memory_mib: crate::daemon::DEFAULT_MEMORY_MIB,
     disk_mib: crate::daemon::DEFAULT_DISK_MIB,
 };
 
-/// `[vm]`. A file that cannot be read stops new VMs elsewhere (`tools_choice`).
-pub fn vm_size() -> VmSize {
-    read().ok().flatten().map_or(VM, |d| vm_size_from(&d))
+/// `[vm]`. `None`: the file cannot be read and never could.
+pub fn vm_size() -> Option<VmSize> {
+    let doc = settled().ok()?;
+    Some(doc.map_or(VM, |d| vm_size_from(&d)))
 }
 
 fn vm_size_from(doc: &toml_edit::DocumentMut) -> VmSize {
@@ -102,7 +119,7 @@ fn vm_size_from(doc: &toml_edit::DocumentMut) -> VmSize {
 
 /// `[shell]`: program and whether its settings go along.
 pub fn shell() -> (Option<String>, bool) {
-    read()
+    settled()
         .ok()
         .flatten()
         .map_or((None, false), |d| shell_from(&d))
@@ -123,7 +140,10 @@ fn shell_from(doc: &toml_edit::DocumentMut) -> (Option<String>, bool) {
 
 /// `[git]` name and email.
 pub fn git_identity() -> (Option<String>, Option<String>) {
-    read().ok().flatten().map_or((None, None), |d| git_from(&d))
+    settled()
+        .ok()
+        .flatten()
+        .map_or((None, None), |d| git_from(&d))
 }
 
 fn git_from(doc: &toml_edit::DocumentMut) -> (Option<String>, Option<String>) {
@@ -253,7 +273,16 @@ pub struct LoginChoice {
 }
 
 pub fn login_choice() -> Result<LoginChoice, String> {
-    let Some(doc) = read()? else {
+    login_choice_from(read()?)
+}
+
+/// The same for a VM that is being made or started.
+pub fn logins_to_give() -> Result<LoginChoice, String> {
+    login_choice_from(settled()?)
+}
+
+fn login_choice_from(doc: Option<toml_edit::DocumentMut>) -> Result<LoginChoice, String> {
+    let Some(doc) = doc else {
         return Ok(LoginChoice::default());
     };
     let mut c = LoginChoice {

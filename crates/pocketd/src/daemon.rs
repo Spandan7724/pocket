@@ -631,7 +631,7 @@ impl Daemon {
         }
         let injected = self.select_secrets(&req)?;
         let name = self.pick_name(&req, folder.as_ref().map(|f| f.path.as_path()))?;
-        let size = crate::config::vm_size();
+        let size = crate::config::vm_size().unwrap_or(crate::config::VM);
         let shape = crate::templates::Shape {
             vcpus: req.cpus.unwrap_or(size.cpus).clamp(1, 64),
             memory_mib: req
