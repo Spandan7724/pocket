@@ -1296,6 +1296,19 @@ impl Daemon {
         }
     }
 
+    /// Ends the VM process of a pocket this daemon could not connect to. Two VMs on one disk
+    /// would destroy it.
+    async fn end_leftover(&self, rec: &PocketRecord) -> R<()> {
+        let vm = rec.vm_json.as_deref();
+        if let Some(vm) = vm.and_then(|j| serde_json::from_str::<VmHandle>(j).ok()) {
+            self.backend
+                .stop(&vm, StopMode::Kill)
+                .await
+                .map_err(|e| err(ErrorCode::Vmm, format!("end the old VM process: {e}")))?;
+        }
+        self.db(|s| s.set_vm(&rec.info.id, None))
+    }
+
     /// After a daemon restart: re-adopt VMs that still run, mark the rest broken.
     pub async fn readopt(self: &Arc<Self>) {
         let recs = match self.db(|s| s.pockets()) {
@@ -1308,6 +1321,8 @@ impl Daemon {
         for rec in recs {
             match rec.info.state {
                 PocketState::Running | PocketState::Paused => {}
+                // Its process was still there when an earlier try failed.
+                PocketState::Broken { .. } if rec.vm_json.is_some() => {}
                 PocketState::Creating => {
                     let _ = self.set_state(
                         &rec,
@@ -1357,19 +1372,19 @@ impl Daemon {
             .await;
             match result {
                 Ok(_) => {
-                    if rec.info.state == PocketState::Paused {
+                    if rec.info.state != PocketState::Running {
                         let _ = self.set_state(&rec, PocketState::Running);
                     }
                     tracing::info!("{}: re-adopted running VM", rec.info.name)
                 }
                 Err(e) => {
-                    let _ = self.db(|s| s.set_vm(&rec.info.id, None));
                     let _ = self.set_state(
                         &rec,
                         PocketState::Broken {
                             reason: format!(
-                                "could not re-adopt the VM after a daemon restart: {}",
-                                e.message
+                                "could not re-adopt the VM after a daemon restart: {}. Its files \
+                                 are kept: `pocket start {}`",
+                                e.message, rec.info.name
                             ),
                         },
                     );
@@ -1597,7 +1612,9 @@ impl Daemon {
         }
         let layers = presets::layers_of(self, &rec.info)?;
         // The state may have changed while this waited for the lock.
-        let rec = self.with_wanted(self.find(&rec.info.name)?)?;
+        let rec = self.find(&rec.info.name)?;
+        self.end_leftover(&rec).await?;
+        let rec = self.with_wanted(rec)?;
         let live = self.boot(&rec, &layers, Launch::Cold).await?;
         self.db(|s| s.set_image_digest(&rec.info.id, &layers.base.digest))?;
         self.create_session(&live, Some("shell"), None, 24, 80, None)
@@ -1720,7 +1737,9 @@ impl Daemon {
         let lock = self.op_lock(&rec.info.id);
         let _g = lock.lock().await;
         let rec = self.find(&rec.info.name)?;
-        if rec.info.state != PocketState::Hibernated {
+        if matches!(rec.info.state, PocketState::Broken { .. }) {
+            self.end_leftover(&rec).await?;
+        } else if rec.info.state != PocketState::Hibernated {
             let live = self.running(&rec)?;
             self.shutdown_live(&live).await?;
             self.live.lock().unwrap().remove(&rec.info.id);
@@ -1744,12 +1763,9 @@ impl Daemon {
                 let _ = self.backend.stop(&live.vm, StopMode::Kill).await;
             }
             self.live.lock().unwrap().remove(&rec.info.id);
-        } else if let Some(vm) = rec
-            .vm_json
-            .as_deref()
-            .and_then(|j| serde_json::from_str::<VmHandle>(j).ok())
-        {
-            let _ = self.backend.stop(&vm, StopMode::Kill).await;
+        } else {
+            // Before its files go: what still runs could not be found any more.
+            self.end_leftover(&rec).await?;
         }
         let _ = std::fs::remove_dir_all(self.paths.pocket_runtime(&rec.info.id));
         let dir = self.paths.pocket_dir(&rec.info.id);

@@ -181,6 +181,52 @@ fn state_survives_daemon_restart_and_dead_vms_are_marked_broken() {
     assert!(env.log().contains("re-adopted running VM"));
 }
 
+/// After an update of pocket, VMs of the old version may still run.
+#[test]
+fn a_vm_of_another_version_never_shares_its_disk_and_never_stays_behind() {
+    let Some(assets) = assets() else { return };
+    let env = Env::new("otherver", &assets);
+    let other = env.root.join("other-version");
+    let env = env.set("POCKETD_TEST_OTHER_PROTO", other.to_str().unwrap());
+    let vms = ["oa", "ob", "oc", "od"].map(|n| format!("{n}-{}", std::process::id()));
+    let mut pids = vec![];
+    for n in &vms {
+        env.ok(&["new", n, "--preset", "test", "--no-repo", "--detach"]);
+        env.ok(&["exec", n, "--", "sh", "-c", "echo kept > /root/mark"]);
+        let procs = std::fs::read_to_string(scope_dir(n).join("cgroup.procs")).unwrap();
+        pids.push(procs.lines().next().unwrap().parse::<i32>().unwrap());
+    }
+    // SAFETY: signal 0 only asks whether the process exists.
+    let runs = |pid: i32| unsafe { libc::kill(pid, 0) } == 0;
+    env.ok(&["daemon", "stop"]);
+    std::fs::write(&other, "").unwrap();
+    let ls = env.ok(&["ls"]);
+    assert!(ls.contains("another version of pocket"), "{ls}");
+    assert!(ls.contains(&format!("pocket start {}", vms[0])), "{ls}");
+    assert!(
+        pids.iter().all(|p| runs(*p)),
+        "nothing ends without being asked"
+    );
+
+    env.ok(&["rm", &vms[0], "--force"]);
+    assert!(!runs(pids[0]), "the VM of a removed pocket still runs");
+    env.ok(&["stop", &vms[1]]);
+    assert!(!runs(pids[1]));
+    std::fs::remove_file(&other).unwrap();
+    for n in &vms[1..3] {
+        env.ok(&["start", n]);
+        assert_eq!(env.ok(&["exec", n, "--", "cat", "/root/mark"]), "kept\n");
+    }
+    assert!(!runs(pids[2]), "two VMs on one disk");
+    // Back on the version that started it, the last one goes on as it was.
+    env.ok(&["daemon", "stop"]);
+    assert_eq!(
+        env.ok(&["exec", &vms[3], "--", "cat", "/root/mark"]),
+        "kept\n"
+    );
+    assert!(runs(pids[3]));
+}
+
 #[test]
 fn rpc_handshake_rejects_version_mismatch() {
     let Some(assets) = assets() else { return };

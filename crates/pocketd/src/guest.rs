@@ -23,7 +23,7 @@ pub enum GuestConnError {
     Io(#[from] std::io::Error),
     #[error("guest protocol: {0}")]
     Proto(#[from] pocket_proto::ProtoError),
-    #[error("guest speaks protocol {0}, pocketd speaks {PROTO_VERSION}; rebuild the system image")]
+    #[error("it was started by another version of pocket (protocol {0}, now {PROTO_VERSION})")]
     Version(u32),
     #[error("guest sent {0} before Hello/Ready")]
     Handshake(String),
@@ -66,6 +66,16 @@ pub async fn read_msg(r: &mut OwnedReadHalf) -> Result<Option<GuestMsg>, GuestCo
     Ok(Some(decode(&buf)?))
 }
 
+/// Debug builds are a pocketd of another version while the file in `POCKETD_TEST_OTHER_PROTO`
+/// exists.
+fn version() -> u32 {
+    let other = || std::env::var_os("POCKETD_TEST_OTHER_PROTO");
+    match cfg!(debug_assertions) && other().is_some_and(|f| Path::new(&f).exists()) {
+        true => PROTO_VERSION + 1,
+        false => PROTO_VERSION,
+    }
+}
+
 impl GuestConn {
     /// Connects (retrying until `timeout`), does the Hello/Ready handshake and starts the
     /// reader task. Guest events go to `events`; the channel closes when the guest does.
@@ -81,7 +91,7 @@ impl GuestConn {
                 Some(GuestMsg::Hello {
                     proto_version,
                     init_version,
-                }) if proto_version == PROTO_VERSION => {
+                }) if proto_version == version() => {
                     let boot = match read_msg(&mut r).await? {
                         Some(GuestMsg::Ready {
                             boot_ns_since_kernel_start,
@@ -92,6 +102,13 @@ impl GuestConn {
                     (init_version, boot)
                 }
                 Some(GuestMsg::Hello { proto_version, .. }) => {
+                    // The guest saves its files and hangs up: all that is left for this VM is
+                    // to be ended.
+                    let hello = HostMsg::Hello {
+                        proto_version: version(),
+                    };
+                    w.write_all(&encode(&hello)?).await?;
+                    while let Ok(Some(_)) = read_msg(&mut r).await {}
                     return Err(GuestConnError::Version(proto_version));
                 }
                 other => return Err(GuestConnError::Handshake(format!("{other:?}"))),
