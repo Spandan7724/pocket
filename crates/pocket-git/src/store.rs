@@ -57,8 +57,19 @@ pub enum Skipped {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeftOut {
-    pub path: String,
+    /// As on the disk; a repository ends in `/`. Print it with [`LeftOut::name`].
+    pub raw: Vec<u8>,
     pub why: Skipped,
+}
+
+impl LeftOut {
+    pub fn name(&self) -> String {
+        crate::files::printable(&self.raw)
+    }
+
+    pub fn path(&self) -> Option<RelPath> {
+        RelPath::new(self.raw.strip_suffix(b"/").unwrap_or(&self.raw))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -365,7 +376,7 @@ impl Store {
         for raw in found.iter().filter(|p| !p.is_empty()) {
             let mut skip = |raw: &[u8], why| {
                 s.left_out.push(LeftOut {
-                    path: crate::files::printable(raw),
+                    raw: raw.to_vec(),
                     why,
                 });
             };
@@ -790,7 +801,7 @@ mod tests {
                 "tls/public.pem",
             ];
             assert_eq!(names(&s.files), want);
-            let mut left: Vec<&str> = s.left_out.iter().map(|x| x.path.as_str()).collect();
+            let mut left: Vec<String> = s.left_out.iter().map(LeftOut::name).collect();
             left.sort_unstable();
             assert_eq!(left, [".env", ".npmrc", "api/.env.local", "tls/server.key"]);
             assert!(s.left_out.iter().all(|x| x.why == Skipped::Secret));
@@ -799,7 +810,7 @@ mod tests {
             l.put(".gitignore", "*.log\nbuild/\n.env\n");
             let s = l.snap(&Files::new(), &[".env"]);
             assert_eq!(l.text(&s.files, ".env"), "KEY=1");
-            assert!(!s.left_out.iter().any(|x| x.path == ".env"));
+            assert!(!s.left_out.iter().any(|x| x.name() == ".env"));
 
             // Committed secrets: still never the working copy.
             l.commit();
@@ -839,7 +850,7 @@ mod tests {
             l.put("real/f", "1");
             symlink("real", l.folder.join("dirlink")).unwrap();
             let s = l.snap(&Files::new(), &[]);
-            let find = |p: &str| s.left_out.iter().find(|x| x.path == p).map(|x| x.why);
+            let find = |p: &str| s.left_out.iter().find(|x| x.name() == p).map(|x| x.why);
             assert_eq!(find("closed"), Some(Skipped::Unreadable));
             let inner = s.files.contains_key(&rel("inner/x"));
             if l.of == Of::Plain {

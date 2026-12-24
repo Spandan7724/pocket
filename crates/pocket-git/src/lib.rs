@@ -6,6 +6,7 @@ use std::process::{Command, Stdio};
 
 pub mod files;
 pub mod merge;
+pub mod project;
 pub mod rules;
 pub mod store;
 pub mod write;
