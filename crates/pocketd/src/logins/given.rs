@@ -100,6 +100,24 @@ impl Given {
         }
     }
 
+    /// The stand-ins of a ChatGPT login stored with `pocket login`, for Codex.
+    pub fn of_stored(s: &crate::inject::InjectedSecret) -> Option<Given> {
+        let token = s.access_placeholder.clone().filter(|_| !s.copy_in)?;
+        Some(Given {
+            agent: Agent::Codex,
+            id: "openai".into(),
+            provider: "openai".into(),
+            stand_in: s.placeholder.clone(),
+            access: Some(Access {
+                token,
+                id_token: s.id_placeholder.clone(),
+                old: vec![],
+                of: String::new(),
+            }),
+            copied: false,
+        })
+    }
+
     /// Any stand-in of this login in `text`.
     pub fn is_in(&self, text: &str) -> bool {
         let has = |t: &String| !t.is_empty() && text.contains(t.as_str());
@@ -314,22 +332,96 @@ pub fn merge(
     changed.then(|| serde_json::to_string_pretty(&v).unwrap() + "\n")
 }
 
+/// What becomes of an agent's login file in a VM.
+#[derive(Debug, PartialEq, Eq)]
+pub enum File {
+    Keep,
+    Write(String),
+    Remove,
+}
+
+/// [`merge`], after the stand-ins of the VM a template was made of are out of the file: pocket
+/// knows them only for that VM, so its agents could not log in with them here.
+pub fn update(
+    agent: Agent,
+    now: Option<&str>,
+    stale: &[Given],
+    adds: &[Add],
+    active: Option<&str>,
+) -> File {
+    let again = |id: &str| adds.iter().any(|a| a.id == id);
+    match now.and_then(|t| without(agent, t, stale, again)) {
+        None => merge(agent, now, adds, active).map_or(File::Keep, File::Write),
+        Some(None) => merge(agent, None, adds, active).map_or(File::Remove, File::Write),
+        Some(Some(rest)) => File::Write(merge(agent, Some(&rest), adds, active).unwrap_or(rest)),
+    }
+}
+
+/// The file without `stale`: `None` when it has none of them, `Some(None)` when nothing else
+/// was in it. `again`: whether a login of this name comes back right away.
+fn without(
+    agent: Agent,
+    text: &str,
+    stale: &[Given],
+    again: impl Fn(&str) -> bool,
+) -> Option<Option<String>> {
+    let theirs = |v: &Value| {
+        let t = v.to_string();
+        stale.iter().any(|g| g.is_in(&t))
+    };
+    let mut v: Value = serde_json::from_str(text).ok()?;
+    if agent == Agent::Codex {
+        return theirs(&v).then_some(None);
+    }
+    let group = match agent {
+        Agent::Mu => v.get_mut("providers")?,
+        _ => &mut v,
+    };
+    let group = group.as_object_mut()?;
+    let before = group.len();
+    group.retain(|_, e| !theirs(e));
+    if group.len() == before {
+        return None;
+    }
+    let empty = group.is_empty();
+    let left: Vec<String> = group.keys().cloned().collect();
+    if agent == Agent::Mu {
+        let active = v["activeProvider"].as_str().unwrap_or("").to_string();
+        let all = v.as_object_mut()?;
+        if !left.contains(&active) && !again(&active) {
+            all.remove("activeProvider");
+        }
+        let only_logins = |k: &String| ["version", "activeProvider", "providers"].contains(&&**k);
+        if !empty || !all.keys().all(only_logins) {
+            return Some(Some(serde_json::to_string_pretty(&v).unwrap() + "\n"));
+        }
+        return Some(None);
+    }
+    Some((!empty).then(|| serde_json::to_string_pretty(&v).unwrap() + "\n"))
+}
+
 /// SQL for the `sqlite3` program in the VM. Every value is written in hex: labels and ids come
 /// from the user's own database, but nothing in them may end a string.
-pub fn opencode_sql(adds: &[Add], now_ms: u64) -> String {
+pub fn opencode_sql(stale: &[Given], adds: &[Add], now_ms: u64) -> String {
     let text = |s: &str| format!("CAST(X'{}' AS TEXT)", crate::daemon::hex(s.as_bytes()));
     let opt = |s: &Option<String>| s.as_deref().map_or("NULL".into(), text);
     let mut sql = String::from(".bail on\n.timeout 10000\nBEGIN IMMEDIATE;\n");
+    let mut delete = |id: &str, stand_in: &str| {
+        sql.push_str(&format!(
+            "DELETE FROM credential WHERE id = {} AND instr(value, {}) > 0;\n",
+            text(id),
+            text(stand_in)
+        ));
+    };
+    for g in stale.iter().filter(|g| !g.stand_in.is_empty()) {
+        delete(&g.id, &g.stand_in);
+    }
+    for (id, old) in adds.iter().filter_map(|a| a.instead_of.as_ref()) {
+        delete(id, old);
+    }
     for a in adds {
         let Some(r) = &a.row else { continue };
         let integration = text(&a.provider);
-        if let Some((id, old)) = &a.instead_of {
-            sql.push_str(&format!(
-                "DELETE FROM credential WHERE id = {} AND instr(value, {}) > 0;\n",
-                text(id),
-                text(old)
-            ));
-        }
         // At most one login per service is the active one.
         let active = if r.active {
             format!(

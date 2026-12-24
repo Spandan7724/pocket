@@ -895,7 +895,7 @@ fn a_vm_gets_working_files_without_real_values() {
         assert_eq!(new.len(), found.logins.len());
         let (given, adds): (Vec<_>, Vec<_>) = new.into_iter().unzip();
         let text = match a {
-            Agent::OpenCode => opencode_sql(&adds, 5),
+            Agent::OpenCode => opencode_sql(&[], &adds, 5),
             _ => merge(a, None, &adds, None).unwrap(),
         };
         let meta = serde_json::to_string(&given).unwrap();
@@ -1032,6 +1032,83 @@ fn what_happened_inside_stays() {
     assert!(merge(Agent::Mu, Some(own), &adds, None).is_none());
 }
 
+/// A VM from a template starts with the files of the VM the template was made of.
+#[test]
+fn stand_ins_of_another_vm_are_replaced() {
+    let h = Home::new("template");
+    let l = Logins::at(&h.0);
+    all_four(&h);
+    let give = |a: Agent| -> (Vec<Given>, Vec<Add>) {
+        deliver::new_ones(a, &l.of(a), true, &[], &[])
+            .into_iter()
+            .unzip()
+    };
+    for a in [Agent::Mu, Agent::Codex, Agent::Pi] {
+        let (theirs, adds) = give(a);
+        let active = "openai-codex";
+        let File::Write(inside) = update(a, None, &[], &adds, Some(active)) else {
+            panic!("{a:?}")
+        };
+        let has = |t: &str, g: &[Given]| g.iter().filter(|g| g.is_in(t)).count();
+        assert_eq!(has(&inside, &theirs), theirs.len());
+        let (mine, adds) = give(a);
+        let File::Write(t) = update(a, Some(&inside), &theirs, &adds, Some(active)) else {
+            panic!("{a:?}")
+        };
+        assert_eq!((has(&t, &theirs), has(&t, &mine)), (0, mine.len()), "{a:?}");
+        assert_eq!(t.contains(r#""activeProvider""#), a == Agent::Mu);
+        // Switched off for this VM: nothing is left, and nothing new comes.
+        let r = update(a, Some(&inside), &theirs, &[], None);
+        assert!(matches!(r, File::Remove), "{a:?}");
+        // Logged out in the first VM.
+        let r = update(a, None, &theirs, &[], None);
+        assert!(matches!(r, File::Keep));
+    }
+    // What the user logged in to inside the first VM stays, also as the active one.
+    let (theirs, adds) = give(Agent::Mu);
+    let own = json!({"version": 1, "activeProvider": "xai", "providers": {
+        "xai": {"type": "apiKey", "apiKey": "my own"}}});
+    let t = merge(Agent::Mu, Some(&own.to_string()), &adds, None).unwrap();
+    let File::Write(t) = update(Agent::Mu, Some(&t), &theirs, &[], None) else {
+        panic!()
+    };
+    assert_eq!(serde_json::from_str::<Value>(&t).unwrap(), own);
+
+    // OpenCode, in a database.
+    let (theirs, adds) = give(Agent::OpenCode);
+    let vm = Home::new("template-vm");
+    vm.opencode(&[(
+        "own",
+        "xai",
+        "",
+        json!({"type": "key", "key": "of-the-user"}),
+    )]);
+    let db = vm.0.join(".local/share/opencode/opencode.db");
+    run_sql(&db, &opencode_sql(&[], &adds, 5));
+    let (mine, adds) = give(Agent::OpenCode);
+    run_sql(&db, &opencode_sql(&theirs, &adds, 6));
+    let values = || -> Vec<String> {
+        let all = pocket_store::opencode::credentials(&db).unwrap();
+        all.into_iter().map(|c| c.value).collect()
+    };
+    let all = values();
+    assert_eq!(all.len(), 2);
+    assert!(all.iter().any(|v| mine[0].is_in(v)) && !all.iter().any(|v| theirs[0].is_in(v)));
+    run_sql(&db, &opencode_sql(&mine, &[], 7));
+    assert!(matches!(&values()[..], [v] if v.contains("of-the-user")));
+}
+
+fn run_sql(db: &Path, sql: &str) {
+    let py = "import sqlite3,sys\nc=sqlite3.connect(sys.argv[1])\nfor s in sys.argv[2].split(';\\n'):\n  s='\\n'.join(l for l in s.split('\\n') if not l.startswith('.'))\n  c.execute(s) if s.strip() not in ('BEGIN IMMEDIATE','COMMIT') else None\nc.commit()";
+    let o = std::process::Command::new("python3")
+        .args(["-I", "-c", py])
+        .arg(db)
+        .arg(sql)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
 #[test]
 fn copies_only_what_the_user_agreed_to() {
     let h = Home::new("copy");
@@ -1096,22 +1173,13 @@ fn opencode_rows_cannot_break_out_of_the_sql() {
     let row = new[0].1.row.as_mut().unwrap();
     row.label = evil.into();
     let adds: Vec<_> = new.into_iter().map(|(_, a)| a).collect();
-    let sql = opencode_sql(&adds, 5);
+    let sql = opencode_sql(&[], &adds, 5);
     assert!(!sql.contains("DROP") && !sql.contains(".shell"));
     let vm = Home::new("sql-vm");
     vm.opencode(&[]);
-    let run = |sql: &str| {
-        let py = "import sqlite3,sys\nc=sqlite3.connect(sys.argv[1])\nfor s in sys.argv[2].split(';\\n'):\n  s='\\n'.join(l for l in s.split('\\n') if not l.startswith('.'))\n  c.execute(s) if s.strip() not in ('BEGIN IMMEDIATE','COMMIT') else None\nc.commit()";
-        let o = std::process::Command::new("python3")
-            .args(["-I", "-c", py])
-            .arg(vm.0.join(".local/share/opencode/opencode.db"))
-            .arg(sql)
-            .output()
-            .unwrap();
-        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    };
-    run(&sql);
-    run(&sql);
+    let db = vm.0.join(".local/share/opencode/opencode.db");
+    run_sql(&db, &sql);
+    run_sql(&db, &sql);
     let rows = pocket_store::opencode::credentials(&vm.0.join(".local/share/opencode/opencode.db"))
         .unwrap();
     assert_eq!(rows.len(), 1);

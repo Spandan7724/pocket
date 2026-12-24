@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::{Add, Agent, Found, Given, Secret, merge, opencode_sql};
+use super::{Add, Agent, File, Found, Given, Secret, opencode_sql, update};
 use crate::daemon::{Daemon, Meta, R, err, now_ms};
 use crate::guest::GuestConn;
 use crate::inject::PocketHooks;
@@ -91,7 +91,7 @@ pub fn new_ones(
 }
 
 /// Gives the VM what it does not have yet of the logins chosen in `setup`. A login that was
-/// removed inside stays removed.
+/// removed inside stays removed. Stand-ins that came with a template go in any case.
 pub async fn deliver(
     d: &Arc<Daemon>,
     guest: &GuestConn,
@@ -99,22 +99,27 @@ pub async fn deliver(
     meta: &mut Meta,
     hooks: &PocketHooks,
 ) -> R<()> {
-    if !meta.agent_logins {
-        return Ok(());
-    }
-    let choice = crate::config::logins_to_give().map_err(|e| err(ErrorCode::BadRequest, e))?;
+    let choice = match meta.agent_logins {
+        true => crate::config::logins_to_give().map_err(|e| err(ErrorCode::BadRequest, e))?,
+        false => Default::default(),
+    };
     let user = meta.user.clone();
     let user = user.as_deref();
     for agent in super::AGENTS {
+        let stale: Vec<Given> = meta.template_logins.clone();
+        let stale: Vec<Given> = stale.into_iter().filter(|g| g.agent == agent).collect();
         let stand_ins = choice.agents.contains(&agent);
         let copies = |c: &String| c.split('/').next() == Some(agent.name());
-        if !stand_ins && !choice.copy.iter().any(copies) {
+        let found = if stand_ins || choice.copy.iter().any(copies) {
+            let logins = d.logins.clone();
+            tokio::task::spawn_blocking(move || logins.of(agent))
+                .await
+                .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+        } else if stale.is_empty() {
             continue;
-        }
-        let logins = d.logins.clone();
-        let found = tokio::task::spawn_blocking(move || logins.of(agent))
-            .await
-            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+        } else {
+            Default::default()
+        };
         let new = new_ones(agent, &found, stand_ins, &choice.copy, &meta.logins);
         let copied = |id: &str| new.iter().any(|(g, _)| g.copied && g.id == id);
         for r in found.refused.iter().filter(|r| !copied(&r.id)) {
@@ -125,7 +130,7 @@ pub async fn deliver(
                 r.why
             );
         }
-        if new.is_empty() {
+        if new.is_empty() && stale.is_empty() {
             continue;
         }
         let (given, adds): (Vec<Given>, Vec<Add>) = new.into_iter().unzip();
@@ -133,12 +138,18 @@ pub async fn deliver(
             Some(f) => {
                 let now = sh_args(guest, user, READ, &[f], vec![], "read the VM's logins").await?;
                 let now = (!now.is_empty()).then_some(now.as_str());
-                if let Some(text) = merge(agent, now, &adds, found.active.as_deref()) {
-                    write_home_file(guest, user, f, text.as_bytes(), true).await?;
+                match update(agent, now, &stale, &adds, found.active.as_deref()) {
+                    File::Keep => {}
+                    File::Write(t) => write_home_file(guest, user, f, t.as_bytes(), true).await?,
+                    File::Remove => {
+                        let rm = "rm -f \"$HOME/$1\"";
+                        sh_args(guest, user, rm, &[f], vec![], "remove another VM's logins")
+                            .await?;
+                    }
                 }
             }
             None => {
-                let sql = opencode_sql(&adds, now_ms()).into_bytes();
+                let sql = opencode_sql(&stale, &adds, now_ms()).into_bytes();
                 let out = sh_args(guest, user, OPENCODE, &[], sql, "write OpenCode's logins").await;
                 match out {
                     Ok(o) if o.trim() == "done" => {}
@@ -152,6 +163,7 @@ pub async fn deliver(
                 }
             }
         }
+        meta.template_logins.retain(|g| g.agent != agent);
         for g in given {
             tracing::info!(
                 "{name}: {} login for {} {}",

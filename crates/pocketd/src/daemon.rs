@@ -161,6 +161,9 @@ pub struct Meta {
     pub agent_logins: bool,
     #[serde(default)]
     pub logins: Vec<crate::logins::Given>,
+    /// Stand-ins of another VM that are in the files its template came with, until they are out.
+    #[serde(default)]
+    pub template_logins: Vec<crate::logins::Given>,
     /// Copy host agent config in on first boot.
     #[serde(default)]
     pub sync_config: bool,
@@ -267,6 +270,19 @@ impl Meta {
             .map(|s| format!("the secret {} (--copy-secret)", s.name))
             .or(login
                 .map(|l| format!("a copy of the {} login for {}", l.agent.label(), l.provider)))
+    }
+
+    /// Every stand-in for a login that may be in its files.
+    pub fn stand_ins(&self) -> Vec<crate::logins::Given> {
+        let own = self.logins.iter().filter(|g| !g.copied);
+        let stored = self
+            .secrets
+            .iter()
+            .filter_map(crate::logins::Given::of_stored);
+        own.chain(&self.template_logins)
+            .cloned()
+            .chain(stored)
+            .collect()
     }
 }
 
@@ -597,7 +613,7 @@ impl Daemon {
         let saved_disk = saved
             .as_ref()
             .filter(|_| saved_memory == Some(false))
-            .map(|t| t.disk());
+            .map(|t| (t.disk(), t.meta.logins.clone()));
         if let Some(t) = &saved {
             // A saved template fixes the image and the VM shape; setup is already in it.
             req.preset = Some(t.meta.preset.clone());
@@ -823,12 +839,16 @@ impl Daemon {
                 tracing::info!("{name}: disk from template {} via {mode:?}", t.meta.key);
                 let mut m = Self::meta(&rec);
                 m.snapshot_template = Some(t.meta.key.clone());
+                m.template_logins = t.meta.logins.clone();
                 self.save_meta(&id, &m)?;
                 let _ = self.db(|s| s.touch_template(&t.meta.key, now_ms()));
-            } else if let Some(disk) = &saved_disk {
+            } else if let Some((disk, logins)) = &saved_disk {
                 progress("the template's memory is from another pocket or kernel version: starting from its files");
                 pocket_image::disk::clone_disk(disk, &dir.join("disk.raw"))
                     .map_err(|e| err(ErrorCode::HostSetup, e.to_string()))?;
+                let mut m = Self::meta(&rec);
+                m.template_logins = logins.clone();
+                self.save_meta(&id, &m)?;
             } else if let (true, Some((tpl, key))) = (from_template, &template) {
                 // D24 disk template (pockets that cannot use snapshots).
                 let mode = pocket_image::disk::clone_disk(tpl, &dir.join("disk.raw"))
@@ -836,6 +856,7 @@ impl Daemon {
                 tracing::info!("{name}: disk from project template {key} via {mode:?}");
                 let mut m = Self::meta(&rec);
                 m.template = Some(key.clone());
+                m.template_logins = crate::templates::logins_in(tpl)?;
                 self.save_meta(&id, &m)?;
             } else {
                 let mode = pocket_image::disk::create_pocket_disk(
@@ -1419,18 +1440,16 @@ impl Daemon {
         key: &str,
         snapshot: Option<(&str, crate::templates::Shape, &Layers, &str)>,
     ) -> R<()> {
-        // Nothing pocket-specific (placeholders, copied agent config) goes into the template.
-        // As the user: homes are wherever the host has them.
-        for user in [live.user.as_deref(), None] {
-            crate::provision::sh(
-                &live.guest,
-                user,
-                "rm -rf \"$HOME/.codex/auth.json\" /tmp/pocket-paste; sync",
-                vec![],
-                "clean the template",
-            )
-            .await?;
-        }
+        // The stand-ins of its logins stay, for this VM goes on with them; the template says
+        // which ones they are.
+        crate::provision::sh(
+            &live.guest,
+            None,
+            "rm -rf /tmp/pocket-paste; sync",
+            vec![],
+            "clean the template",
+        )
+        .await?;
         if let Some((pkey, shape, layers, preset)) = snapshot {
             let rec = self.find(&live.name)?;
             match crate::templates::snapshot_pocket(
@@ -1464,7 +1483,9 @@ impl Daemon {
             .resume(&live.vm)
             .await
             .map_err(|e| err(ErrorCode::Vmm, e.to_string()))?;
+        let logins = Self::meta(&self.find(&live.name)?).stand_ins();
         let saved = copied.map_err(|e| e.to_string()).and_then(|m| {
+            crate::templates::note_logins(tpl, &logins).map_err(|e| e.to_string())?;
             std::fs::rename(&tmp, tpl)
                 .map(|()| m)
                 .map_err(|e| e.to_string())
@@ -2015,7 +2036,7 @@ pub fn template_key(
 ) -> String {
     use sha2::Digest;
     let mut h = sha2::Sha256::new();
-    h.update(b"pocket-project-template-v2\0");
+    h.update(b"pocket-project-template-v3\0");
     h.update(dir.as_bytes());
     h.update(b"\0");
     h.update(image.as_bytes());

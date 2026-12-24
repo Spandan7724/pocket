@@ -50,6 +50,9 @@ pub struct TemplateMeta {
     /// Where a saved VM had its project.
     #[serde(default)]
     pub project_path: Option<String>,
+    /// The stand-ins for logins in its files. They belong to the VM it was made of.
+    #[serde(default)]
+    pub logins: Vec<crate::logins::Given>,
 }
 
 pub struct Template {
@@ -416,6 +419,7 @@ async fn build(
             vsock_cid,
             built_at: now_ms(),
             project_path: None,
+            logins: vec![],
         };
         std::fs::write(
             staging.join("meta.json"),
@@ -532,12 +536,31 @@ pub async fn build_now(
     })
 }
 
+/// A disk template has its [`TemplateMeta::logins`] in a file next to it.
+fn logins_file(disk: &Path) -> PathBuf {
+    disk.with_extension("logins.json")
+}
+
+pub fn note_logins(disk: &Path, logins: &[crate::logins::Given]) -> std::io::Result<()> {
+    crate::provision::write_private(&logins_file(disk), &serde_json::to_vec(logins)?)
+}
+
+pub fn logins_in(disk: &Path) -> R<Vec<crate::logins::Given>> {
+    let p = logins_file(disk);
+    std::fs::read(&p)
+        .and_then(|t| Ok(serde_json::from_slice(&t)?))
+        .map_err(|e| {
+            err(ErrorCode::HostSetup, format!("{}: {e}", p.display()))
+                .hint(format!("remove {} to have it made again", disk.display()))
+        })
+}
+
 /// Project template key: the base key (image, assets, host, shape) plus the setup command
 /// and the content of its inputs.
 pub fn project_key(base_key: &str, setup: &pocket_proto::rpc::Setup, dir: &str) -> String {
     use sha2::Digest;
     let mut h = sha2::Sha256::new();
-    for part in [FORMAT, "project", base_key, dir, &setup.command] {
+    for part in [FORMAT, "project-2", base_key, dir, &setup.command] {
         h.update(part.as_bytes());
         h.update(b"\0");
     }
@@ -635,6 +658,7 @@ pub async fn snapshot_pocket(
         vsock_cid: rec.vsock_cid,
         built_at: now_ms(),
         project_path: m.project_path.clone(),
+        logins: m.stand_ins(),
     };
     let result = (|| {
         std::fs::write(

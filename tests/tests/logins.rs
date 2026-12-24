@@ -466,12 +466,8 @@ fn chatgpt_logins_work_renew_and_stay_outside() {
     search(env, vm, &ever, "control-value-1234567890-abcdefghijklmn");
 }
 
-#[test]
-fn api_keys_work_and_stay_outside() {
-    let Some(a) = kvm_or_skip() else { return };
-    let Setup { env, p, claude } = setup("keys", a.system.parent().unwrap());
-    let host = Host(&env);
-    let keys: std::collections::BTreeMap<&str, String> = ACCOUNTS
+fn api_keys(p: &Provider) -> std::collections::BTreeMap<&'static str, String> {
+    let keys: std::collections::BTreeMap<&'static str, String> = ACCOUNTS
         .map(|a| {
             let prefix = if a == "codex" {
                 "sk-proj-"
@@ -482,6 +478,15 @@ fn api_keys_work_and_stay_outside() {
         })
         .into();
     p.state.lock().unwrap().keys.extend(keys.values().cloned());
+    keys
+}
+
+#[test]
+fn api_keys_work_and_stay_outside() {
+    let Some(a) = kvm_or_skip() else { return };
+    let Setup { env, p, claude } = setup("keys", a.system.parent().unwrap());
+    let host = Host(&env);
+    let keys = api_keys(&p);
     host.keys(&|a| keys[a].clone());
     let home = env.root.join("home");
     for (agent, settings, text, notes, _) in SETTINGS {
@@ -541,4 +546,73 @@ fn api_keys_work_and_stay_outside() {
 
     let real: Vec<String> = keys.values().cloned().chain([claude, fresh]).collect();
     search(&env, vm, &real, "control-value-1234567890-abcdefghijklmn");
+}
+
+/// VMs made from a project's template or a saved one: every agent has a login of its own, also
+/// in the VM the template was made of, and none where it is switched off.
+fn templates_and_logins(snapshots: bool) {
+    let Some(a) = kvm_or_skip() else { return };
+    let Setup { mut env, p, .. } = setup("tpl", a.system.parent().unwrap());
+    if snapshots {
+        env.ok(&["daemon", "stop"]);
+        env = env.with_templates(0);
+    }
+    let env = &env;
+    let keys = api_keys(&p);
+    Host(env).keys(&|a| keys[a].clone());
+    let app = env.root.join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(
+        app.join("pocket.toml"),
+        "version = 1\n[sandbox]\nsetup = \"echo done > made\"\n",
+    )
+    .unwrap();
+    let app = app.to_str().unwrap();
+    let vm = |n: &str| format!("tl-{n}-{}", std::process::id());
+    let new = |vm: &str, from: &[&str]| {
+        // A saved template brings its size along.
+        let size: &[&str] = match from[0] {
+            "--repo" => &["--mem", "1536M", "--disk", "4G"],
+            _ => &[],
+        };
+        let o = env.pocket(&[&["new", vm, "--detach"], from, size].concat());
+        assert!(o.status.success());
+        String::from_utf8_lossy(&o.stderr).contains("running setup")
+    };
+    let (first, second, third) = (&vm("first"), &vm("second"), &vm("third"));
+    assert!(new(first, &["--repo", app]));
+    assert_eq!(failed(env, &p, first, &["codex", "mu"]), "");
+    assert!(!new(second, &["--repo", app]), "there is no template");
+    assert_eq!(failed(env, &p, second, &ACCOUNTS), "");
+    // Both go on, each with its own.
+    assert_eq!(failed(env, &p, first, &["codex"]), "");
+    env.ok(&["rm", first, "--force"]);
+
+    env.ok(&["config", "--logins", "mu,codex"]);
+    assert!(!new(third, &["--repo", app]));
+    let left = "cat ~/.pi/agent/auth.json; opencode auth list; true";
+    let left = env.ok(&["exec", third, "--", "bash", "-lc", left]);
+    assert!(
+        !left.contains("pocket-") && !left.contains("nthropic"),
+        "{left}"
+    );
+    assert_eq!(failed(env, &p, third, &["mu"]), "");
+    if snapshots {
+        env.ok(&["save", second, "--as", "tpl"]);
+        env.ok(&["rm", second, "--force"]);
+        let fourth = &vm("fourth");
+        new(fourth, &["--template", "tpl", "--no-repo"]);
+        assert_eq!(failed(env, &p, fourth, &["mu", "codex"]), "");
+    }
+    assert_eq!(p.wrong(), Vec::<String>::new());
+}
+
+#[test]
+fn vms_from_disk_templates_have_logins_of_their_own() {
+    templates_and_logins(false);
+}
+
+#[test]
+fn vms_from_snapshots_have_logins_of_their_own() {
+    templates_and_logins(true);
 }

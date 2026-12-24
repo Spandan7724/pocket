@@ -16,7 +16,9 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 pub use deliver::deliver;
-pub use given::{Add, Given, hash, merge, opencode_sql};
+#[cfg(test)]
+use given::merge;
+pub use given::{Add, File, Given, hash, opencode_sql, update};
 pub use read::jsonc;
 pub use renew::{Failed, TokenService, renew};
 
