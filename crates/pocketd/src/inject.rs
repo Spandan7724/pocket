@@ -293,7 +293,7 @@ impl PocketHooks {
         };
         let account = self.source.login(g.agent, &g.id).map(|l| l.secret);
         let Some(Secret::Account(mut a)) = account else {
-            return lost("the login is gone from the host");
+            return lost("the login is gone from the host, or switched off in `pocket config`");
         };
         // Another request may have renewed it while this one waited.
         let g = self.given(&g).unwrap_or(g.clone());

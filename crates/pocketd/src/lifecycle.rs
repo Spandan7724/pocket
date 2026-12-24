@@ -94,6 +94,7 @@ impl Daemon {
             .await?;
             self.save_meta(&rec.info.id, &meta)?;
         }
+        self.send_host_port(live).await;
         let _ = self.db(|s| s.touch(&rec.info.id, now_ms()));
         self.set_state(rec, PocketState::Running)?;
         tracing::info!(

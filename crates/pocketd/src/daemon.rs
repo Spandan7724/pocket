@@ -213,6 +213,14 @@ pub struct Meta {
     pub idle_hibernate_ms: Option<u64>,
     #[serde(default)]
     pub net_mode: Option<String>,
+    /// Size asked for at creation or with `pocket config --vm`.
+    #[serde(default)]
+    pub own_cpus: Option<u8>,
+    #[serde(default)]
+    pub own_memory_mib: Option<u32>,
+    /// Otherwise its size is that of the settings, at each full start.
+    #[serde(default)]
+    pub follows_settings: bool,
 }
 
 pub type EventRx = tokio::sync::mpsc::UnboundedReceiver<GuestEvent>;
@@ -254,6 +262,8 @@ fn yes() -> bool {
 pub struct Activity {
     pub open: std::sync::atomic::AtomicUsize,
     pub last_ms: AtomicU64,
+    /// Bytes from the network into the VM.
+    pub received: AtomicU64,
 }
 
 impl Activity {
@@ -472,6 +482,7 @@ impl Daemon {
             &self.paths.pocket_dir(&r.info.id).join("disk.raw"),
         );
         let m = Self::meta(&r);
+        r.info.after_restart = crate::setup::after_restart(&r, &m);
         r.info.started_from = m.started_from;
         r.info.template = m.snapshot_template;
         r.info.dir = m.project_path.unwrap_or_else(|| "/work".into());
@@ -620,17 +631,14 @@ impl Daemon {
         }
         let injected = self.select_secrets(&req)?;
         let name = self.pick_name(&req, folder.as_ref().map(|f| f.path.as_path()))?;
+        let size = crate::config::vm_size();
         let shape = crate::templates::Shape {
-            vcpus: req.cpus.unwrap_or(DEFAULT_CPUS).clamp(1, 64),
+            vcpus: req.cpus.unwrap_or(size.cpus).clamp(1, 64),
             memory_mib: req
                 .memory_mib
-                .unwrap_or(DEFAULT_MEMORY_MIB)
+                .unwrap_or(size.memory_mib)
                 .clamp(256, 1 << 20),
-            disk_bytes: req
-                .disk_mib
-                .unwrap_or(DEFAULT_DISK_MIB)
-                .clamp(1024, 1 << 24)
-                << 20,
+            disk_bytes: req.disk_mib.unwrap_or(size.disk_mib).clamp(1024, 1 << 24) << 20,
         };
         let shape = match &saved {
             Some(t) => t.meta.shape,
@@ -705,6 +713,7 @@ impl Daemon {
                 started_from: None,
                 template: None,
                 net_mode: None,
+                after_restart: vec![],
             },
             vsock_cid: cid,
             vm_json: None,
@@ -726,6 +735,10 @@ impl Daemon {
                 idle_pause_ms: req.idle_pause_ms,
                 idle_hibernate_ms: req.idle_hibernate_ms,
                 net_mode: Some(net_mode.clone()),
+                own_cpus: req.cpus.map(|_| shape.vcpus),
+                own_memory_mib: req.memory_mib.map(|_| shape.memory_mib),
+                // A saved template came with a size of its own.
+                follows_settings: req.kind.is_kept() && saved.is_none(),
                 base_branch: repo.as_ref().and_then(|r| r.branch.clone()),
                 origin_host: repo
                     .as_ref()
@@ -1206,15 +1219,6 @@ impl Daemon {
                 s.set_meta(&rec.info.id, &mj)
             })?;
         }
-        // Also after a restore: the snapshot may be from before the port was opened or closed.
-        let port = crate::config::model_port().unwrap_or_else(|e| {
-            tracing::warn!("{}: {e}", rec.info.name);
-            None
-        });
-        let port = port.filter(|_| rec.info.net_profile != "offline");
-        if let Err(e) = guest.request(HostReq::HostPort { port }).await {
-            tracing::warn!("{}: {e}", rec.info.name);
-        }
         let auto_forward = meta.auto_forward;
         let fixed = meta.forward.clone();
         let live = Arc::new(Live {
@@ -1231,6 +1235,8 @@ impl Daemon {
             paused: AtomicBool::new(false),
             tasks: Mutex::new(std::mem::take(tasks)),
         });
+        // Also after a restore: the snapshot may be from before the port was opened or closed.
+        self.send_host_port(&live).await;
         let d = self.clone();
         let pname = rec.info.name.clone();
         let weak = Arc::downgrade(&live);
@@ -1590,12 +1596,97 @@ impl Daemon {
             return self.resume(&rec.info.name).await;
         }
         let layers = presets::layers_of(self, &rec.info)?;
+        // The state may have changed while this waited for the lock.
+        let rec = self.with_wanted(self.find(&rec.info.name)?)?;
         let live = self.boot(&rec, &layers, Launch::Cold).await?;
         self.db(|s| s.set_image_digest(&rec.info.id, &layers.base.digest))?;
         self.create_session(&live, Some("shell"), None, 24, 80, None)
             .await?;
         self.set_state(&rec, PocketState::Running)?;
         Ok(self.info(self.find(&rec.info.name)?))
+    }
+
+    /// The record with the size and shell it should have now, for a full start.
+    fn with_wanted(&self, mut rec: PocketRecord) -> R<PocketRecord> {
+        let mut meta = Self::meta(&rec);
+        let w = crate::setup::wanted(&rec, &meta);
+        if (w.cpus, w.memory_mib) != (rec.info.vcpus, rec.info.memory_mib) {
+            self.db(|s| s.set_size(&rec.info.id, w.cpus, w.memory_mib))?;
+            rec.info.vcpus = w.cpus;
+            rec.info.memory_mib = w.memory_mib;
+        }
+        if let (Some(a), Some(shell)) = (&mut meta.account, w.shell)
+            && a.shell != shell
+        {
+            a.shell = shell;
+            self.save_meta(&rec.info.id, &meta)?;
+            rec.meta_json = serde_json::to_string(&meta).unwrap();
+        }
+        Ok(rec)
+    }
+
+    pub fn resize(
+        &self,
+        name: &str,
+        cpus: Option<u8>,
+        memory_mib: Option<u32>,
+        reset: bool,
+    ) -> R<PocketInfo> {
+        crate::setup::check_size(cpus, memory_mib)?;
+        let rec = self.find(name)?;
+        let mut meta = Self::meta(&rec);
+        if reset {
+            (meta.own_cpus, meta.own_memory_mib) = (None, None);
+            meta.follows_settings = true;
+        }
+        meta.own_cpus = cpus.or(meta.own_cpus);
+        meta.own_memory_mib = memory_mib.or(meta.own_memory_mib);
+        self.save_meta(&rec.info.id, &meta)?;
+        Ok(self.info(self.find(&rec.info.name)?))
+    }
+
+    /// Tells a VM which host port answers inside (V34). Whether it does is decided on the
+    /// host, for each connection.
+    pub async fn send_host_port(&self, live: &Live) {
+        if live.paused.load(Ordering::SeqCst) {
+            return;
+        }
+        let offline = self
+            .db(|s| s.pocket(&live.name))
+            .ok()
+            .flatten()
+            .is_none_or(|r| r.info.net_profile == "offline");
+        let port = crate::config::model_port().unwrap_or_else(|e| {
+            tracing::warn!("{}: {e}", live.name);
+            None
+        });
+        let req = HostReq::HostPort {
+            port: port.filter(|_| !offline),
+        };
+        if let Err(e) = live.guest.request(req).await {
+            tracing::warn!("{}: {e}", live.name);
+        }
+    }
+
+    /// Real logins and stored secrets, to keep them out of files that go into a VM.
+    pub fn known_secrets(&self) -> Vec<String> {
+        let mut out = vec![];
+        for r in self.db(|s| s.secrets()).unwrap_or_default() {
+            out.extend(self.vault.get(&r.name).ok().flatten());
+        }
+        for a in crate::logins::AGENTS {
+            for l in &self.logins.of(a).logins {
+                match &l.secret {
+                    crate::logins::Secret::Key(k) => out.push(k.clone()),
+                    crate::logins::Secret::Account(x) => {
+                        out.extend([x.access.clone(), x.refresh.clone()]);
+                        out.extend(x.id_token.clone());
+                    }
+                }
+            }
+        }
+        out.retain(|k| k.len() >= 8);
+        out
     }
 
     async fn shutdown_live(&self, live: &Live) -> R<()> {

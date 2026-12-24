@@ -341,6 +341,7 @@ mod tests {
                 started_from: None,
                 template: None,
                 net_mode: None,
+                after_restart: vec![],
             },
             vsock_cid: 3,
             vm_json: None,

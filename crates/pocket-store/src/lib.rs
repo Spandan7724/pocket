@@ -262,6 +262,7 @@ fn pocket_row(r: &Row) -> rusqlite::Result<(PocketRecord, String, Option<String>
             started_from: None,
             template: None,
             net_mode: None,
+            after_restart: vec![],
         },
         vsock_cid: r.get(15)?,
         vm_json: r.get(16)?,
@@ -419,6 +420,14 @@ impl Store {
         self.conn.execute(
             "UPDATE pockets SET image_digest = ?2 WHERE id = ?1",
             params![id, digest],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_size(&self, id: &str, vcpus: u8, memory_mib: u32) -> Result<()> {
+        self.conn.execute(
+            "UPDATE pockets SET vcpus = ?2, memory_mib = ?3 WHERE id = ?1",
+            params![id, vcpus, memory_mib],
         )?;
         Ok(())
     }
@@ -714,6 +723,7 @@ mod tests {
                 started_from: None,
                 template: None,
                 net_mode: None,
+                after_restart: vec![],
             },
             vsock_cid: cid,
             vm_json: None,

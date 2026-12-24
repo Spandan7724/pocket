@@ -781,8 +781,14 @@ fn local_checks() -> Vec<Check> {
 
 fn progress_printer(json: bool) -> impl FnMut(&str) {
     let tty = term::is_tty(2);
+    let mut last = String::new();
     move |stage: &str| {
         if json {
+            return;
+        }
+        // The count behind the dot changes every second: for a log, the step alone will do.
+        let step = stage.split(" · ").next().unwrap_or(stage);
+        if !tty && std::mem::replace(&mut last, step.into()) == step {
             return;
         }
         // Not a stage that passes: something to read.

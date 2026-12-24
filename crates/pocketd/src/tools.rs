@@ -49,6 +49,51 @@ const AGENTS: &[Agent] = &[
     },
 ];
 
+/// Offered in `setup`, by their names in mise (V16). Python and Node are in the base image.
+const LANGUAGES: &[(&str, &str)] = &[
+    ("go", "Go"),
+    ("rust", "Rust"),
+    ("java", "Java"),
+    ("ruby", "Ruby"),
+    ("bun", "Bun"),
+    ("deno", "Deno"),
+];
+
+const LANGUAGE: &str = "set -eu
+for attempt in 1 2 3; do
+    mise use --global --yes \"$TOOL@$VERSION\" && break
+    [ \"$attempt\" != 3 ] || exit 1
+    echo \"mise failed (attempt $attempt), retrying\" >&2
+    sleep 5
+done
+mise reshim";
+
+/// Puts what mise installed on the `PATH` of every shell.
+const SHIMS: &str = "set -eu
+cat >> /etc/profile.d/pocket.sh <<'SH'
+case \":$PATH:\" in *\":$HOME/.local/share/mise/shims:\"*) ;; *) PATH=\"$HOME/.local/share/mise/shims:$PATH\" ;; esac
+SH
+cat >> /etc/zsh/zshenv <<'SH'
+case \":$PATH:\" in *\":$HOME/.local/share/mise/shims:\"*) ;; *) PATH=\"$HOME/.local/share/mise/shims:$PATH\" ;; esac
+SH
+echo 'fish_add_path --path --prepend \"$HOME/.local/share/mise/shims\"' >> /etc/fish/conf.d/pocket.fish";
+
+pub fn agents() -> impl Iterator<Item = (&'static str, &'static str)> {
+    AGENTS.iter().map(|a| (a.name, a.label))
+}
+
+pub fn languages() -> impl Iterator<Item = (&'static str, &'static str)> {
+    LANGUAGES.iter().copied()
+}
+
+fn version_ok(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 64
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+        && !v.starts_with('-')
+}
+
 const NPM: &str = include_str!("../../../guest/tools/npm.sh");
 
 const CLEANUP: &str = "rm -rf ~/.npm ~/.cache ~/.claude/downloads ~/.codex/tmp";
@@ -69,11 +114,42 @@ const EXPORT: &str = "cd /run/pocket/disk/root/upper && tar --numeric-owner --xa
 pub struct Choice {
     /// `name` or `name@version`.
     pub agents: Vec<String>,
+    /// The same, for programming languages.
+    pub languages: Vec<String>,
 }
 
 impl Choice {
     pub fn is_empty(&self) -> bool {
-        self.agents.is_empty()
+        self.agents.is_empty() && self.languages.is_empty()
+    }
+
+    pub fn check(&self) -> R<()> {
+        self.agents()?;
+        self.languages().map(drop)
+    }
+
+    fn languages(&self) -> R<Vec<(&'static str, &'static str, &str)>> {
+        let mut out: Vec<(&'static str, &'static str, &str)> = vec![];
+        for l in &self.languages {
+            let (name, version) = l.split_once('@').unwrap_or((l, "latest"));
+            let (name, label) = LANGUAGES.iter().find(|x| x.0 == name).ok_or_else(|| {
+                err(ErrorCode::BadRequest, format!("unknown language {name:?}")).hint(format!(
+                    "available: {}; others can be installed in a VM with `mise use -g NAME`",
+                    LANGUAGES.iter().map(|l| l.0).collect::<Vec<_>>().join(", ")
+                ))
+            })?;
+            if !version_ok(version) {
+                return Err(err(
+                    ErrorCode::BadRequest,
+                    format!("invalid version in {l:?}"),
+                ));
+            }
+            if !out.iter().any(|(x, ..)| x == name) {
+                out.push((name, label, version));
+            }
+        }
+        out.sort();
+        Ok(out)
     }
 
     fn agents(&self) -> R<Vec<(&'static Agent, &str)>> {
@@ -86,12 +162,7 @@ impl Choice {
                     AGENTS.iter().map(|a| a.name).collect::<Vec<_>>().join(", ")
                 ))
             })?;
-            let ok = !version.is_empty()
-                && version.len() <= 64
-                && version
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b));
-            if !ok {
+            if !version_ok(version) {
                 return Err(err(
                     ErrorCode::BadRequest,
                     format!("invalid version in {a:?}"),
@@ -128,6 +199,9 @@ impl Choice {
         }
         for (a, version) in self.agents()? {
             h.update(format!("{}\0{version}\0{}\0", a.name, a.install).as_bytes());
+        }
+        for (l, _, version) in self.languages()? {
+            h.update(format!("{l}\0{version}\0{LANGUAGE}\0{SHIMS}\0").as_bytes());
         }
         Ok(pocket_image::oci::hex(&h.finalize()))
     }
@@ -182,6 +256,11 @@ pub async fn ensure(
             )
         })
         .collect();
+    let languages: Vec<(String, &str, &str)> = choice
+        .languages()?
+        .into_iter()
+        .map(|(name, label, version)| (format!("installing {label}"), name, version))
+        .collect();
     let mut steps: Vec<Step> = scripts
         .iter()
         .map(|(what, script, version)| Step {
@@ -191,6 +270,25 @@ pub async fn ensure(
             as_user: true,
         })
         .collect();
+    for (what, name, version) in &languages {
+        steps.push(Step {
+            what,
+            script: LANGUAGE,
+            env: vec![
+                ("TOOL".into(), name.to_string()),
+                ("VERSION".into(), version.to_string()),
+            ],
+            as_user: true,
+        });
+    }
+    if !languages.is_empty() {
+        steps.push(Step {
+            what: "making the languages available",
+            script: SHIMS,
+            env: vec![],
+            as_user: false,
+        });
+    }
     steps.push(Step {
         what: "cleaning up",
         script: CLEANUP,
@@ -231,6 +329,7 @@ mod tests {
     fn choice(a: &[&str]) -> Choice {
         Choice {
             agents: a.iter().map(|s| s.to_string()).collect(),
+            languages: vec![],
         }
     }
 
@@ -259,6 +358,9 @@ mod tests {
         let mut fish = sam();
         fish.shell = "fish".into();
         assert_eq!(first, k(&c, "b1", &fish), "the shell needs no new layer");
+        let mut go = c.clone();
+        go.languages = vec!["go".into()];
+        assert_ne!(first, k(&go, "b1", &sam()), "languages");
     }
 
     #[test]
@@ -272,6 +374,11 @@ mod tests {
             "mu@npm:evil",
         ] {
             assert!(choice(&[bad]).key("b", &sam()).is_err(), "{bad}");
+            let c = Choice {
+                agents: vec![],
+                languages: vec![bad.replace("mu", "go")],
+            };
+            assert!(c.check().is_err(), "{bad}");
         }
     }
 }

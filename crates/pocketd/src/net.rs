@@ -3,7 +3,10 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
+use std::task::{Context, Poll};
 
 use pocket_net::mitm::Mitm;
 use pocket_net::policy::{Policy, Rule};
@@ -225,8 +228,43 @@ fn bind(path: &Path) -> R<UnixListener> {
     })
 }
 
+/// Counts what a VM receives, so that an installation can show how far its downloads are.
+struct Counted(UnixStream, Arc<crate::daemon::Activity>);
+
+impl tokio::io::AsyncRead for Counted {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for Counted {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let r = Pin::new(&mut self.0).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = r {
+            self.1.received.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        r
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
 async fn first_frame<T: serde::de::DeserializeOwned + pocket_proto::frame::Validate>(
-    s: &mut UnixStream,
+    s: &mut (impl tokio::io::AsyncRead + Unpin),
 ) -> Option<T> {
     let read = async {
         let len = s.read_u32().await.ok()? as usize;
@@ -253,7 +291,8 @@ pub fn listen(
     let l = bind(&host_listener_path(vsock_uds, PROXY_PORT))?;
     let activity = d.activity(&rec.info.id);
     tasks.push(tokio::spawn(async move {
-        while let Ok((mut s, _)) = l.accept().await {
+        while let Ok((s, _)) = l.accept().await {
+            let mut s = Counted(s, activity.clone());
             let ctx = proxy.clone();
             let busy = activity.begin();
             tokio::spawn(async move {

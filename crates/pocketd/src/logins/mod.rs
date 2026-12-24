@@ -158,6 +158,8 @@ pub struct Logins {
     data: PathBuf,
     state: PathBuf,
     config: PathBuf,
+    /// Whether `pocket config` decides which agents' logins may be used.
+    ask_config: bool,
     cache: Mutex<HashMap<Agent, (Stamp, Arc<Found>)>>,
     /// When pocketd last renewed a login: a VM cannot make it renew all the time.
     renewed: Mutex<HashMap<(Agent, String), Instant>>,
@@ -189,6 +191,7 @@ impl Logins {
             state: dir("XDG_STATE_HOME", ".local/state"),
             config: dir("XDG_CONFIG_HOME", ".config"),
             home,
+            ask_config: true,
             cache: Default::default(),
             renewed: Default::default(),
         }
@@ -201,6 +204,7 @@ impl Logins {
             state: home.join(".local/state"),
             config: home.join(".config"),
             home: home.to_path_buf(),
+            ask_config: false,
             cache: Default::default(),
             renewed: Default::default(),
         }
@@ -256,7 +260,12 @@ impl Logins {
         found
     }
 
+    /// The login for a request of a VM, looked up each time: a login switched off in
+    /// `pocket config` is out of reach at once, also for VMs that run.
     pub fn login(&self, a: Agent, id: &str) -> Option<Login> {
+        if self.ask_config && !crate::config::login_choice().is_ok_and(|c| c.agents.contains(&a)) {
+            return None;
+        }
         self.of(a).logins.iter().find(|l| l.id == id).cloned()
     }
 

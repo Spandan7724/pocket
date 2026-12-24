@@ -620,10 +620,11 @@ pub async fn pull(
             .iter()
             .filter(|g| !g.copied)
         {
-            if let Some(l) = d.logins.login(g.agent, &g.id)
-                && let Secret::Key(k) = l.secret
+            let found = d.logins.of(g.agent);
+            if let Some(l) = found.logins.iter().find(|l| l.id == g.id)
+                && let Secret::Key(k) = &l.secret
             {
-                v.push((g.stand_in.clone(), k));
+                v.push((g.stand_in.clone(), k.clone()));
             }
         }
         v.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));

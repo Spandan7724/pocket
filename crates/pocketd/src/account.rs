@@ -80,9 +80,19 @@ fn from_passwd(p: Passwd) -> Option<Account> {
     a.valid().then_some(a)
 }
 
-/// `None` for root, and when the user database has no entry for this uid.
+/// `None` for root, and when the user database has no entry for this uid. The shell is the one
+/// chosen in `setup`, else the user's own.
 pub fn host() -> Option<Account> {
-    from_passwd(passwd()?)
+    let mut a = from_passwd(passwd()?)?;
+    if let (Some(shell), _) = crate::config::shell() {
+        a.shell = shell;
+    }
+    Some(a)
+}
+
+/// The user's shell on this machine.
+pub fn login_shell() -> Option<String> {
+    from_passwd(passwd()?).map(|a| a.shell)
 }
 
 /// The home folder in the user database, whatever `HOME` says.

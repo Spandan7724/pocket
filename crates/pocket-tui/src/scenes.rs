@@ -41,6 +41,7 @@ fn info(name: &str, state: PocketState, repo: bool) -> PocketInfo {
         started_from: Some("pool".into()),
         template: Some("2ac8b6f87166f04a0603".into()),
         net_mode: Some("proxy".into()),
+        after_restart: vec![],
     }
 }
 
