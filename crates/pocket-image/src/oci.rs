@@ -4,6 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -740,7 +741,10 @@ impl ImageStore {
 
 /// Uncompressed (DAX-capable) erofs from a tarball, padded to 2 MiB for virtio-pmem.
 pub fn build_erofs_from_tar(mkfs: &Path, tar: &Path, out: &Path) -> Result<(), ImageError> {
-    let tmp = out.with_extension("tmp");
+    // Daemons sharing a preset cache may build the same layer at once: each writes its own.
+    static N: AtomicU32 = AtomicU32::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let tmp = out.with_extension(format!("{}-{n}.tmp", std::process::id()));
     let _ = fs::remove_file(&tmp);
     let o = Command::new(mkfs)
         .stdout(Stdio::null())

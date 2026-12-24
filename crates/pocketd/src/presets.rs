@@ -426,13 +426,15 @@ pub async fn pull(
                     as_user: false,
                 },
             ],
-            export: "tar --numeric-owner --xattrs '--xattrs-include=*' --acls --one-file-system \
-                     --warning=no-file-changed -C / -cf - . ; [ $? -le 1 ]",
+            export: EXPORT,
         },
         progress,
     )
     .await
 }
+
+const EXPORT: &str = "tar --numeric-owner --xattrs '--xattrs-include=*' --acls --one-file-system \
+    --warning=no-file-changed -C / -cf - . ; [ $? -le 1 ]";
 
 /// The base is shared between people: this machine's pocket CA must not stay trusted in it,
 /// nor may identities be shared.
@@ -644,6 +646,18 @@ async fn build(
 #[cfg(test)]
 mod hold_tests {
     use super::*;
+
+    /// The key leaves these two out, so a change to them would silently not reach a base that
+    /// is already built, here or in CI's cache.
+    #[test]
+    fn a_change_to_how_bases_are_made_needs_a_new_format() {
+        let made = hex(&Sha256::digest([SCRUB, EXPORT].concat()));
+        assert_eq!(
+            (FORMAT, &made[..16]),
+            ("2", "0f1224403fdea930"),
+            "bump FORMAT, then put the new values here"
+        );
+    }
 
     #[test]
     fn a_version_is_held_until_the_last_user_is_done() {
