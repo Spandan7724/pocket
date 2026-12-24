@@ -13,6 +13,7 @@ mod guest;
 mod host;
 mod images;
 mod inject;
+mod keys;
 mod lifecycle;
 mod logins;
 mod net;

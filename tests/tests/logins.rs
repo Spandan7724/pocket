@@ -124,6 +124,45 @@ impl Host<'_> {
     }
 }
 
+/// Per agent: its settings, its file for instructions, and the model the settings name.
+const SETTINGS: [(&str, &str, &str, &str, &str); 5] = [
+    (
+        "mu",
+        ".mu/config.json",
+        r#"{"model": "anthropic/claude-sonnet-5", "tuiMode": "inline"}"#,
+        ".mu/AGENTS.md",
+        "claude-sonnet-5",
+    ),
+    (
+        "claude",
+        ".claude/settings.json",
+        r#"{"model": "claude-sonnet-5"}"#,
+        ".claude/CLAUDE.md",
+        "claude-sonnet-5",
+    ),
+    (
+        "codex",
+        ".codex/config.toml",
+        "model = \"gpt-5.5\"\n",
+        ".codex/AGENTS.md",
+        "gpt-5.5",
+    ),
+    (
+        "opencode",
+        ".config/opencode/opencode.jsonc",
+        "{\n  // the usual one\n  \"model\": \"anthropic/claude-sonnet-5\",\n}\n",
+        ".config/opencode/AGENTS.md",
+        "claude-sonnet-5",
+    ),
+    (
+        "pi",
+        ".pi/agent/settings.json",
+        r#"{"defaultProvider": "anthropic", "defaultModel": "claude-sonnet-5"}"#,
+        ".pi/agent/AGENTS.md",
+        "claude-sonnet-5",
+    ),
+];
+
 fn ask(agent: &str) -> &'static str {
     match agent {
         "mu" => "mu -p 'Say the word.'",
@@ -444,10 +483,39 @@ fn api_keys_work_and_stay_outside() {
         .into();
     p.state.lock().unwrap().keys.extend(keys.values().cloned());
     host.keys(&|a| keys[a].clone());
+    let home = env.root.join("home");
+    for (agent, settings, text, notes, _) in SETTINGS {
+        for (f, t) in [(settings, text), (notes, &*format!("LIGHTHOUSE-{agent}\n"))] {
+            std::fs::create_dir_all(home.join(f).parent().unwrap()).unwrap();
+            std::fs::write(home.join(f), t).unwrap();
+        }
+    }
+    std::fs::write(
+        home.join(".config/opencode/service.json"),
+        r#"{"password": "of-the-server-on-the-host"}"#,
+    )
+    .unwrap();
     let vm = &format!("keys-{}", std::process::id());
     new(&env, vm, &[]);
     assert_eq!(failed(&env, &p, vm, &AGENTS), "");
     assert_eq!(p.wrong(), Vec::<String>::new());
+
+    // Each agent used its own settings and instructions from the host.
+    let opencode = "cd /tmp; opencode run 'Say the word.'";
+    env.ok(&["exec", vm, "--", "bash", "-lc", opencode]);
+    let asked = p.state.lock().unwrap().asked.clone();
+    for (agent, .., model) in SETTINGS {
+        let note = format!("LIGHTHOUSE-{agent}");
+        let models: Vec<_> = asked
+            .iter()
+            .filter(|(_, b)| b.contains(&note))
+            .map(|(m, _)| m.as_str())
+            .collect();
+        assert!(models.contains(&model), "{agent}: {models:?}");
+    }
+    let service = "cat ~/.config/opencode/service.json";
+    let o = env.pocket(&["exec", vm, "--", "bash", "-c", service]);
+    assert!(!String::from_utf8_lossy(&o.stdout).contains("of-the-server"));
 
     // A new key on the host counts at once, the old one is not sent any more.
     let fresh = format!("sk-ant-api03-{}", rand_alnum(80));

@@ -105,6 +105,8 @@ pub struct State {
     /// Requests that would have logged someone out or failed for them.
     pub wrong: Vec<String>,
     pub answered: Vec<String>,
+    /// Model and body of each prompt.
+    pub asked: Vec<(String, String)>,
 }
 
 pub struct Provider {
@@ -211,6 +213,8 @@ impl Provider {
             .answered
             .push(format!("{who} {}{path} {agent}", req.sni));
         let model = v["model"].as_str().unwrap_or("m").to_string();
+        let body = v.to_string();
+        self.state.lock().unwrap().asked.push((model.clone(), body));
         // Codex compresses its requests to ChatGPT, and always streams.
         let stream = v["stream"].as_bool().unwrap_or(v.is_null());
         match *kind {

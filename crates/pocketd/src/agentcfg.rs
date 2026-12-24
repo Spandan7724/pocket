@@ -1,4 +1,4 @@
-//! Agent config sync (SECURITY.md §Agent config sync): `~/.claude` and `~/.codex` are copied
+//! Agent config sync (SECURITY.md §Agent config sync): the agents' settings are copied
 //! into a pocket at creation (never mounted) with credentials stripped, and come back only
 //! through `pocket config pull`, which shows a diff and writes nothing without the user's
 //! confirmation of exactly the content shown. Guest-modified config can carry hooks and MCP
@@ -16,6 +16,8 @@ use sha2::{Digest, Sha256};
 use crate::daemon::{Daemon, Meta, R, err};
 use crate::guest::{ExecReq, GuestConn};
 use crate::inject::PocketHooks;
+use crate::keys;
+use crate::logins::{Secret, jsonc};
 use crate::provision::{home, write_private};
 
 pub const REDACTED: &str = "<redacted by pocket>";
@@ -37,7 +39,26 @@ const SYNCED: &[&str] = &[
     ".codex/prompts/",
     ".codex/skills/",
     ".codex/rules/",
+    ".mu/config.json",
+    ".mu/AGENTS.md",
+    ".mu/agents/",
+    ".mu/commands/",
+    ".mu/skills/",
+    ".mu/extensions/",
+    ".pi/agent/settings.json",
+    ".pi/agent/keybindings.json",
+    ".pi/agent/models.json",
+    ".pi/agent/mcp.json",
+    ".pi/agent/AGENTS.md",
+    ".pi/agent/extensions/",
+    ".pi/agent/skills/",
+    ".pi/agent/prompts/",
+    ".pi/agent/themes/",
+    ".config/opencode/",
 ];
+
+/// Inside a synced folder, but not a setting: OpenCode keeps its server's password there.
+const NEVER: &[&str] = &[".config/opencode/service.json"];
 
 /// `~/.claude.json` keys worth carrying (onboarding state, preferences); everything else
 /// (account, per-project history, keys) stays on the host.
@@ -67,36 +88,22 @@ const RISKY: &[&str] = &[
     "otelHeadersHelper",
 ];
 
-pub fn secretish(key: &str) -> bool {
-    let k = key.to_ascii_lowercase().replace(['-', '_'], "");
-    [
-        "token",
-        "secret",
-        "password",
-        "passwd",
-        "apikey",
-        "authorization",
-        "credential",
-        "privatekey",
-        "cookie",
-        "bearer",
-    ]
-    .iter()
-    .any(|w| k.contains(w))
-}
-
 fn synced(rel: &str) -> bool {
     let safe = Path::new(rel)
         .components()
         .all(|c| matches!(c, Component::Normal(_)));
-    safe && SYNCED.iter().any(|s| match s.strip_suffix('/') {
-        Some(dir) => rel.starts_with(&format!("{dir}/")),
-        None => rel == *s,
-    })
+    safe && !NEVER.contains(&rel)
+        && SYNCED.iter().any(|s| match s.strip_suffix('/') {
+            Some(dir) => rel.starts_with(&format!("{dir}/")),
+            None => rel == *s,
+        })
 }
 
 fn walk(base: &Path, rel: &str, out: &mut Vec<(String, Vec<u8>, u32)>, total: &mut u64) {
     let p = base.join(rel);
+    if NEVER.contains(&rel) {
+        return;
+    }
     let Ok(meta) = std::fs::symlink_metadata(&p) else {
         return;
     };
@@ -148,56 +155,151 @@ fn replacements(d: &Daemon, hooks: &PocketHooks) -> Vec<(String, String)> {
             }
         }
     }
+    let given = hooks.logins.read().unwrap();
+    for a in crate::logins::AGENTS {
+        for l in &d.logins.of(a).logins {
+            match &l.secret {
+                Secret::Key(k) => {
+                    let g = given
+                        .iter()
+                        .find(|g| g.agent == a && g.id == l.id && !g.copied);
+                    v.push((k.clone(), g.map_or(REDACTED.into(), |g| g.stand_in.clone())));
+                }
+                Secret::Account(x) => {
+                    let all = [Some(&x.access), Some(&x.refresh), x.id_token.as_ref()];
+                    v.extend(
+                        all.into_iter()
+                            .flatten()
+                            .map(|t| (t.clone(), REDACTED.into())),
+                    );
+                }
+            }
+        }
+    }
     v.retain(|(real, _)| real.len() >= 8);
     v.sort_by_key(|(real, _)| std::cmp::Reverse(real.len()));
     v
 }
 
-/// Redacts string values under secret-looking keys, except pocket's own placeholders.
-fn redact_json(v: &mut serde_json::Value, keep: &[&str]) {
+/// A text value in a settings file: the names and positions that lead to it, the value before
+/// it in a list, and the value. Returns what to put in its place.
+type Visit<'a> = dyn FnMut(&[String], Option<&str>, &str) -> Option<String> + 'a;
+
+fn visit_json(
+    v: &mut serde_json::Value,
+    at: &mut Vec<String>,
+    before: Option<&str>,
+    f: &mut Visit,
+) {
     match v {
-        serde_json::Value::Object(m) => {
-            for (k, val) in m.iter_mut() {
-                match val {
-                    serde_json::Value::String(s)
-                        if secretish(k)
-                            && !s.is_empty()
-                            && !s.starts_with('$')
-                            && s != REDACTED
-                            && !keep.contains(&s.as_str()) =>
-                    {
-                        *s = REDACTED.into();
-                    }
-                    _ => redact_json(val, keep),
-                }
+        serde_json::Value::String(s) => {
+            if let Some(new) = f(at, before, s) {
+                *s = new;
             }
         }
-        serde_json::Value::Array(a) => a.iter_mut().for_each(|x| redact_json(x, keep)),
+        serde_json::Value::Object(m) => {
+            for (k, x) in m.iter_mut() {
+                at.push(k.clone());
+                visit_json(x, at, None, f);
+                at.pop();
+            }
+        }
+        serde_json::Value::Array(a) => {
+            let mut last = None;
+            for (i, x) in a.iter_mut().enumerate() {
+                let now = x.as_str().map(String::from);
+                at.push(i.to_string());
+                visit_json(x, at, last.as_deref(), f);
+                at.pop();
+                last = now;
+            }
+        }
         _ => {}
     }
 }
 
-fn redact_toml(text: &str, keep: &[&str]) -> String {
-    let mut out = String::new();
-    for line in text.split_inclusive('\n') {
-        match line.split_once('=') {
-            Some((k, v))
-                if secretish(k.trim().trim_matches('"'))
-                    && v.trim_start().starts_with('"')
-                    && !keep.iter().any(|p| v.trim().trim_matches('"') == *p) =>
-            {
-                out.push_str(&format!("{k}= \"{REDACTED}\"\n"));
+fn visit_toml_value(
+    v: &mut toml_edit::Value,
+    at: &mut Vec<String>,
+    before: Option<&str>,
+    f: &mut Visit,
+) {
+    match v {
+        toml_edit::Value::String(s) => {
+            if let Some(new) = f(at, before, s.value()) {
+                let decor = v.decor().clone();
+                *v = new.into();
+                *v.decor_mut() = decor;
             }
-            _ => out.push_str(line),
         }
+        toml_edit::Value::InlineTable(t) => {
+            for (k, x) in t.iter_mut() {
+                at.push(k.get().into());
+                visit_toml_value(x, at, None, f);
+                at.pop();
+            }
+        }
+        toml_edit::Value::Array(a) => {
+            let mut last = None;
+            for (i, x) in a.iter_mut().enumerate() {
+                let now = x.as_str().map(String::from);
+                at.push(i.to_string());
+                visit_toml_value(x, at, last.as_deref(), f);
+                at.pop();
+                last = now;
+            }
+        }
+        _ => {}
     }
-    out
 }
 
-/// What a host file looks like inside the pocket.
-pub fn strip(rel: &str, data: &[u8], repl: &[(String, String)]) -> Vec<u8> {
+fn visit_toml(t: &mut dyn toml_edit::TableLike, at: &mut Vec<String>, f: &mut Visit) {
+    for (k, item) in t.iter_mut() {
+        at.push(k.get().into());
+        match item {
+            toml_edit::Item::Value(v) => visit_toml_value(v, at, None, f),
+            toml_edit::Item::Table(t) => visit_toml(t, at, f),
+            toml_edit::Item::ArrayOfTables(a) => {
+                for (i, t) in a.iter_mut().enumerate() {
+                    at.push(i.to_string());
+                    visit_toml(t, at, f);
+                    at.pop();
+                }
+            }
+            toml_edit::Item::None => {}
+        }
+        at.pop();
+    }
+}
+
+/// A value that must not go into a VM, judged by its name, its shape or the option before it.
+fn secret(at: &[String], before: Option<&str>, value: &str, keep: &[&str]) -> bool {
+    let rest = keep.iter().fold(value.to_string(), |s, k| s.replace(k, ""));
+    let word = rest.strip_prefix("Bearer").unwrap_or(&rest).trim();
+    if word.is_empty() || rest == REDACTED || keys::reference(&rest) {
+        return false;
+    }
+    let name = at.iter().rev().find(|k| k.parse::<usize>().is_err());
+    let option =
+        before.is_some_and(|b| b.starts_with('-') && !b.contains('=') && keys::secret_name(b));
+    // `--api-key=VALUE` in one piece.
+    let joined = value.starts_with('-')
+        && value.split_once('=').is_some_and(|(k, v)| {
+            keys::secret_name(k) && !v.is_empty() && !keep.contains(&v) && !keys::reference(v)
+        });
+    option || joined || name.is_some_and(|n| keys::secret_name(n)) || keys::has_key(&rest)
+}
+
+fn is_json(rel: &str) -> bool {
+    rel.ends_with(".json") || rel.ends_with(".jsonc")
+}
+
+/// What a host file looks like inside the pocket; `None` when it cannot be read well enough to
+/// be sure that no secret is left in it.
+pub fn strip(rel: &str, data: &[u8], repl: &[(String, String)]) -> Option<Vec<u8>> {
+    let structured = is_json(rel) || rel.ends_with(".toml");
     let Ok(text) = std::str::from_utf8(data) else {
-        return data.to_vec();
+        return (!structured).then(|| data.to_vec());
     };
     let mut text = text.to_string();
     for (real, with) in repl {
@@ -210,15 +312,48 @@ pub fn strip(rel: &str, data: &[u8], repl: &[(String, String)]) -> Vec<u8> {
         .map(|(_, w)| w.as_str())
         .filter(|w| *w != REDACTED)
         .collect();
-    if rel.ends_with(".json") {
-        if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&text) {
-            redact_json(&mut v, &keep);
-            return serde_json::to_vec_pretty(&v).unwrap();
+    let mut hide = |at: &[String], before: Option<&str>, v: &str| {
+        secret(at, before, v, &keep).then(|| REDACTED.to_string())
+    };
+    if is_json(rel) {
+        if text.trim().is_empty() {
+            return Some(text.into_bytes());
         }
-    } else if rel.ends_with(".toml") {
-        return redact_toml(&text, &keep).into_bytes();
+        // Comments are left behind: they can hold a key that was switched off.
+        let mut v = jsonc(&text)?;
+        visit_json(&mut v, &mut vec![], None, &mut hide);
+        return serde_json::to_vec_pretty(&v).ok();
     }
-    text.into_bytes()
+    if rel.ends_with(".toml") {
+        let mut doc: toml_edit::DocumentMut = text.parse().ok()?;
+        visit_toml(doc.as_table_mut(), &mut vec![], &mut hide);
+        let mut out = String::new();
+        for line in doc.to_string().split_inclusive('\n') {
+            let comment = line.split_once('#').map(|(_, c)| c).unwrap_or("");
+            let rest = keep
+                .iter()
+                .fold(comment.to_string(), |s, k| s.replace(k, ""));
+            let set = rest
+                .split_once('=')
+                .is_some_and(|(k, _)| keys::secret_name(k.trim()));
+            if set || keys::has_key(&rest) {
+                // A `#` can also be part of a value; then the line stays only if it is not a comment.
+                if line.trim_start().starts_with('#') {
+                    continue;
+                }
+                let cut = line.find('#').unwrap_or(line.len());
+                let short = format!("{}\n", line[..cut].trim_end());
+                if short.parse::<toml_edit::DocumentMut>().is_err() {
+                    return None;
+                }
+                out.push_str(&short);
+                continue;
+            }
+            out.push_str(line);
+        }
+        return Some(out.into_bytes());
+    }
+    Some(text.into_bytes())
 }
 
 fn claude_json(
@@ -264,7 +399,7 @@ fn claude_json(
         return None;
     }
     let text = serde_json::to_string_pretty(&serde_json::Value::Object(out)).unwrap();
-    Some(strip(".claude.json", text.as_bytes(), repl))
+    strip(".claude.json", text.as_bytes(), repl)
 }
 
 pub async fn copy_in(
@@ -296,7 +431,11 @@ pub async fn copy_in(
             .map_err(|e| err(ErrorCode::Internal, format!("pack {rel}: {e}")))
     };
     for (rel, data, mode) in &files {
-        add(rel, &strip(rel, data, &repl), *mode | 0o600)?;
+        let Some(data) = strip(rel, data, &repl) else {
+            tracing::warn!("{}: ~/{rel} left out: it cannot be read", rec.info.name);
+            continue;
+        };
+        add(rel, &data, *mode | 0o600)?;
         n += 1;
     }
     let cj = std::fs::read(home.join(".claude.json")).ok();
@@ -322,33 +461,6 @@ pub async fn copy_in(
     Ok(())
 }
 
-fn restore_json(guest: &mut serde_json::Value, host: Option<&serde_json::Value>) -> bool {
-    match guest {
-        serde_json::Value::String(s) if s == REDACTED => match host {
-            Some(h @ serde_json::Value::String(_)) => {
-                *guest = h.clone();
-                true
-            }
-            _ => false,
-        },
-        serde_json::Value::Object(m) => {
-            let mut ok = true;
-            for (k, v) in m.iter_mut() {
-                ok &= restore_json(v, host.and_then(|h| h.get(k)));
-            }
-            ok
-        }
-        serde_json::Value::Array(a) => {
-            let mut ok = true;
-            for (i, v) in a.iter_mut().enumerate() {
-                ok &= restore_json(v, host.and_then(|h| h.get(i)));
-            }
-            ok
-        }
-        _ => true,
-    }
-}
-
 /// The guest version with redactions put back from the host and placeholders mapped to the
 /// values they stood for; `Err` when something redacted can't be restored.
 fn restore(
@@ -366,43 +478,43 @@ fn restore(
     if !text.contains(REDACTED) {
         return Ok(text);
     }
-    if rel.ends_with(".json") {
+    // Only values that were hidden on the way in, each at its own place.
+    let mut known: BTreeMap<Vec<String>, String> = BTreeMap::new();
+    let mut learn = |at: &[String], before: Option<&str>, v: &str| {
+        if secret(at, before, v, &[]) {
+            known.insert(at.to_vec(), v.to_string());
+        }
+        None
+    };
+    let host = host.unwrap_or("");
+    if is_json(rel) {
+        if let Some(mut h) = jsonc(host) {
+            visit_json(&mut h, &mut vec![], None, &mut learn);
+        }
+    } else if let Ok(mut h) = host.parse::<toml_edit::DocumentMut>() {
+        visit_toml(h.as_table_mut(), &mut vec![], &mut learn);
+    }
+    let mut ok = true;
+    let mut put_back = |at: &[String], _: Option<&str>, v: &str| {
+        if !v.contains(REDACTED) {
+            return None;
+        }
+        let real = known.get(at).filter(|_| v == REDACTED).cloned();
+        ok &= real.is_some();
+        real
+    };
+    let out = if is_json(rel) {
         let mut g: serde_json::Value =
             serde_json::from_str(&text).map_err(|_| "invalid JSON".to_string())?;
-        let h = host.and_then(|h| serde_json::from_str::<serde_json::Value>(h).ok());
-        if restore_json(&mut g, h.as_ref()) {
-            return Ok(serde_json::to_string_pretty(&g).unwrap() + "\n");
-        }
+        visit_json(&mut g, &mut vec![], None, &mut put_back);
+        serde_json::to_string_pretty(&g).unwrap() + "\n"
     } else {
-        let host_lines: BTreeMap<String, String> = host
-            .unwrap_or("")
-            .lines()
-            .filter_map(|l| {
-                l.split_once('=')
-                    .map(|(k, _)| (k.trim().to_string(), l.to_string()))
-            })
-            .collect();
-        let mut out = String::new();
-        let mut ok = true;
-        for line in text.split_inclusive('\n') {
-            if line.contains(REDACTED) {
-                match line
-                    .split_once('=')
-                    .and_then(|(k, _)| host_lines.get(k.trim()))
-                {
-                    Some(h) => {
-                        out.push_str(h);
-                        out.push('\n');
-                    }
-                    None => ok = false,
-                }
-            } else {
-                out.push_str(line);
-            }
-        }
-        if ok {
-            return Ok(out);
-        }
+        let mut g: toml_edit::DocumentMut = text.parse().map_err(|_| "invalid TOML".to_string())?;
+        visit_toml(g.as_table_mut(), &mut vec![], &mut put_back);
+        g.to_string()
+    };
+    if ok && !out.contains(REDACTED) {
+        return Ok(out);
     }
     Err(
         "contains values pocket redacted that are not on the host; edit this file on the host"
@@ -500,6 +612,20 @@ pub async fn pull(
             .filter(|i| !i.meta.copy_in && i.chat.is_none())
             .map(|i| (i.meta.placeholder.clone(), i.real.clone()))
             .collect();
+        for g in live
+            .hooks
+            .logins
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|g| !g.copied)
+        {
+            if let Some(l) = d.logins.login(g.agent, &g.id)
+                && let Secret::Key(k) = l.secret
+            {
+                v.push((g.stand_in.clone(), k));
+            }
+        }
         v.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
         v
     };
@@ -518,7 +644,15 @@ pub async fn pull(
         let Ok(gtext) = String::from_utf8(data) else {
             continue;
         };
+        let commented = is_json(&rel)
+            && host_text.as_deref().is_some_and(|h| {
+                serde_json::from_str::<serde_json::Value>(h).is_err() && jsonc(h).is_some()
+            });
         let (content, blocked) = match restore(&rel, &gtext, host_text.as_deref(), &back) {
+            Ok(c) if commented => (
+                c,
+                Some("has comments on the host, which would be lost; edit it there".to_string()),
+            ),
             Ok(c) => (c, None),
             Err(why) => (gtext.clone(), Some(why)),
         };
@@ -526,11 +660,9 @@ pub async fn pull(
             continue;
         }
         // Same as the host apart from pocket's own normalisation (pretty-printed JSON).
-        if let Some(h) = &host
-            && blocked.is_none()
-            && rel.ends_with(".json")
-            && serde_json::from_slice::<serde_json::Value>(h).ok()
-                == serde_json::from_str::<serde_json::Value>(&content).ok()
+        if let Some(h) = &host_text
+            && is_json(&rel)
+            && jsonc(h).is_some_and(|h| jsonc(&content) == Some(h))
         {
             continue;
         }
@@ -539,10 +671,21 @@ pub async fn pull(
             .map(|b| format!("{b:02x}"))
             .collect();
         // Shown to the user: both sides normalised and every secret masked the same way.
-        let show =
-            |t: &str| String::from_utf8_lossy(&strip(&rel, t.as_bytes(), &mask)).into_owned();
-        let host_show = host_text.as_deref().map(show);
-        let guest_show = show(&content);
+        // What does not parse strictly is shown word for word, comments included.
+        let show = |t: &str, host: bool| {
+            let strict = !is_json(&rel) || serde_json::from_str::<serde_json::Value>(t).is_ok();
+            let clean = match strict || host {
+                true => strip(&rel, t.as_bytes(), &mask),
+                false => None,
+            };
+            match clean {
+                Some(c) => String::from_utf8_lossy(&c).into_owned(),
+                None if host => "(cannot be read, so it is not shown)".into(),
+                None => mask.iter().fold(t.to_string(), |t, (r, w)| t.replace(r, w)),
+            }
+        };
+        let host_show = host_text.as_deref().map(|t| show(t, true));
+        let guest_show = show(&content, false);
         let risky = risky_keys(host_show.as_deref(), &guest_show);
         pending.push((rel.clone(), content));
         changes.push(ConfigChange {
@@ -595,6 +738,76 @@ pub async fn pull(
 mod tests {
     use super::*;
 
+    fn stripped(rel: &str, text: &str, repl: &[(String, String)]) -> String {
+        String::from_utf8(strip(rel, text.as_bytes(), repl).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn no_secret_gets_in_however_it_is_written() {
+        let toml = r#"
+model = "gpt-6" # old: sk-proj-HIDDENhidden0123456789
+# api_key = "HIDDEN-commented"
+cli_auth_credentials_store = "file"
+[mcp_servers.a]
+command = "npx"
+args = ["-y", "thing", "--api-key", "HIDDEN-arg", "--token=HIDDEN-joined"]
+env = { API_KEY = "HIDDEN-inline", LANG = "C" }
+bearer_token_env_var = "MY_TOKEN"
+[mcp_servers.b]
+http_headers = { "X-Api-Key" = "HIDDEN-header" }
+url = "https://me:HIDDEN@example.com/mcp"
+[[more]]
+tokens = ["HIDDEN-list"]
+"#;
+        let g = stripped(".codex/config.toml", toml, &[]);
+        assert!(!g.contains("HIDDEN"), "{g}");
+        for stays in [
+            "\"gpt-6\"",
+            "\"file\"",
+            "\"thing\"",
+            "LANG = \"C\"",
+            "\"MY_TOKEN\"",
+        ] {
+            assert!(g.contains(stays), "{stays} is gone: {g}");
+        }
+        let json = r#"{
+  // "apiKey": "HIDDEN-commented",
+  "model": "openai/gpt-6", /* sk-HIDDENhidden0123456789 */
+  "provider": {"x": {"options": {"apiKey": "HIDDEN-key", "baseURL": "https://x.example"}}},
+  "mcp": {"m": {"command": ["m", "--secret", "HIDDEN-arg"],
+    "headers": {"Authorization": "Bearer HIDDEN", "X-Token": "{env:X_TOKEN}"}}},
+}"#;
+        for rel in [
+            ".config/opencode/opencode.json",
+            ".config/opencode/opencode.jsonc",
+        ] {
+            let g = stripped(rel, json, &[]);
+            assert!(!g.contains("HIDDEN"), "{g}");
+            for stays in ["openai/gpt-6", "https://x.example", "{env:X_TOKEN}"] {
+                assert!(g.contains(stays), "{stays} is gone: {g}");
+            }
+        }
+        // What cannot be read stays out.
+        assert!(strip(".mu/config.json", b"{\"apiKey\": \"HIDDEN\"", &[]).is_none());
+        assert!(strip(".codex/config.toml", b"api_key = 'HIDDEN' x", &[]).is_none());
+        assert!(strip(".mu/config.json", b"{\"apiKey\": \"\xff\"}", &[]).is_none());
+    }
+
+    #[test]
+    fn hidden_values_return_to_their_own_place() {
+        let host = "[a]\nenv = { API_KEY = \"one\" }\n[b]\nenv = { API_KEY = \"two\" }\n";
+        let g = stripped(".codex/config.toml", host, &[]);
+        assert_eq!(
+            restore(".codex/config.toml", &g, Some(host), &[]).unwrap(),
+            host
+        );
+        // Moved to where the host has no secret: not filled in.
+        let moved = format!("[c]\nurl = \"{REDACTED}\"\n");
+        assert!(restore(".codex/config.toml", &moved, Some(host), &[]).is_err());
+        let sent = format!("[a]\nenv = {{ API_KEY = \"x{REDACTED}\" }}\n");
+        assert!(restore(".codex/config.toml", &sent, Some(host), &[]).is_err());
+    }
+
     #[test]
     fn strip_and_restore_roundtrip() {
         let repl = vec![(
@@ -602,7 +815,7 @@ mod tests {
             "sk-ant-api03-PH".to_string(),
         )];
         let host = r#"{"env":{"ANTHROPIC_API_KEY":"sk-ant-api03-REAL","GITHUB_TOKEN":"ghp_x"},"model":"opus"}"#;
-        let g = String::from_utf8(strip("settings.json", host.as_bytes(), &repl)).unwrap();
+        let g = stripped("settings.json", host, &repl);
         assert!(!g.contains("REAL") && !g.contains("ghp_x"), "{g}");
         assert!(g.contains(REDACTED));
         let edited = g.replace("opus", "sonnet");
@@ -615,7 +828,7 @@ mod tests {
         assert_eq!(v["env"]["GITHUB_TOKEN"], "ghp_x");
         assert_eq!(v["model"], "sonnet");
         let toml = "model = \"o3\"\nbearer_token = \"abc123\"\n";
-        let gt = redact_toml(toml, &[]);
+        let gt = stripped(".codex/config.toml", toml, &[]);
         assert!(!gt.contains("abc123"));
         assert_eq!(
             restore(".codex/config.toml", &gt, Some(toml), &[]).unwrap(),
@@ -628,7 +841,12 @@ mod tests {
     #[test]
     fn only_synced_paths() {
         assert!(synced(".claude/settings.json") && synced(".claude/commands/a/b.md"));
+        assert!(synced(".mu/config.json") && synced(".config/opencode/agents/a.md"));
         for bad in [
+            ".config/opencode/service.json",
+            ".mu/auth.json",
+            ".pi/agent/auth.json",
+            ".pi/agent/trust.json",
             ".claude/.credentials.json",
             ".codex/auth.json",
             ".claude/../.ssh/id",

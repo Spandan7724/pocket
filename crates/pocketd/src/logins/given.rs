@@ -5,9 +5,9 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{Account, Agent, Login, Refused, Row, Secret};
-use crate::agentcfg::secretish;
 use crate::daemon::now_ms;
 use crate::inject::{jwt_claims, placeholder_jwt, rfc3339};
+use crate::keys::secret_name;
 use crate::secrets::placeholder;
 
 /// Access stand-ins a program may still hold from before a renewal.
@@ -199,7 +199,7 @@ fn harmless(v: &Value) -> Value {
     match v {
         Value::Object(m) => Value::Object(
             m.iter()
-                .filter(|(k, _)| !secretish(k))
+                .filter(|(k, _)| !secret_name(k))
                 .map(|(k, v)| (k.clone(), harmless(v)))
                 .collect::<Map<_, _>>(),
         ),
