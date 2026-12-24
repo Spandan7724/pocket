@@ -78,6 +78,16 @@ impl Env {
         self
     }
 
+    /// Only loopback and pocket's own software device, and no hardware behind either.
+    pub fn no_network_card(&self, vm: &str) {
+        let ls = "ls /sys/class/net; ls -d /sys/class/net/*/device 2>/dev/null; true";
+        let ifs = self.ok(&["exec", vm, "--", "sh", "-c", ls]);
+        assert_eq!(
+            ifs.split_whitespace().collect::<Vec<_>>(),
+            ["lo", "pocket0"]
+        );
+    }
+
     /// The agents `pocket setup` would have written down.
     pub fn with_agents(self, agents: &[&str]) -> Env {
         let dir = self.root.join("config/pocket");

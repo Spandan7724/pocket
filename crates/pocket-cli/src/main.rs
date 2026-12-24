@@ -51,6 +51,9 @@ enum Cmd {
         name: Option<String>,
         #[arg(long)]
         preset: Option<String>,
+        /// Start from an image of a registry instead, such as debian:stable. Used as it is.
+        #[arg(long, conflicts_with_all = ["preset", "template"])]
+        image: Option<String>,
         /// Project folder to copy in (default: the repository around the current directory).
         #[arg(long, conflicts_with = "no_repo")]
         repo: Option<PathBuf>,
@@ -70,12 +73,13 @@ enum Cmd {
         /// Disk quota (sparse), e.g. 20G.
         #[arg(long)]
         disk: Option<String>,
-        /// Network profile: dev, strict, offline, or full (a real NIC via passt: NOT filtered).
+        /// Network: open (any public address; the default), dev (package registries, forges and
+        /// agents), strict (agents only), offline, or full (a real NIC: NOT filtered, your home
+        /// network is reachable).
         #[arg(long)]
         net: Option<String>,
-        /// Route all guest TCP and DNS through the proxy, also for tools that ignore proxy
-        /// settings (TUN + redirect in the guest; same policy and logging).
-        #[arg(long, conflicts_with = "net")]
+        /// The default now; kept for old scripts.
+        #[arg(long, hide = true)]
         transparent: bool,
         /// Start from a template made with `pocket save P --as NAME`.
         #[arg(long)]
@@ -690,14 +694,10 @@ fn print_pockets(list: &[PocketInfo]) {
         if let pocket_proto::rpc::PocketState::Broken { reason } = &p.state {
             println!("    ⚠ {reason}");
         }
-        match p.net_mode.as_deref() {
-            Some("full") => println!(
+        if p.net_mode.as_deref() == Some("full") {
+            println!(
                 "    ⚠ full network access (--net full): traffic outside the proxy is NOT filtered or logged"
-            ),
-            Some("transparent") => {
-                println!("    · transparent networking: all TCP and DNS go through the proxy")
-            }
-            _ => {}
+            );
         }
     }
 }
@@ -929,6 +929,7 @@ fn run(cli: Cli) -> Result<u8> {
 fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
     match cmd {
         Cmd::New {
+            image,
             yes,
             include,
             name,
@@ -1025,7 +1026,7 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
                 include,
                 kind: Default::default(),
                 name,
-                preset,
+                preset: image.map(|i| format!("image:{i}")).or(preset),
                 repo,
                 cpus,
                 memory_mib: mem
@@ -1056,12 +1057,9 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
                 share,
                 idle_pause_ms: None,
                 idle_hibernate_ms: None,
-                net_mode: if transparent {
-                    Some("transparent".into())
-                } else if net.as_deref() == Some("full") {
-                    Some("full".into())
-                } else {
-                    None
+                net_mode: match net.as_deref() {
+                    Some("full") => Some("full".into()),
+                    _ => transparent.then(|| "transparent".into()),
                 },
                 template,
                 terminfo: std::env::var("TERM")
@@ -1515,9 +1513,15 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
                 );
                 return Ok(0);
             }
+            let w = list
+                .iter()
+                .map(|i| i.preset.len())
+                .max()
+                .unwrap_or(0)
+                .max(8);
             println!(
-                "{:<8} {:<16} {:>8} {:>9}  STATUS",
-                "PRESET", "VERSION", "SIZE", "BUILT"
+                "{:<w$} {:<16} {:>8} {:>9}  STATUS",
+                "IMAGE", "VERSION", "SIZE", "BUILT"
             );
             for i in &list {
                 let mut status = if i.current {
@@ -1527,11 +1531,11 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
                 } else {
                     format!("used by {}", i.used_by.join(", "))
                 };
-                if i.shared {
+                if i.shared && !i.preset.starts_with("image:") {
                     status.push_str(" · shared cache");
                 }
                 println!(
-                    "{:<8} {:<16} {:>8} {:>9}  {status}",
+                    "{:<w$} {:<16} {:>8} {:>9}  {status}",
                     i.preset,
                     i.version,
                     human_bytes(i.size_bytes),
@@ -1571,7 +1575,7 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
                         );
                     }
                     let q = format!(
-                        "remove these unused image versions ({})? They are rebuilt (~20 min) if needed again",
+                        "remove these unused image versions ({})? They are downloaded or built again if needed",
                         human_bytes(plan.freed_bytes)
                     );
                     if !confirm(&q) {

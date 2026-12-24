@@ -64,6 +64,8 @@ impl Connector for TcpConnector {
 /// `(host, port, reason)` of a destination the policy blocked.
 pub type BlockHook = Box<dyn Fn(&str, u16, &str) + Send + Sync>;
 
+pub type LocalCheck = Box<dyn Fn(IpAddr) -> Option<&'static str> + Send + Sync>;
+
 pub struct ProxyCtx {
     pub pocket: String,
     pub policy: RwLock<Policy>,
@@ -72,11 +74,18 @@ pub struct ProxyCtx {
     pub log: Box<dyn Fn(NetEntry) + Send + Sync>,
     /// TLS interception for the destinations its hooks claim; `None` = pass-through only.
     pub mitm: Option<Arc<crate::mitm::Mitm>>,
+    /// Why the host refuses an address besides [`forbidden_ip`]: its own addresses and its
+    /// home network can be public ones.
+    pub local: Option<LocalCheck>,
     /// Called when the policy (not an always-denied range) blocks `host:port`.
     pub on_block: Option<BlockHook>,
 }
 
 impl ProxyCtx {
+    fn forbidden(&self, ip: IpAddr) -> Option<&'static str> {
+        forbidden_ip(ip).or_else(|| self.local.as_ref().and_then(|f| f(ip)))
+    }
+
     fn blocked(&self, host: &str, port: u16, why: &str) {
         if let Some(f) = &self.on_block {
             f(host, port, why);
@@ -278,7 +287,7 @@ pub(crate) async fn connect_checked(
     }
     if let Some((ip, why)) = addrs
         .iter()
-        .find_map(|ip| forbidden_ip(*ip).map(|w| (ip, w)))
+        .find_map(|ip| ctx.forbidden(*ip).map(|w| (ip, w)))
     {
         o.entry.ip = Some(ip.to_string());
         return Err(format!(
@@ -395,44 +404,97 @@ where
             return Some(o);
         }
     };
+    o.entry.verdict = Verdict::Allowed;
+    o.entry.reason = "allowed".into();
     if guest
         .write_all(format!("{} 200 Connection established\r\n\r\n", head.version).as_bytes())
         .await
         .is_err()
     {
-        return None;
+        return Some(o);
     }
-    // First flight from the client: if it is a TLS ClientHello its SNI must name the
-    // CONNECT host (no domain fronting through an allowed name).
-    let mut first = head.rest;
+    let tunnel = tunnel(guest, &mut up, head.rest, ctx, &host);
+    tokio::pin!(tunnel);
+    let early = tokio::time::timeout(LONG_LIVED, &mut tunnel).await;
+    let t = match early {
+        Ok(t) => t,
+        Err(_) => {
+            // Seen while it lasts, not only once it ends.
+            let mut open = o.entry.clone();
+            open.reason = "allowed, still open".into();
+            (ctx.log)(open);
+            tunnel.await
+        }
+    };
+    o.entry.bytes_up = t.up;
+    o.entry.bytes_down = t.down;
+    if let Some(why) = t.refused {
+        o.entry.verdict = Verdict::Denied;
+        o.entry.reason = why;
+    }
+    Some(o)
+}
+
+/// Connections that last longer are logged when they get this old, and again at the end.
+const LONG_LIVED: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct Tunnel {
+    up: u64,
+    down: u64,
+    refused: Option<String>,
+}
+
+/// Copies both ways. Unless every name is allowed anyway, the name in a TLS greeting must be the
+/// one the policy allowed (no domain fronting).
+async fn tunnel<S>(
+    guest: &mut S,
+    up: &mut Box<dyn Upstream>,
+    mut first: Vec<u8>,
+    ctx: &ProxyCtx,
+    host: &str,
+) -> Tunnel
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut t = Tunnel::default();
     if first.is_empty() {
-        let mut buf = vec![0u8; 16 * 1024 + 5];
-        match tokio::time::timeout(Duration::from_secs(30), guest.read(&mut buf)).await {
-            Ok(Ok(n)) => {
-                buf.truncate(n);
-                first = buf;
+        let mut from_guest = vec![0u8; 16 * 1024 + 5];
+        let mut from_server = vec![0u8; 16 * 1024];
+        // Either side may speak first: ssh, mail and database servers greet their clients.
+        tokio::select! {
+            r = guest.read(&mut from_guest) => {
+                from_guest.truncate(r.unwrap_or(0));
+                first = from_guest;
             }
-            _ => return None,
+            r = up.read(&mut from_server) => {
+                let n = r.unwrap_or(0);
+                if n == 0 || guest.write_all(&from_server[..n]).await.is_err() {
+                    return t;
+                }
+                t.down = n as u64;
+            }
         }
     }
     if let Some(name) = sni::client_hello_sni(&first) {
         let name = normalize_host(&name);
-        if name != host {
-            o.entry.reason = format!("TLS SNI {name} does not match CONNECT target {host}");
-            return Some(o);
+        if name != host && !ctx.policy.read().unwrap().unrestricted() {
+            t.refused = Some(format!(
+                "TLS SNI {name} does not match CONNECT target {host}"
+            ));
+            return t;
         }
     }
     if up.write_all(&first).await.is_err() {
-        return None;
+        return t;
     }
-    o.entry.verdict = Verdict::Allowed;
-    o.entry.reason = "allowed".into();
-    let (a, b) = tokio::io::copy_bidirectional(guest, &mut up)
+    t.up = first.len() as u64;
+    let (a, b) = tokio::io::copy_bidirectional(guest, up)
         .await
         .unwrap_or((0, 0));
-    o.entry.bytes_up = a + first.len() as u64;
-    o.entry.bytes_down = b;
-    Some(o)
+    t.up += a;
+    t.down += b;
+    t
 }
 
 /// Transparent mode: a TCP stream the guest redirected to `host:port` (a name its DNS shim
@@ -478,7 +540,7 @@ pub async fn dns_check(ctx: &ProxyCtx, name: &str) -> Result<(), String> {
             .map_err(|_| format!("resolving {name} timed out"))?
             .map_err(|e| format!("cannot resolve {name}: {e}"))?;
         o.entry.ip = addrs.first().map(|a| a.to_string());
-        if !addrs.is_empty() && addrs.iter().all(|a| forbidden_ip(*a).is_some()) {
+        if !addrs.is_empty() && addrs.iter().all(|a| ctx.forbidden(*a).is_some()) {
             return Err(format!("{name} resolves only to always-denied addresses"));
         }
         if addrs.is_empty() {

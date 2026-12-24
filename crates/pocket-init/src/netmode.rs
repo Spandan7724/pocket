@@ -1,9 +1,9 @@
 //! Network modes besides the env proxy (ARCHITECTURE.md §6).
 //!
-//! Transparent: a TUN device carries the default route, and nftables redirects every TCP
-//! connection to the listener here and every DNS query to the shim here. The listener
-//! recovers the original destination and opens a `ProxyOpen::Direct` stream; the shim asks
-//! the host (`ProxyOpen::Dns`) and answers with an address from 198.18.0.0/15 that maps back
+//! Transparent, the default: a TUN device carries the default route, and nftables redirects
+//! every TCP connection leaving through it to the listener here and every DNS query to the shim
+//! here, set up without any tool from the image. The listener recovers the original
+//! destination and opens a `ProxyOpen::Direct` stream; the shim asks the host (`ProxyOpen::Dns`) and answers with an address from 198.18.0.0/15 that maps back
 //! to the name. The host polices both exactly like the proxy; nothing here is a control —
 //! with no NIC, a guest that removes the rules simply has no network.
 //!
@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::sync::Mutex;
@@ -19,45 +19,10 @@ use std::sync::Mutex;
 use pocket_proto::frame::{recv, send};
 use pocket_proto::guest::{DnsReply, PROXY_PORT, ProxyOpen};
 
-use crate::{log, process, sys};
+use crate::{log, netlink, sys};
 
-const TRANSPARENT_PORT: u16 = 3129;
+pub const TRANSPARENT_PORT: u16 = 3129;
 const TUN: &str = "pocket0";
-
-fn find(names: &[&str]) -> Option<String> {
-    for dir in ["/usr/sbin", "/sbin", "/usr/bin", "/bin"] {
-        for n in names {
-            let p = format!("{dir}/{n}");
-            if std::path::Path::new(&p).exists() {
-                return Some(p);
-            }
-        }
-    }
-    None
-}
-
-/// Runs a tool as root and waits; `Err` with its stderr.
-fn run(argv: &[&str], stdin: &[u8]) -> io::Result<()> {
-    let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
-    let (mut child, status) = process::spawn(&argv, &[], "/", process::Stdio3::Pipes, None)
-        .map_err(|e| io::Error::other(e.message))?;
-    drop(child.stdout.take());
-    if let Some(mut i) = child.stdin.take() {
-        let _ = i.write_all(stdin);
-    }
-    let mut err = String::new();
-    if let Some(mut e) = child.stderr.take() {
-        let _ = e.read_to_string(&mut err);
-    }
-    match status.recv() {
-        Ok(pocket_proto::guest::ExitStatus::Code(0)) => Ok(()),
-        other => Err(io::Error::other(format!(
-            "{} failed ({other:?}): {}",
-            argv.join(" "),
-            err.trim()
-        ))),
-    }
-}
 
 /// Opens the TUN device and drains it: packets that are not redirected (UDP other than
 /// DNS, ICMP) go nowhere.
@@ -84,33 +49,15 @@ fn tun() -> io::Result<()> {
     Ok(())
 }
 
-const RULES: &str = "table ip pocket {
-  chain output {
-    type nat hook output priority -100; policy accept;
-    ip daddr 127.0.0.0/8 return
-    meta l4proto tcp redirect to :3129
-    udp dport 53 redirect to :53
-  }
-}
-";
-
 static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
 pub fn start_transparent() -> io::Result<()> {
     if STARTED.get().is_some() {
         return Ok(());
     }
-    let ip = find(&["ip"])
-        .ok_or_else(|| io::Error::other("transparent mode needs `ip` (iproute2) in the image"))?;
-    let nft = find(&["nft"])
-        .ok_or_else(|| io::Error::other("transparent mode needs `nft` (nftables) in the image"))?;
     tun()?;
-    run(&[&ip, "addr", "add", "10.77.0.2/24", "dev", TUN], b"")?;
-    run(&[&ip, "link", "set", TUN, "up"], b"")?;
-    run(&[&ip, "route", "replace", "default", "dev", TUN], b"")?;
-    std::fs::create_dir_all("/run/pocket")?;
-    std::fs::write("/run/pocket/nft.rules", RULES)?;
-    run(&[&nft, "-f", "/run/pocket/nft.rules"], b"")?;
+    netlink::configure(TUN, Ipv4Addr::new(10, 77, 0, 2), 24, None)?;
+    netlink::redirect_output(TUN, TRANSPARENT_PORT, 53)?;
     std::fs::write(
         "/etc/resolv.conf",
         "nameserver 127.0.0.1\noptions ndots:0 attempts:2\n",
@@ -136,14 +83,8 @@ pub fn start_full() -> io::Result<()> {
     if STARTED.set(()).is_err() {
         return Ok(());
     }
-    let ip = find(&["ip"])
-        .ok_or_else(|| io::Error::other("--net full needs `ip` (iproute2) in the image"))?;
-    run(&[&ip, "addr", "add", "10.0.2.15/24", "dev", "eth0"], b"")?;
-    run(&[&ip, "link", "set", "eth0", "up"], b"")?;
-    run(
-        &[&ip, "route", "replace", "default", "via", "10.0.2.2"],
-        b"",
-    )?;
+    let (addr, via) = (Ipv4Addr::new(10, 0, 2, 15), Ipv4Addr::new(10, 0, 2, 2));
+    netlink::configure("eth0", addr, 24, Some(via))?;
     std::fs::write("/etc/resolv.conf", "nameserver 10.0.2.3\n")?;
     log!("full networking on eth0 (passt): not filtered by the pocket proxy");
     Ok(())

@@ -44,14 +44,12 @@ fn no_nic_and_profiles_enforced_through_the_host_proxy() {
             "--detach",
         ]);
     }
-    // No network device but loopback; no default route.
-    let ifs = env.ok(&["exec", &dev, "--", "ls", "/sys/class/net"]);
-    assert_eq!(ifs.split_whitespace().collect::<Vec<_>>(), ["lo"]);
+    // No network card. Every route leads into `pocket0`, which ends inside the VM.
+    env.no_network_card(&dev);
+    let routes = env.ok(&["exec", &dev, "--", "cat", "/proc/net/route"]);
     assert!(
-        env.ok(&["exec", &dev, "--", "cat", "/proc/net/route"])
-            .lines()
-            .count()
-            <= 1
+        routes.lines().skip(1).all(|l| l.starts_with("pocket0\t")),
+        "{routes}"
     );
     let env_vars = env.ok(&[
         "exec",
@@ -190,8 +188,18 @@ fn private_ranges_denied_even_when_allowlisted_by_wildcard() {
 #[test]
 fn package_managers_work_through_the_dev_profile() {
     let Some(env) = setup("pkgs") else { return };
+    let env = pocket_tests::downloads::cached(env);
     let n = format!("pkgs-{}", std::process::id());
-    env.ok(&["new", &n, "--preset", "base", "--no-repo", "--detach"]);
+    env.ok(&[
+        "new",
+        &n,
+        "--preset",
+        "base",
+        "--no-repo",
+        "--net",
+        "dev",
+        "--detach",
+    ]);
     let sh = |s: &str| env.ok(&["exec", &n, "--", "bash", "-lc", s]);
     sh(
         "cd /tmp && npm install --no-fund --no-audit --prefix /tmp/n is-number@7 && test -f /tmp/n/node_modules/is-number/package.json",

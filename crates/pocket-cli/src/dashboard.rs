@@ -69,7 +69,7 @@ fn load_prefs() -> Option<NewSpec> {
         preset: v["preset"].as_str()?.to_string(),
         cpus: v["cpus"].as_u64().map(|c| c as u8),
         memory: v["memory"].as_str().map(String::from),
-        net: v["net"].as_str().unwrap_or("dev").to_string(),
+        net: v["net"].as_str().unwrap_or("open").to_string(),
         agent: v["agent"].as_str().map(String::from),
     })
 }

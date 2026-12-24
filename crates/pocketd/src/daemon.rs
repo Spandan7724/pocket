@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use pocket_net::policy::DEFAULT_PROFILE;
 use pocket_proto::guest::{GuestEvent, HostReq, PtySize, RNG_SEED_LEN, Reply, SessionInfo};
 use pocket_proto::rpc::{ErrorCode, Event, NewPocket, PocketInfo, PocketState, RpcError};
 use pocket_store::{PocketRecord, Store};
@@ -576,11 +577,14 @@ impl Daemon {
             .then(crate::account::host)
             .flatten();
         if req.net_profile.as_deref() == Some("full") {
-            // A NIC, not a proxy profile; what still uses the proxy gets the dev profile.
-            req.net_profile = Some("dev".into());
+            // A NIC, not a proxy profile.
+            req.net_profile = None;
             req.net_mode = Some("full".into());
         }
-        let profile = req.net_profile.clone().unwrap_or_else(|| "dev".into());
+        let profile = req
+            .net_profile
+            .clone()
+            .unwrap_or_else(|| DEFAULT_PROFILE.into());
         net::policy_for(&profile, &req.allow)?;
         for d in &req.deny {
             pocket_net::policy::Rule::parse(d)
@@ -604,7 +608,7 @@ impl Daemon {
             Some(t) => t.meta.shape,
             None => shape,
         };
-        let net_mode = req.net_mode.clone().unwrap_or_else(|| "proxy".into());
+        let net_mode = req.net_mode.clone().unwrap_or_else(|| "transparent".into());
         if !["proxy", "transparent", "full"].contains(&net_mode.as_str()) {
             return Err(err(
                 ErrorCode::BadRequest,
@@ -1114,7 +1118,8 @@ impl Daemon {
             }
         }
         if configure {
-            let mut env = proxy_env();
+            let transparent = meta.net_mode.as_deref() == Some("transparent");
+            let mut env = guest_env(transparent && rec.info.net_profile == DEFAULT_PROFILE);
             env.extend(provision::guest_env(&hooks));
             if meta.ssh_agent {
                 env.push(("SSH_AUTH_SOCK".into(), "/run/pocket/ssh-agent.sock".into()));
@@ -1994,8 +1999,12 @@ async fn run_setup(live: &Live, setup: &pocket_proto::rpc::Setup) -> R<()> {
     Ok(())
 }
 
-/// Environment for every guest process: route HTTP(S) through the in-guest shim.
-pub fn proxy_env() -> Vec<(String, String)> {
+/// Environment for every guest process. Unless everything `direct` works anyway, HTTP(S) goes
+/// through the in-guest proxy, which can say why something was blocked.
+fn guest_env(direct: bool) -> Vec<(String, String)> {
+    if direct {
+        return vec![("POCKET".into(), "1".into())];
+    }
     let url = format!("http://127.0.0.1:{GUEST_PROXY_PORT}");
     let mut v = vec![];
     for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {

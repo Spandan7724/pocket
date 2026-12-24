@@ -274,7 +274,7 @@ impl App {
             loaded: false,
             prefs: NewSpec {
                 preset: "base".into(),
-                net: "dev".into(),
+                net: "open".into(),
                 ..Default::default()
             },
             stat: HashMap::new(),
@@ -1067,7 +1067,7 @@ impl App {
                 Field {
                     label: "Network",
                     value: p.net.clone(),
-                    choices: vec!["dev", "strict", "offline", "full"],
+                    choices: vec!["open", "dev", "strict", "offline", "full"],
                     hint: "full = unfiltered NIC (not policed)",
                 },
                 Field {
@@ -1089,7 +1089,7 @@ impl App {
             preset: some(v(2)).unwrap_or_else(|| "base".into()),
             cpus: v(3).parse().ok(),
             memory: some(v(4)),
-            net: some(v(5)).unwrap_or_else(|| "dev".into()),
+            net: some(v(5)).unwrap_or_else(|| "open".into()),
             agent: some(v(6)).filter(|a| a != "shell"),
         }
     }

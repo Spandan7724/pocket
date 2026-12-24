@@ -1,6 +1,7 @@
 //! Per-pocket host listeners for guest-initiated vsock streams: the egress proxy
 //! (port 1026) and the read-only git transport (port 1027).
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
@@ -54,6 +55,12 @@ pub fn upstream() -> (Arc<dyn Resolver>, Arc<dyn Connector>) {
     (Arc::new(SystemResolver), Arc::new(TcpConnector))
 }
 
+/// Debug builds open the sites in `POCKETD_TEST_OPEN`, so that tests can answer for them.
+pub fn opened_for_tests(host: &str) -> bool {
+    cfg!(debug_assertions)
+        && std::env::var("POCKETD_TEST_OPEN").is_ok_and(|v| v.split(',').any(|h| h == host))
+}
+
 #[cfg(debug_assertions)]
 mod test_upstream {
     use pocket_net::proxy::{ConnectFut, Connector, ResolveFut, Resolver, TcpConnector, Upstream};
@@ -65,6 +72,18 @@ mod test_upstream {
     pub struct Dns(pub Vec<String>);
     impl Resolver for Dns {
         fn resolve<'a>(&'a self, host: &'a str) -> ResolveFut<'a> {
+            // A name whose address changes after the first lookup.
+            if host == "rebind.test" {
+                static ASKED: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                let n = ASKED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let ip = if n == 0 {
+                    FAKE
+                } else {
+                    IpAddr::from([127, 0, 0, 1])
+                };
+                return Box::pin(async move { Ok(vec![ip]) });
+            }
             if self.0.iter().any(|h| h == host) {
                 return Box::pin(async { Ok(vec![FAKE]) });
             }
@@ -119,6 +138,7 @@ pub fn proxy_ctx(
             d2.emit(Event::Net(e));
         }),
         mitm,
+        local: Some(Box::new(this_machine)),
         on_block: {
             let d3 = d.clone();
             let name = rec.info.name.clone();
@@ -127,6 +147,67 @@ pub fn proxy_ctx(
             }))
         },
     }))
+}
+
+/// Whether `ip` is this machine or in its home network. Private ranges are refused anyway, but
+/// a server's own address, and every IPv6 address at home, can be public.
+fn this_machine(ip: IpAddr) -> Option<&'static str> {
+    interfaces()
+        .into_iter()
+        .find_map(|(own, bits)| near(ip, own, bits))
+}
+
+fn near(ip: IpAddr, own: IpAddr, bits: u32) -> Option<&'static str> {
+    if ip == own {
+        return Some("an address of this machine");
+    }
+    match (ip, own) {
+        (IpAddr::V6(a), IpAddr::V6(b)) if bits > 0 => {
+            let shift = 128 - bits.min(128);
+            (u128::from(a) >> shift == u128::from(b) >> shift).then_some("in your own network")
+        }
+        _ => None,
+    }
+}
+
+/// Addresses of the network interfaces with their prefix lengths.
+fn interfaces() -> Vec<(IpAddr, u32)> {
+    let mut out = vec![];
+    // SAFETY: getifaddrs fills a list that stays valid until freeifaddrs; every address is
+    // read as the type its family names.
+    unsafe {
+        let mut first = std::ptr::null_mut();
+        if libc::getifaddrs(&mut first) != 0 {
+            return out;
+        }
+        let ip = |p: *const libc::sockaddr| -> Option<IpAddr> {
+            match i32::from(p.as_ref()?.sa_family) {
+                libc::AF_INET => {
+                    let a = &*p.cast::<libc::sockaddr_in>();
+                    Some(Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr)).into())
+                }
+                libc::AF_INET6 => {
+                    let a = &*p.cast::<libc::sockaddr_in6>();
+                    Some(Ipv6Addr::from(a.sin6_addr.s6_addr).into())
+                }
+                _ => None,
+            }
+        };
+        let mut i = first;
+        while let Some(a) = i.as_ref() {
+            if let Some(own) = ip(a.ifa_addr) {
+                let bits = match ip(a.ifa_netmask) {
+                    Some(IpAddr::V4(m)) => u32::from(m).count_ones(),
+                    Some(IpAddr::V6(m)) => u128::from(m).count_ones(),
+                    None => 128,
+                };
+                out.push((own, bits));
+            }
+            i = a.ifa_next;
+        }
+        libc::freeifaddrs(first);
+    }
+    out
 }
 
 fn bind(path: &Path) -> R<UnixListener> {
@@ -243,4 +324,25 @@ async fn serve_upload_pack(s: UnixStream, repo: &Path) -> std::io::Result<()> {
         return Err(std::io::Error::other(format!("{st}: {}", msg.trim())));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_host_and_its_network_are_not_the_internet() {
+        let all = interfaces();
+        assert!(
+            all.contains(&(IpAddr::V4(Ipv4Addr::LOCALHOST), 8)),
+            "{all:?}"
+        );
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let v6 = |a: &str| near(ip(a), ip("2a02:1234:5:6::10"), 64).is_some();
+        assert!(v6("2a02:1234:5:6::10") && v6("2a02:1234:5:6:ffff::1"));
+        assert!(!v6("2a02:1234:5:7::1") && !v6("93.184.215.14"));
+        let v4 = |a: &str| near(ip(a), ip("93.184.215.14"), 24).is_some();
+        assert!(v4("93.184.215.14") && !v4("93.184.215.15"));
+        assert!(near(ip("2a00::1"), ip("2a02::1"), 0).is_none());
+    }
 }

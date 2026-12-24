@@ -18,6 +18,7 @@ struct Version {
     path: PathBuf,
     size_bytes: u64,
     built_at: Option<u64>,
+    /// Goes only when the user asks: others may use it, or it would be downloaded again.
     shared: bool,
 }
 
@@ -77,6 +78,17 @@ fn scan(d: &Daemon) -> R<Vec<Version>> {
             v.built_at = Some(r.built_at);
         }
     }
+    let pulled = recs
+        .iter()
+        .filter(|r| r.name.starts_with(presets::REGISTRY));
+    out.extend(pulled.filter(|r| r.path.exists()).map(|r| Version {
+        preset: r.name.clone(),
+        version: presets::version(&r.digest).into(),
+        path: r.path.clone(),
+        size_bytes: r.size_bytes,
+        built_at: Some(r.built_at),
+        shared: true,
+    }));
     out.sort_by(|a, b| {
         (&a.preset, a.built_at.unwrap_or(0), &a.path).cmp(&(
             &b.preset,

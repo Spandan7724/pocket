@@ -10,6 +10,7 @@ use toml_edit::{DocumentMut, Item, Value};
 use crate::client::Client;
 use crate::error::{CliError, Result};
 
+const PROFILES: &[&str] = &["open", "dev", "strict", "offline", "full"];
 pub const FILE: &str = "pocket.toml";
 
 /// Known keys per table (`""` = top level).
@@ -233,9 +234,9 @@ pub fn parse(path: &Path, text: &str) -> Result<Project> {
     }
     if let Some(v) = get("network", "profile") {
         let prof = string(path, "network.profile", v)?;
-        if !["dev", "strict", "offline", "full"].contains(&prof.as_str()) {
+        if !PROFILES.contains(&prof.as_str()) {
             let mut e = bad(path, format!("unknown network profile {prof:?}"));
-            if let Some(s) = suggest(&prof, &["dev", "strict", "offline", "full"]) {
+            if let Some(s) = suggest(&prof, PROFILES) {
                 e = e.hint(format!("did you mean `{s}`?"));
             }
             return Err(e);

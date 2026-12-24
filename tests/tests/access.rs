@@ -74,9 +74,8 @@ fn ssh_over_vsock_and_editor_config() {
         o.status.success() && out.starts_with(&format!("over-vsock {p}")),
         "{out}"
     );
-    // The guest has no network device: sshd is reachable only through vsock.
-    let ifs = env.ok(&["exec", &p, "--", "ls", "/sys/class/net"]);
-    assert_eq!(ifs.split_whitespace().collect::<Vec<_>>(), ["lo"]);
+    // Without a network card, sshd is reachable only through vsock.
+    env.no_network_card(&p);
     let printed = env.ok(&["code", &p, "--editor", "code", "--print"]);
     assert!(
         printed.contains(&format!("code --remote ssh-remote+pocket-{p} /work")),
@@ -277,7 +276,7 @@ fn net_log(env: &Env, n: &str) -> Vec<serde_json::Value> {
 fn transparent_mode_polices_tools_that_ignore_the_proxy() {
     let Some(env) = env("tnet") else { return };
     let p = format!("tn-{}", std::process::id());
-    base(&env, &p, &["--transparent"]);
+    base(&env, &p, &["--net", "dev"]);
     let sh = |s: &str| env.pocket(&["exec", &p, "--", "bash", "-c", s]);
     let ok = |s: &str| {
         let o = sh(s);
@@ -332,8 +331,8 @@ fn transparent_mode_polices_tools_that_ignore_the_proxy() {
     assert!(find("dns", "example.com").contains(&"Denied".into()));
     assert!(find("direct", "1.1.1.1").contains(&"Denied".into()));
     assert!(find("direct", "10.0.0.1").contains(&"Denied".into()));
-    let ls = env.ok(&["ls"]);
-    assert!(ls.contains("transparent networking"), "{ls}");
+    let ls = env.json(&["ls"]);
+    assert_eq!(ls[0]["net_mode"], "transparent", "{ls}");
 }
 
 #[test]

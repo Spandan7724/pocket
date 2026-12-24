@@ -5,6 +5,7 @@ mod boot;
 mod control;
 mod exec;
 mod guestsock;
+mod netlink;
 mod netmode;
 mod netshim;
 mod notify;

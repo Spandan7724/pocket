@@ -177,7 +177,7 @@ fn handle(id: u64, req: HostReq) -> Result<Reply, GuestError> {
                     crate::netmode::start_full().map_err(io_err("network interface"))?
                 }
             }
-            crate::ports::start_watcher(vec![proxy_port]);
+            crate::ports::start_watcher(vec![proxy_port, crate::netmode::TRANSPARENT_PORT]);
             crate::guestsock::start();
             if process::GLOBAL_ENV
                 .lock()

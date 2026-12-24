@@ -613,6 +613,10 @@ impl ImageStore {
         }
         let _ = &m.media_type;
         let out = self.image_path(&digest)?;
+        // Several daemons can share a cache; the second one waits and finds the image.
+        let lock = out.with_extension("lock");
+        let lock = File::create(&lock).map_err(io_err(lock.display().to_string()))?;
+        lock.lock().map_err(io_err("lock the image"))?;
         if out.exists() {
             return Ok(PulledImage {
                 digest,
@@ -664,10 +668,16 @@ impl ImageStore {
                 let _ = fs::remove_file(t);
             }
             progress("building erofs");
-            build_erofs_from_tar(&self.mkfs_erofs, &merged, &out)
+            let made = work.join("image.erofs");
+            build_erofs_from_tar(&self.mkfs_erofs, &merged, &made)?;
+            fs::rename(&made, &out).map_err(io_err(out.display().to_string()))
         })();
         let _ = fs::remove_dir_all(&work);
         result?;
+        // The image has it all now.
+        for l in &m.layers {
+            let _ = fs::remove_file(self.blobs_dir.join(digest_hex(&l.digest)?));
+        }
         Ok(PulledImage {
             digest,
             path: out,

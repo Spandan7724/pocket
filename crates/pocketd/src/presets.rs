@@ -40,6 +40,13 @@ const PRESETS: &[Preset] = &[Preset {
 /// Minimal Alpine image from the assets dir, for tests (no git, root only).
 pub const TEST_PRESET: &str = "test";
 
+/// Presets of this form are images from a registry, used as they are: `image:debian:stable`.
+pub const REGISTRY: &str = "image:";
+
+fn reference(preset: &str) -> Option<&str> {
+    preset.strip_prefix(REGISTRY)
+}
+
 #[derive(Debug, Clone)]
 pub struct Image {
     pub path: PathBuf,
@@ -189,10 +196,26 @@ pub fn resolve(d: &Daemon, name: &str) -> R<Image> {
             _hold: None,
         });
     }
+    if let Some(r) = reference(name) {
+        let mut all = d.db(|s| s.images())?;
+        all.retain(|i| i.name == name);
+        let newest = all.into_iter().max_by_key(|i| i.built_at);
+        return newest
+            .and_then(|i| held(d, i.path, &i.digest))
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::NotFound,
+                    format!("the image {r} is not here yet"),
+                )
+                .hint(format!("run `pocket pull {name}`"))
+            });
+    }
     let Some(p) = find(name) else {
         return Err(
-            err(ErrorCode::BadRequest, format!("unknown preset {name:?}"))
-                .hint(format!("available presets: {}", names().join(", "))),
+            err(ErrorCode::BadRequest, format!("unknown preset {name:?}")).hint(format!(
+                "available presets: {}; for an image from a registry use --image NAME",
+                names().join(", ")
+            )),
         );
     };
     let digest = format!("sha256:{}", key(p));
@@ -309,11 +332,57 @@ pub fn find_version(d: &Daemon, name: &str, digest: &str) -> R<Option<Image>> {
     Ok(None)
 }
 
+/// Pulls `r`, or finds what was pulled before if it names a digest.
+async fn from_registry(
+    d: &Arc<Daemon>,
+    r: &str,
+    progress: &(dyn Fn(&str) + Send + Sync),
+) -> R<Image> {
+    progress(&format!("pulling {r}"));
+    let dir = cache_dir().map_or_else(|| d.paths.images(), |c| c.join("registry"));
+    let store = ImageStore::new(dir, d.paths.blobs(), d.paths.tool("mkfs.erofs"));
+    let r = r.to_string();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let job = tokio::task::spawn_blocking(move || {
+        store.pull(&r, &|s| {
+            let _ = tx.send(s.to_string());
+        })
+    });
+    while let Some(s) = rx.recv().await {
+        progress(&s);
+    }
+    let img = job
+        .await
+        .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+        .map_err(|e| err(ErrorCode::Image, e.to_string()))?;
+    Ok(Image {
+        path: img.path,
+        digest: img.digest,
+        _hold: None,
+    })
+}
+
 pub async fn pull(
     d: &Arc<Daemon>,
     name: &str,
     progress: &(dyn Fn(&str) + Send + Sync),
 ) -> R<Image> {
+    if let Some(r) = reference(name) {
+        let _one = d.builds.lock().await;
+        let img = from_registry(d, r, progress).await?;
+        let size_bytes = std::fs::metadata(&img.path).map(|m| m.len()).unwrap_or(0);
+        d.db(|s| {
+            s.put_image(&ImageRecord {
+                name: name.into(),
+                digest: img.digest.clone(),
+                path: img.path.clone(),
+                source: r.into(),
+                built_at: now_ms(),
+                size_bytes,
+            })
+        })?;
+        return Ok(img);
+    }
     if let Ok(img) = resolve(d, name) {
         progress(&format!("{name} is up to date"));
         return Ok(img);
@@ -326,34 +395,7 @@ pub async fn pull(
     if let Ok(img) = resolve(d, name) {
         return Ok(img);
     }
-    let parent = {
-        let r = p.parent;
-        progress(&format!("pulling {r}"));
-        let store = ImageStore::new(
-            d.paths.images(),
-            d.paths.blobs(),
-            d.paths.tool("mkfs.erofs"),
-        );
-        let r = r.to_string();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        let job = tokio::task::spawn_blocking(move || {
-            store.pull(&r, &|s| {
-                let _ = tx.send(s.to_string());
-            })
-        });
-        while let Some(s) = rx.recv().await {
-            progress(&s);
-        }
-        let img = job
-            .await
-            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
-            .map_err(|e| err(ErrorCode::Image, e.to_string()))?;
-        Image {
-            path: img.path,
-            digest: img.digest,
-            _hold: None,
-        }
-    };
+    let parent = from_registry(d, p.parent, progress).await?;
     let layers = Layers {
         base: parent,
         tools: None,

@@ -355,6 +355,7 @@ impl MitmHooks for PocketHooks {
     fn intercepts(&self, host: &str, port: u16) -> bool {
         port == 443
             && (self.bound(host)
+                || crate::net::opened_for_tests(host)
                 || self
                     .guard
                     .read()

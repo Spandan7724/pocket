@@ -18,6 +18,8 @@ env:
   # Kernel/VMM build trees live outside the repo so rust-cache never scans them, on /mnt:
   # building the base image needs ~25 GB of scratch, more than the root disk has free.
   POCKET_BUILD_DIR: /mnt/pocket-build
+  # Tests here use the real package registries, not the cache of tests/support/downloads.rs.
+  POCKET_TEST_FRESH: "1"
 
 jobs:
   x86_64:

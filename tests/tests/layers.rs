@@ -261,6 +261,7 @@ fn two_vms_share_one_tools_layer_and_update_apart() {
         .set("POCKET_PRESET_CACHE", cache.to_str().unwrap())
         .with_templates(0)
         .with_agents(&["mu@0.5.2", "pi@1.10.0"]);
+    let env = pocket_tests::downloads::cached(env);
     // Saving a half-edited config during the long build costs neither the VM nor the layer.
     let config = env.root.join("config/pocket/config.toml");
     let good = std::fs::read(&config).unwrap();

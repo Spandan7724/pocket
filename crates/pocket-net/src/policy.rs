@@ -160,6 +160,12 @@ pub fn forbidden_ip(ip: IpAddr) -> Option<&'static str> {
                 return forbidden_v4(v4).or(Some("IPv4-mapped address"));
             }
             let seg = v6.segments();
+            if seg[0] == 0x64 && seg[1] == 0xff9b && seg[2] == 1 {
+                return Some("local NAT64 (RFC 8215)");
+            }
+            if seg[0] == 0x2001 && seg[1] == 0 {
+                return Some("Teredo tunnel");
+            }
             // NAT64 (64:ff9b::/96) and 6to4 (2002::/16) embed IPv4 addresses.
             if seg[0] == 0x64 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0] {
                 let v4 = Ipv4Addr::new(
@@ -201,6 +207,7 @@ fn forbidden_v4(ip: Ipv4Addr) -> Option<&'static str> {
         Some("multicast / broadcast / reserved")
     } else if v4_in(ip, [192, 0, 0, 0], 24)
         || v4_in(ip, [192, 0, 2, 0], 24)
+        || v4_in(ip, [192, 88, 99, 0], 24)
         || v4_in(ip, [198, 18, 0, 0], 15)
         || v4_in(ip, [198, 51, 100, 0], 24)
         || v4_in(ip, [203, 0, 113, 0], 24)
@@ -221,6 +228,8 @@ fn forbidden_v6(ip: Ipv6Addr) -> Option<&'static str> {
         Some("unique local (fc00::/7, includes fd00:ec2::254 metadata)")
     } else if first & 0xffc0 == 0xfe80 {
         Some("link-local")
+    } else if first & 0xffc0 == 0xfec0 {
+        Some("site-local")
     } else if first & 0xff00 == 0xff00 {
         Some("multicast")
     } else if ip.segments()[..6] == [0, 0, 0, 0, 0, 0] {
@@ -238,9 +247,13 @@ pub struct Policy {
     pub allow: Vec<Rule>,
     pub deny: Vec<Rule>,
     pub default_ports: Vec<u16>,
+    /// Rules without a port allow every port, not only `default_ports`.
+    pub any_port: bool,
 }
 
-pub const PROFILES: &[&str] = &["dev", "strict", "offline"];
+/// `open`: every public address. The others name what is allowed.
+pub const PROFILES: &[&str] = &["open", "dev", "strict", "offline"];
+pub const DEFAULT_PROFILE: &str = "open";
 
 /// Destinations the agents in the `base` image need: their own services and the model
 /// providers they can be pointed at. Sources: Claude Code
@@ -348,6 +361,7 @@ const DEV_EXTRA: &[&str] = &[
 impl Policy {
     pub fn profile(name: &str) -> Option<Policy> {
         let allow: Vec<&str> = match name {
+            "open" => vec!["*"],
             "dev" => AGENT_APIS.iter().chain(DEV_EXTRA).copied().collect(),
             "strict" => AGENT_APIS.to_vec(),
             "offline" => vec![],
@@ -361,7 +375,16 @@ impl Policy {
                 .collect(),
             deny: vec![],
             default_ports: vec![80, 443],
+            any_port: name == "open",
         })
+    }
+
+    /// Whether any public name may be reached, so that a name in a TLS greeting gives nothing
+    /// away that the policy wanted to keep back.
+    pub fn unrestricted(&self) -> bool {
+        self.any_port
+            && self.deny.is_empty()
+            && self.allow.iter().any(|r| r.pattern == Pattern::Any)
     }
 
     /// Whether `host` may be looked up at all (transparent-mode DNS): not denied, and some
@@ -383,7 +406,7 @@ impl Policy {
         let host = normalize_host(host);
         let port_ok = |r: &Rule| match r.port {
             Some(p) => p == port,
-            None => self.default_ports.contains(&port),
+            None => self.any_port || self.default_ports.contains(&port),
         };
         if let Some(r) = self
             .deny
@@ -422,7 +445,34 @@ mod tests {
             allow: rules.iter().map(|r| Rule::parse(r).unwrap()).collect(),
             deny: vec![],
             default_ports: vec![80, 443],
+            any_port: false,
         }
+    }
+
+    #[test]
+    fn open_means_public() {
+        let mut pol = Policy::profile("open").unwrap();
+        for (host, port) in [
+            ("example.com", 443),
+            ("1.1.1.1", 22),
+            ("[2606:4700::1]", 5432),
+        ] {
+            assert!(pol.decide(host, port).is_ok(), "{host}");
+        }
+        assert!(pol.decide_name("anything.example").is_ok() && pol.unrestricted());
+        for host in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "169.254.169.254",
+            "[fe80::1]",
+            "[::1]",
+        ] {
+            assert!(pol.decide(host, 443).is_err(), "{host}");
+        }
+        pol.deny.push(Rule::parse("*.bad.example").unwrap());
+        assert!(pol.decide("x.bad.example", 8443).is_err() && !pol.unrestricted());
+        assert!(PROFILES.contains(&DEFAULT_PROFILE));
+        assert!(PROFILES.iter().all(|p| Policy::profile(p).is_some()));
     }
 
     #[test]
@@ -493,6 +543,12 @@ mod tests {
             "::ffff:10.0.0.1",
             "64:ff9b::a9fe:a9fe",
             "2002:7f00:1::",
+            "2002:a00:1::",
+            "64:ff9b::7f00:1",
+            "64:ff9b:1::a00:1",
+            "2001:0:1:2::5",
+            "fec0::1",
+            "192.88.99.1",
             "::127.0.0.1",
         ] {
             let host = if ip.contains(':') {

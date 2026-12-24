@@ -22,6 +22,7 @@ impl Resolver for FakeDns {
         let ips: Vec<&str> = match host {
             "allowed.test" | "evil.test" => vec![PUBLIC],
             "private.test" => vec!["10.0.0.5"],
+            "own.test" => vec!["93.184.215.99"],
             "metadata.test" => vec!["169.254.169.254"],
             "loop.test" => vec!["127.0.0.1"],
             "mixed.test" => vec![PUBLIC, "127.0.0.1"],
@@ -111,6 +112,10 @@ async fn harness(policy: Policy) -> Harness {
         connector: conn.clone(),
         log: Box::new(move |e| l2.lock().unwrap().push(e)),
         mitm: None,
+        // Stands for the host's own public address.
+        local: Some(Box::new(|ip| {
+            (ip.to_string() == "93.184.215.99").then_some("an address of this machine")
+        })),
         on_block: None,
     });
     Harness {
@@ -155,6 +160,7 @@ fn wildcard() -> Policy {
         ],
         deny: vec![],
         default_ports: vec![80, 443],
+        any_port: false,
     }
 }
 
@@ -208,13 +214,15 @@ async fn allowed_connect_tunnels_to_the_checked_address() {
 
 #[tokio::test]
 async fn private_loopback_link_local_and_metadata_denied_even_via_wildcard() {
-    let h = harness(wildcard()).await;
+    let h = harness(Policy::profile("open").unwrap()).await;
     for target in [
         "private.test:443",
         "metadata.test:80",
         "loop.test:443",
         "v6loop.test:443",
         "mixed.test:443",
+        "own.test:443",
+        "93.184.215.99:22",
         "127.0.0.1:443",
         "10.1.2.3:443",
         "192.168.0.1:443",
@@ -301,6 +309,67 @@ async fn sni_must_match_the_connect_target() {
     let e = h.log.lock().unwrap()[0].clone();
     assert_eq!(e.verdict, Verdict::Denied);
     assert!(e.reason.contains("SNI"), "{}", e.reason);
+}
+
+#[tokio::test]
+async fn open_reaches_any_public_address_whatever_the_greeting_says() {
+    let h = harness(Policy::profile("open").unwrap()).await;
+    // `curl --resolve`, DNS over HTTPS: the address comes first, the name only in the greeting.
+    let target = format!("CONNECT {PUBLIC}:8443 HTTP/1.1\r\n\r\n");
+    let out = talk(&h, target.as_bytes(), &hello("evil.test")).await;
+    assert!(out.ends_with("tls-reply"), "{out}");
+    // A denied name brings the check back.
+    let mut pol = Policy::profile("open").unwrap();
+    pol.deny.push(Rule::parse("evil.test").unwrap());
+    let h = harness(pol).await;
+    let _ = talk(&h, target.as_bytes(), &hello("evil.test")).await;
+    let e = h.log.lock().unwrap()[0].clone();
+    assert_eq!(e.verdict, Verdict::Denied, "{}", e.reason);
+}
+
+#[tokio::test]
+async fn servers_may_speak_first_and_silent_connections_are_logged() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let to = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = l.accept().await.unwrap();
+            let _ = s.write_all(b"220 ready\r\n").await;
+            let mut b = [0u8; 64];
+            let n = s.read(&mut b).await.unwrap_or(0);
+            let _ = s.write_all(&b[..n]).await;
+        }
+    });
+    let mut h = harness(Policy::profile("open").unwrap()).await;
+    let conn = Arc::new(Redirect {
+        to,
+        seen: Mutex::new(vec![]),
+    });
+    Arc::get_mut(&mut h.ctx).unwrap().connector = conn;
+    let (mut c, server) = duplex(1 << 16);
+    let task = tokio::spawn(serve(server, h.ctx.clone()));
+    c.write_all(b"CONNECT allowed.test:25 HTTP/1.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut got = String::new();
+    let mut b = [0u8; 256];
+    while !got.ends_with("220 ready\r\n") {
+        let read = tokio::time::timeout(std::time::Duration::from_secs(5), c.read(&mut b));
+        let n = read.await.expect("the server's greeting").unwrap();
+        got.push_str(std::str::from_utf8(&b[..n]).unwrap());
+    }
+    c.write_all(b"HELO").await.unwrap();
+    let n = c.read(&mut b).await.unwrap();
+    assert_eq!(&b[..n], b"HELO");
+    drop(c);
+    task.await.unwrap();
+    // The client closes at once without a byte: still in the log.
+    let out = talk(&h, b"CONNECT allowed.test:26 HTTP/1.1\r\n\r\n", b"").await;
+    assert!(out.ends_with("220 ready\r\n"), "{out}");
+    let log = h.log.lock().unwrap();
+    assert_eq!(log.len(), 2);
+    assert_eq!((log[0].bytes_up, log[0].bytes_down), (4, 15));
+    assert!(log.iter().all(|e| e.verdict == Verdict::Allowed));
 }
 
 #[tokio::test]

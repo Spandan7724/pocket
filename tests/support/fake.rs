@@ -50,6 +50,8 @@ impl Resp {
 }
 
 pub type Handler = Arc<dyn Fn(&Req) -> Resp + Send + Sync>;
+/// Writes a whole response, head included; after an error the connection is closed.
+pub type Raw = Arc<dyn Fn(&Req, &mut dyn Write) -> std::io::Result<()> + Send + Sync>;
 
 pub struct Fake {
     pub addr: SocketAddr,
@@ -116,6 +118,28 @@ fn read_req(r: &mut BufReader<impl Read>, sni: &str) -> Option<Req> {
 
 /// Starts the fake on `127.0.0.1:0`; `dir` receives the CA bundle file.
 pub fn start(names: &[&str], dir: &Path, handler: Handler) -> Fake {
+    serve(
+        names,
+        dir,
+        Arc::new(move |req, w| {
+            let resp = handler(req);
+            let mut out = format!(
+                "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\n",
+                resp.status,
+                resp.content_type,
+                resp.body.len()
+            );
+            for (k, v) in &resp.headers {
+                out.push_str(&format!("{k}: {v}\r\n"));
+            }
+            out.push_str("\r\n");
+            w.write_all(out.as_bytes())?;
+            w.write_all(&resp.body)
+        }),
+    )
+}
+
+pub fn serve(names: &[&str], dir: &Path, handler: Raw) -> Fake {
     let mut cap = CertificateParams::new(Vec::<String>::new()).unwrap();
     cap.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     cap.distinguished_name
@@ -164,23 +188,9 @@ pub fn start(names: &[&str], dir: &Path, handler: Handler) -> Fake {
                 let sni = tls.conn.server_name().unwrap_or("").to_string();
                 let mut r = BufReader::new(tls);
                 while let Some(req) = read_req(&mut r, &sni) {
-                    let resp = handler(&req);
-                    seen.lock().unwrap().push(req);
-                    let mut out = format!(
-                        "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\n",
-                        resp.status,
-                        resp.content_type,
-                        resp.body.len()
-                    );
-                    for (k, v) in &resp.headers {
-                        out.push_str(&format!("{k}: {v}\r\n"));
-                    }
-                    out.push_str("\r\n");
+                    seen.lock().unwrap().push(req.clone());
                     let w = r.get_mut();
-                    if w.write_all(out.as_bytes()).is_err()
-                        || w.write_all(&resp.body).is_err()
-                        || w.flush().is_err()
-                    {
+                    if handler(&req, w).and_then(|()| w.flush()).is_err() {
                         return;
                     }
                 }
