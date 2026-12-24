@@ -68,6 +68,11 @@ pub enum PocketKind {
 }
 
 impl PocketKind {
+    /// Kept after its command ends, and given the user's agent logins (V9).
+    pub fn is_kept(self) -> bool {
+        matches!(self, PocketKind::Folder | PocketKind::Named)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             PocketKind::Legacy => "legacy",

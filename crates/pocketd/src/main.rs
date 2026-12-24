@@ -14,6 +14,7 @@ mod host;
 mod images;
 mod inject;
 mod lifecycle;
+mod logins;
 mod net;
 mod paths;
 mod pool;

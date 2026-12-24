@@ -67,20 +67,46 @@ pub fn tools_choice() -> Result<crate::tools::Choice, String> {
     Ok(read()?.map(|d| tools_from(&d)).unwrap_or_default())
 }
 
-fn tools_from(doc: &toml_edit::DocumentMut) -> crate::tools::Choice {
-    let list = |k: &str| {
-        doc.get("tools")
-            .and_then(|t| t.get(k))
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default()
+/// `[logins]`: whose logins folder and named VMs get, and which of them only work as a copy.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoginChoice {
+    pub agents: Vec<crate::logins::Agent>,
+    /// `agent/provider`, each agreed to by the user.
+    pub copy: Vec<String>,
+}
+
+pub fn login_choice() -> Result<LoginChoice, String> {
+    let Some(doc) = read()? else {
+        return Ok(LoginChoice::default());
     };
+    let mut c = LoginChoice {
+        copy: strings(&doc, "logins", "copy"),
+        ..Default::default()
+    };
+    for a in strings(&doc, "logins", "agents") {
+        match crate::logins::Agent::named(&a) {
+            Some(a) => c.agents.push(a),
+            None => return Err(format!("[logins] agents: unknown agent {a:?}")),
+        }
+    }
+    Ok(c)
+}
+
+fn strings(doc: &toml_edit::DocumentMut, table: &str, key: &str) -> Vec<String> {
+    doc.get(table)
+        .and_then(|t| t.get(key))
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn tools_from(doc: &toml_edit::DocumentMut) -> crate::tools::Choice {
     crate::tools::Choice {
-        agents: list("agents"),
+        agents: strings(doc, "tools", "agents"),
     }
 }
 

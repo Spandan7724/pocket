@@ -275,6 +275,7 @@ pub async fn provision(
         "configure git",
     )
     .await?;
+    crate::logins::deliver(d, guest, &rec.info.name, meta, hooks).await?;
     if let Some(auth) = chat {
         write_home_file(
             guest,

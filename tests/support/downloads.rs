@@ -27,9 +27,24 @@ const HOSTS: &[&str] = &[
 const LISTING_AGE: Duration = Duration::from_secs(24 * 3600);
 
 pub fn cached(env: Env) -> Env {
-    if std::env::var_os("POCKET_TEST_FRESH").is_some_and(|v| v == "1") {
+    if fresh() {
         return env;
     }
+    with(
+        env,
+        &[],
+        Arc::new(|_, _| Err(io::ErrorKind::NotFound.into())),
+    )
+    .0
+}
+
+fn fresh() -> bool {
+    std::env::var_os("POCKET_TEST_FRESH").is_some_and(|v| v == "1")
+}
+
+/// Like [`cached`], with `names` answered by `play`.
+pub fn with(env: Env, names: &[&str], play: fake::Raw) -> (Env, fake::Fake) {
+    let hosts: &[&str] = if fresh() { &[] } else { HOSTS };
     let dir = env.assets.join("test-downloads");
     fs::create_dir_all(&dir).unwrap();
     let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -39,13 +54,21 @@ pub fn cached(env: Env) -> Env {
         .build()
         .into();
     let f = fake::serve(
-        HOSTS,
+        &[hosts, names].concat(),
         &env.root.join("downloads"),
-        Arc::new(move |req, out| answer(&agent, &dir, req, out)),
+        Arc::new(move |req, out| {
+            if HOSTS.contains(&req.sni.as_str()) {
+                answer(&agent, &dir, req, out)
+            } else {
+                play(req, out)
+            }
+        }),
     );
-    env.set("POCKETD_TEST_UPSTREAM", &f.upstream_env())
-        .set("POCKETD_TEST_OPEN", &HOSTS.join(","))
-        .set("SSL_CERT_FILE", f.ca_file.to_str().unwrap())
+    let env = env
+        .set("POCKETD_TEST_UPSTREAM", &f.upstream_env())
+        .set("POCKETD_TEST_OPEN", &hosts.join(","))
+        .set("SSL_CERT_FILE", f.ca_file.to_str().unwrap());
+    (env, f)
 }
 
 /// The version is part of the address.

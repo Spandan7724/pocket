@@ -1,6 +1,8 @@
 //! Persistent state (CONTRACTS.md §4): SQLite with ordered migrations tracked in
 //! `PRAGMA user_version`.
 
+pub mod opencode;
+
 use std::path::{Path, PathBuf};
 
 use pocket_proto::rpc::{NetEntry, PocketInfo, PocketKind, PocketState, Verdict};

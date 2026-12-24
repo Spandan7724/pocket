@@ -135,6 +135,7 @@ pub struct Daemon {
     pub events: broadcast::Sender<(u64, Event)>,
     seq: AtomicU64,
     pub vault: secrets::Vault,
+    pub logins: Arc<crate::logins::Logins>,
     pub approvals: Mutex<Vec<crate::host::Pending>>,
     approval_seq: AtomicU64,
     ca: Mutex<Option<Arc<pocket_net::ca::Ca>>>,
@@ -155,6 +156,11 @@ pub struct Meta {
     pub allow: Vec<String>,
     #[serde(default)]
     pub secrets: Vec<InjectedSecret>,
+    /// Whether this VM gets the agent logins chosen in `setup` (V9).
+    #[serde(default)]
+    pub agent_logins: bool,
+    #[serde(default)]
+    pub logins: Vec<crate::logins::Given>,
     /// Copy host agent config in on first boot.
     #[serde(default)]
     pub sync_config: bool,
@@ -279,6 +285,7 @@ impl Daemon {
             events: broadcast::channel(4096).0,
             seq: AtomicU64::new(1),
             vault: secrets::Vault::new(secrets::choose_backend(&paths_data)),
+            logins: Arc::new(crate::logins::Logins::new()),
             approvals: Mutex::new(vec![]),
             approval_seq: AtomicU64::new(1),
             ca: Mutex::new(None),
@@ -368,6 +375,18 @@ impl Daemon {
         let mut meta = Self::meta(&rec);
         if let Some(m) = meta.secrets.iter_mut().find(|m| m.name == s.name) {
             *m = s.clone();
+            let _ = self.save_meta(pocket_id, &meta);
+        }
+    }
+
+    pub fn update_logins(&self, pocket_id: &str, logins: Vec<crate::logins::Given>) {
+        let rec = self
+            .db(|st| st.pockets())
+            .ok()
+            .and_then(|v| v.into_iter().find(|r| r.info.id == pocket_id));
+        if let Some(rec) = rec {
+            let mut meta = Self::meta(&rec);
+            meta.logins = logins;
             let _ = self.save_meta(pocket_id, &meta);
         }
     }
@@ -694,6 +713,7 @@ impl Daemon {
                 project_path: project_path.clone(),
                 allow: req.allow.clone(),
                 secrets: injected,
+                agent_logins: req.secrets.is_none() && req.kind.is_kept(),
                 sync_config: req.sync_config,
                 ssh_agent: req.ssh_agent,
                 auto_forward: req.auto_forward,
@@ -959,7 +979,9 @@ impl Daemon {
         let meta = Self::meta(rec);
         let mut fs_tasks = vec![];
         for (i, sh) in meta.shares.iter().enumerate() {
-            let (sock, task) = crate::share::start_virtiofsd(&self.paths, &rt, i, sh).await?;
+            let host_ids = meta.account.is_some();
+            let (sock, task) =
+                crate::share::start_virtiofsd(&self.paths, &rt, i, sh, host_ids).await?;
             spec.shared_fs.push((format!("pocketfs{i}"), sock));
             fs_tasks.push(task);
         }
@@ -1415,7 +1437,8 @@ impl Daemon {
     fn select_secrets(&self, req: &NewPocket) -> R<Vec<InjectedSecret>> {
         let all = self.db(|s| s.secrets())?;
         let names: Vec<String> = match &req.secrets {
-            None => all.iter().map(|r| r.name.clone()).collect(),
+            None if req.kind.is_kept() => all.iter().map(|r| r.name.clone()).collect(),
+            None => vec![],
             Some(v) => v.clone(),
         };
         let mut out: Vec<InjectedSecret> = vec![];
@@ -1525,6 +1548,8 @@ impl Daemon {
         let hooks = Arc::new(PocketHooks::new(
             rec.info.id.clone(),
             items,
+            meta.logins.clone(),
+            self.logins.clone(),
             inject::Net {
                 resolver,
                 connector,

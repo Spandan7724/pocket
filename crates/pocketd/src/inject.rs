@@ -3,7 +3,7 @@
 //! guardrails. The guest never sees a real value unless the user opted in to copying it.
 
 use std::sync::{Arc, RwLock, Weak};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -13,11 +13,15 @@ use pocket_proto::rpc::{ErrorCode, SecretInfo};
 use serde::{Deserialize, Serialize};
 
 use crate::daemon::{Daemon, R, err, random_bytes};
+use crate::logins::{self, Failed, Given, Logins, Secret};
 
 /// Codex's OAuth client id and token endpoint (codex-rs `login/src/auth/manager.rs`).
 pub const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub const CODEX_TOKEN_HOST: &str = "auth.openai.com";
 pub const CODEX_TOKEN_PATH: &str = "/oauth/token";
+/// A forced renewal (the token is still good, but the VM's program wants another one) goes to
+/// the provider at most this often.
+const FORCED_EVERY: Duration = Duration::from_secs(5 * 60);
 /// Refresh the real access token on the host when it expires within this window.
 const REFRESH_WINDOW_S: u64 = 15 * 60;
 
@@ -181,7 +185,10 @@ pub fn host_matches(pattern: &str, host: &str) -> bool {
 pub struct PocketHooks {
     pub pocket_id: String,
     pub items: RwLock<Vec<Item>>,
-    pub net: Net,
+    /// The agents' own logins, given to this VM as stand-ins.
+    pub logins: RwLock<Vec<Given>>,
+    pub source: Arc<Logins>,
+    pub net: Arc<Net>,
     pub daemon: Weak<Daemon>,
     /// Push guardrails (M7) for these hosts.
     pub guard: RwLock<Option<crate::guard::PushGuard>>,
@@ -189,11 +196,20 @@ pub struct PocketHooks {
 }
 
 impl PocketHooks {
-    pub fn new(pocket_id: String, items: Vec<Item>, net: Net, daemon: Weak<Daemon>) -> PocketHooks {
+    pub fn new(
+        pocket_id: String,
+        items: Vec<Item>,
+        logins: Vec<Given>,
+        source: Arc<Logins>,
+        net: Net,
+        daemon: Weak<Daemon>,
+    ) -> PocketHooks {
         PocketHooks {
             pocket_id,
             items: RwLock::new(items),
-            net,
+            logins: RwLock::new(logins),
+            source,
+            net: Arc::new(net),
             daemon,
             guard: RwLock::new(None),
             refresh: tokio::sync::Mutex::new(()),
@@ -206,12 +222,206 @@ impl PocketHooks {
             .unwrap()
             .iter()
             .any(|i| !i.meta.copy_in && i.info.hosts.iter().any(|h| host_matches(h, host)))
+            || self.logins.read().unwrap().iter().any(|g| {
+                !g.copied
+                    && (g.access.is_some() && host == CODEX_TOKEN_HOST
+                        || self
+                            .source
+                            .login(g.agent, &g.id)
+                            .is_some_and(|l| l.hosts.iter().any(|h| host_matches(h, host))))
+            })
     }
 
+    /// Renewals and logouts, at either of OpenAI's two token services.
     fn is_refresh(host: &str, req: &ReqHead) -> bool {
         host == CODEX_TOKEN_HOST
             && req.method == "POST"
-            && req.path.split('?').next() == Some(CODEX_TOKEN_PATH)
+            && [
+                CODEX_TOKEN_PATH,
+                "/oauth/revoke",
+                "/api/accounts/oauth/token",
+                "/api/accounts/oauth/revoke",
+            ]
+            .contains(&req.path.split('?').next().unwrap_or(""))
+    }
+
+    /// Answers a request to the token service that is about a login of the host.
+    async fn token_service(&self, req: &ReqHead, body: &[u8]) -> Option<LocalResponse> {
+        let text = form_decoded(&String::from_utf8_lossy(body));
+        let path = req.path.split('?').next().unwrap_or("");
+        let given = self.logins.read().unwrap().clone();
+        let given = given.into_iter().find(|g| !g.copied && g.is_in(&text));
+        let item = self.items.read().unwrap().iter().position(|i| {
+            let m = &i.meta;
+            let tokens = m.access_placeholder.iter().chain(&i.old_access);
+            i.chat.is_some()
+                && !m.copy_in
+                && tokens
+                    .chain([&m.placeholder])
+                    .any(|t| text.contains(t.as_str()))
+        });
+        if given.is_none() && item.is_none() {
+            return None;
+        }
+        if path.ends_with("/revoke") {
+            return Some(answer(
+                200,
+                &serde_json::json!({}),
+                "logout inside the VM; the host stays logged in",
+            ));
+        }
+        Some(match (given, item) {
+            (Some(g), _) => self.renew_given(g).await,
+            (None, Some(i)) => self.chatgpt_refresh(i).await,
+            (None, None) => return None,
+        })
+    }
+
+    /// Fresh stand-ins for a login of the host, renewed there first when that is needed.
+    async fn renew_given(&self, g: Given) -> LocalResponse {
+        let _g = self.refresh.lock().await;
+        let lost = |why: &str| {
+            answer(
+                401,
+                &serde_json::json!({
+                    "error": "invalid_grant",
+                    "error_description": format!(
+                        "pocket: {why}; log in to {} on the host again", g.agent.label()),
+                }),
+                &format!("{}: {why}", g.agent.label()),
+            )
+        };
+        let account = self.source.login(g.agent, &g.id).map(|l| l.secret);
+        let Some(Secret::Account(mut a)) = account else {
+            return lost("the login is gone from the host");
+        };
+        // Another request may have renewed it while this one waited.
+        let g = self.given(&g).unwrap_or(g.clone());
+        let same = g
+            .access
+            .as_ref()
+            .is_some_and(|x| x.of == logins::hash(&a.access));
+        let forced = same
+            && !self
+                .source
+                .renewed_within(g.agent, &g.id, &a.access, FORCED_EVERY);
+        if forced || !a.valid_for(REFRESH_WINDOW_S * 1000) {
+            let r = logins::renew(
+                self.source.clone(),
+                self.net.clone(),
+                g.agent,
+                g.id.clone(),
+                a.access.clone(),
+            );
+            match r.await {
+                Ok(n) => *a = n,
+                Err(Failed::Over(why)) => {
+                    tracing::warn!("{}: renewal on the host: {why}", g.agent.label());
+                    return lost(&why);
+                }
+                // Still good for now.
+                Err(Failed::Now(_)) if a.valid_for(60_000) => {}
+                Err(Failed::Now(why)) => {
+                    tracing::warn!("{}: renewal on the host: {why}", g.agent.label());
+                    return answer(
+                        503,
+                        &serde_json::json!({
+                            "error": "temporarily_unavailable",
+                            "error_description": format!("pocket: {why}"),
+                        }),
+                        &why,
+                    );
+                }
+            }
+        }
+        let mut n = g.clone();
+        n.access = g.access.as_ref().map(|x| x.renewed(&a));
+        let body = n.renewal(&a);
+        self.keep_given(n);
+        answer(200, &body, "token refresh answered by pocket (host-side)")
+    }
+
+    fn given(&self, like: &Given) -> Option<Given> {
+        let all = self.logins.read().unwrap();
+        all.iter()
+            .find(|x| x.agent == like.agent && x.id == like.id)
+            .cloned()
+    }
+
+    fn keep_given(&self, n: Given) {
+        let all = {
+            let mut all = self.logins.write().unwrap();
+            match all.iter_mut().find(|x| x.agent == n.agent && x.id == n.id) {
+                Some(x) => *x = n,
+                None => all.push(n),
+            }
+            all.clone()
+        };
+        if let Some(d) = self.daemon.upgrade() {
+            d.update_logins(&self.pocket_id, all);
+        }
+    }
+
+    /// Puts the real values in place of the stand-ins of the agents' logins, only for the
+    /// hosts each belongs to.
+    async fn inject_logins(&self, host: &str, req: &mut ReqHead) -> bool {
+        let given = self.logins.read().unwrap().clone();
+        let mut injected = false;
+        for g in given.iter().filter(|g| !g.copied) {
+            if !req.headers.iter().any(|(_, v)| in_header(v, g)) {
+                continue;
+            }
+            let Some(l) = self.source.login(g.agent, &g.id) else {
+                continue;
+            };
+            if !l.hosts.iter().any(|h| host_matches(h, host)) {
+                continue;
+            }
+            let (pairs, account): (Vec<(&String, String)>, _) = match (l.secret, &g.access) {
+                (Secret::Key(k), None) => (vec![(&g.stand_in, k)], None),
+                (Secret::Account(mut a), Some(x)) => {
+                    // A VM that slept, or a program with its own idea of the time.
+                    if !a.valid_for(5_000) {
+                        let r = logins::renew(
+                            self.source.clone(),
+                            self.net.clone(),
+                            g.agent,
+                            g.id.clone(),
+                            a.access.clone(),
+                        );
+                        match r.await {
+                            Ok(n) => *a = n,
+                            Err(e) => {
+                                tracing::warn!("{}: renewal on the host: {e}", g.agent.label())
+                            }
+                        }
+                    }
+                    let real = &a.access;
+                    (
+                        x.tokens().map(|t| (t, real.clone())).collect(),
+                        a.account_id,
+                    )
+                }
+                // A key on the host now and an account in the VM, or the other way round.
+                _ => continue,
+            };
+            let mut hit = false;
+            for (_, v) in req.headers.iter_mut() {
+                for (ph, real) in &pairs {
+                    if let Some(nv) = substitute(v, ph, real) {
+                        *v = nv;
+                        hit = true;
+                    }
+                }
+            }
+            // The host may be logged in to another account since the VM got its stand-ins.
+            const ACCOUNT: &str = "chatgpt-account-id";
+            if let (true, Some(id), true) = (hit, account, req.header(ACCOUNT).is_some()) {
+                req.set_header(ACCOUNT, id);
+            }
+            injected |= hit;
+        }
+        injected
     }
 
     /// Answers the guest's refresh request with fresh placeholders, refreshing the real
@@ -336,6 +546,41 @@ impl PocketHooks {
     }
 }
 
+fn answer(status: u16, body: &serde_json::Value, reason: &str) -> LocalResponse {
+    LocalResponse {
+        status,
+        content_type: "application/json".into(),
+        extra_headers: vec![("Cache-Control".into(), "no-store".into())],
+        body: serde_json::to_vec(body).unwrap(),
+        reason: reason.into(),
+        denied: status >= 400,
+    }
+}
+
+/// `%XX` decoded, for bodies sent as a form; JSON has none in tokens.
+fn form_decoded(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = (b[i] == b'%')
+            .then(|| s.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        out.push(hex.unwrap_or(b[i]));
+        i += if hex.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn in_header(v: &str, g: &Given) -> bool {
+    g.is_in(v)
+        || v.split_once(' ')
+            .filter(|(s, _)| s.eq_ignore_ascii_case("basic"))
+            .and_then(|(_, c)| STANDARD.decode(c.trim()).ok())
+            .is_some_and(|c| g.is_in(&String::from_utf8_lossy(&c)))
+}
+
 /// Replaces `ph` with `real` in a header value, including inside `Basic` credentials.
 fn substitute(value: &str, ph: &str, real: &str) -> Option<String> {
     if value.contains(ph) {
@@ -389,17 +634,17 @@ impl MitmHooks for PocketHooks {
             {
                 return Action::Respond(resp);
             }
-            if Self::is_refresh(host, req) {
-                let text = String::from_utf8_lossy(body);
-                let idx = self.items.read().unwrap().iter().position(|i| {
-                    i.chat.is_some() && !i.meta.copy_in && text.contains(&i.meta.placeholder)
-                });
-                if let Some(idx) = idx {
-                    return Action::Respond(self.chatgpt_refresh(idx).await);
-                }
+            if Self::is_refresh(host, req)
+                && let Some(r) = self.token_service(req, body).await
+            {
+                return Action::Respond(r);
             }
+            if host == CODEX_TOKEN_HOST {
+                // Real access tokens have no business at the login service.
+                return Action::Forward { injected: false };
+            }
+            let mut injected = self.inject_logins(host, req).await;
             let items = self.items.read().unwrap();
-            let mut injected = false;
             for it in items.iter() {
                 if it.meta.copy_in || !it.info.hosts.iter().any(|h| host_matches(h, host)) {
                     continue;

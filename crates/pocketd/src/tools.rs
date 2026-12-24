@@ -40,7 +40,7 @@ const AGENTS: &[Agent] = &[
     Agent {
         name: "opencode",
         label: "OpenCode",
-        install: "npm_i \"opencode-ai@$VERSION\"\nopencode --version",
+        install: include_str!("../../../guest/tools/opencode.sh"),
     },
     Agent {
         name: "pi",

@@ -67,7 +67,7 @@ const RISKY: &[&str] = &[
     "otelHeadersHelper",
 ];
 
-fn secretish(key: &str) -> bool {
+pub fn secretish(key: &str) -> bool {
     let k = key.to_ascii_lowercase().replace(['-', '_'], "");
     [
         "token",

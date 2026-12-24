@@ -109,12 +109,24 @@ fn supports(bin: &Path, opt: &str) -> bool {
         .is_ok_and(|h| String::from_utf8_lossy(&h.stdout).contains(opt))
 }
 
-/// Starts virtiofsd for share `i`; it exits when the VMM disconnects.
+/// `auto` may show a file the host replaced up to a second late. Tests that share files with
+/// the host's programs need it exact.
+fn cache_mode() -> &'static str {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("POCKETD_TEST_SHARE_EXACT").is_some() {
+        return "never";
+    }
+    "auto"
+}
+
+/// Starts virtiofsd for share `i`; it exits when the VMM disconnects. `host_ids`: the VM's
+/// user has the host user's ids (V33).
 pub async fn start_virtiofsd(
     paths: &Paths,
     rt: &Path,
     i: usize,
     s: &ShareDir,
+    host_ids: bool,
 ) -> R<(PathBuf, JoinHandle<()>)> {
     let bin = virtiofsd(paths).ok_or_else(|| {
         err(
@@ -147,7 +159,7 @@ pub async fn start_virtiofsd(
                 "--sandbox",
                 sandbox,
                 "--cache",
-                "auto",
+                cache_mode(),
                 "--log-level",
                 "error",
             ])
@@ -158,10 +170,10 @@ pub async fn start_virtiofsd(
         if s.read_only {
             c.arg("--readonly");
         }
-        // The guest's `dev` user is uid/gid 1000; map it to the host user so it owns what
+        // An image's own `dev` user is uid/gid 1000; map it to the host user so it owns what
         // it sees (older virtiofsd can't, and the share is then writable by guest root only).
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-        if (uid != 1000 || gid != 1000) && supports(&bin, "--translate-uid") {
+        if !host_ids && (uid != 1000 || gid != 1000) && supports(&bin, "--translate-uid") {
             c.arg("--translate-uid")
                 .arg(format!("map:1000:{uid}:1"))
                 .arg("--translate-gid")
