@@ -618,6 +618,20 @@ fn copies_only_what_the_user_agreed_to() {
     let new = deliver::new_ones(Agent::Mu, &found, true, &["mu/amazon-bedrock".into()], &[]);
     assert_eq!(new.len(), 1);
     assert!(new[0].0.copied && new[0].1.value["apiKey"] == "bedrock-key-123");
+    // Its key can stay outside later on: the VM still has the copy, so it is still named as one.
+    let known = Found {
+        logins: vec![Login {
+            agent: Agent::Mu,
+            id: "amazon-bedrock".into(),
+            provider: "amazon-bedrock".into(),
+            secret: Secret::Key("bedrock-key-123".into()),
+            hosts: vec!["bedrock.example.com".into()],
+            raw: json!({}),
+            row: None,
+        }],
+        ..Default::default()
+    };
+    assert!(deliver::new_ones(Agent::Mu, &known, true, &[], &[new[0].0.clone()]).is_empty());
     // An agent with nothing but such a login: no other login of it comes along.
     h.put(
         ".mu/auth.json",

@@ -303,3 +303,99 @@ fn every_agent_updates_itself_and_languages_are_there() {
         assert!(!now.is_empty() && !now.contains(before), "{name}: {now}");
     }
 }
+
+/// Neither a copied login nor `--copy-secret` gets into a template, of either kind.
+fn copies_stay_out_of_templates(snapshots: bool) {
+    let Some(a) = kvm_or_skip() else { return };
+    let mut env = Env::new("notpl", a.system.parent().unwrap());
+    if snapshots {
+        env = env.with_templates(0);
+    }
+    let env = &env;
+    put(
+        env,
+        ".mu/auth.json",
+        r#"{"version": 1, "providers": {
+                "amazon-bedrock": {"type": "apiKey", "apiKey": "bedrock-key-0123456789"}}}"#,
+    );
+    let secret = "custom-secret-0123456789abcdef";
+    let add = [
+        "secrets",
+        "add",
+        "svc",
+        "--host",
+        "api.example.net",
+        "--env",
+        "SVC",
+    ];
+    assert!(env.pocket_stdin(&add, secret).status.success());
+    let app = env.root.join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(
+        app.join("pocket.toml"),
+        "version = 1\n[sandbox]\nsetup = \"echo done > made; echo $SVC > ~/kept\"\n",
+    )
+    .unwrap();
+    let app = app.to_str().unwrap();
+    let ran_setup = |vm: &str, more: &[&str]| {
+        let base = [
+            "new", vm, "--repo", app, "--detach", "--mem", "512M", "--disk", "2G",
+        ];
+        let o = env.pocket(&[&base[..], more].concat());
+        assert!(o.status.success());
+        String::from_utf8_lossy(&o.stderr).contains("running setup")
+    };
+    // The files of all templates, searched for the real values.
+    let leaked = || {
+        let o = std::process::Command::new("grep")
+            .args(["-r", "-l", "-a", "-F", "-e", "bedrock-key-0123456789"])
+            .args(["-e", secret])
+            .arg(env.root.join("data/pocket/templates"))
+            .output()
+            .unwrap();
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let pid = std::process::id();
+    let vm = |n: &str| format!("nt-{n}-{pid}");
+    let kept = |vm: &str| inside(env, vm, &["sh", "-c", "cat ~/kept"]);
+
+    env.ok(&["config", "--yes", "--copy-login", "mu/amazon-bedrock"]);
+    let login = &vm("login");
+    assert!(ran_setup(login, &[]));
+    let key = "grep -c bedrock-key-0123456789 ~/.mu/auth.json";
+    assert_eq!(inside(env, login, &["sh", "-c", key]), "1");
+    assert_eq!(leaked(), "", "snapshots: {snapshots}");
+    if snapshots {
+        let o = env.pocket(&["save", login, "--as", "tpl"]);
+        let said = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(!o.status.success() && said.contains("mu login"), "{said}");
+        assert_eq!(leaked(), "");
+    }
+    env.ok(&["rm", login, "--force"]);
+
+    env.ok(&["config", "--agents", "none"]);
+    let copied = &vm("secret");
+    assert!(ran_setup(copied, &["--copy-secret", "svc"]));
+    assert_eq!(kept(copied), secret);
+    assert_eq!(leaked(), "", "snapshots: {snapshots}");
+    env.ok(&["rm", copied, "--force"]);
+
+    // Without copies there is a template, and a VM with one may start from it.
+    let first = &vm("first");
+    assert!(ran_setup(first, &[]));
+    env.ok(&["rm", first, "--force"]);
+    let next = &vm("next");
+    assert!(!ran_setup(next, &["--copy-secret", "svc"]));
+    assert_ne!(kept(next), secret);
+    assert_eq!(leaked(), "");
+}
+
+#[test]
+fn copies_stay_out_of_disk_templates() {
+    copies_stay_out_of_templates(false);
+}
+
+#[test]
+fn copies_stay_out_of_snapshots() {
+    copies_stay_out_of_templates(true);
+}

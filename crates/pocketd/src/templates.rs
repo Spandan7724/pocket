@@ -719,12 +719,12 @@ pub async fn save(d: &Arc<Daemon>, pocket: &str, name: &str) -> R<pocket_proto::
         )
         .hint("only pockets without --share-dir and --net full can be saved"));
     }
-    if meta.secrets.iter().any(|s| s.copy_in) {
+    if let Some(what) = meta.copied_in() {
         return Err(err(
             ErrorCode::InvalidState,
-            format!("{} holds a real secret (--copy-secret)", rec.info.name),
+            format!("{} holds {what}", rec.info.name),
         )
-        .hint("a template contains the pocket's memory; save a pocket without --copy-secret"));
+        .hint("every VM from the template would get it too; save a VM without copies"));
     }
     let layers = crate::presets::layers_of(d, &rec.info)?;
     let key = {

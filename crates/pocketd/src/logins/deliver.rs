@@ -40,7 +40,8 @@ pub fn new_ones(
     for l in found.logins.iter().filter(|_| stand_ins) {
         let account = matches!(l.secret, Secret::Account(_));
         let old = earlier(&l.id);
-        if old.is_some_and(|g| !g.copied && g.access.is_some() == account) {
+        // A copy stays what it is, also when pocket could keep the login outside by now.
+        if old.is_some_and(|g| g.copied || g.access.is_some() == account) {
             continue;
         }
         // Logged in again on the host under another id (OpenCode).

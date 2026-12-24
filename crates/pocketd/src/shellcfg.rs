@@ -530,9 +530,18 @@ mod tests {
                 "SETUVAR --export AUTH_HEADER:Bearer\\x20sk\\x2dant\\x2dapi03\\x2dHIDDENhidden0123456789",
                 "AUTH_HEADER",
             ),
-            ("SETUVAR DB_PASSWORD:correct\\x20horse\\x20HIDDEN", "DB_PASSWORD"),
-            ("SETUVAR --export MY_LIST:one\\x1eaB3dE5fG7hJ9kL1mN3pQ5rS7tU9vHIDDEN\\x1etwo", "MY_LIST"),
-            ("SETUVAR X:a\\x3ab\\x20my\\x2dknown\\x2dlogin\\x2dvalue", "X"),
+            (
+                "SETUVAR DB_PASSWORD:correct\\x20horse\\x20HIDDEN",
+                "DB_PASSWORD",
+            ),
+            (
+                "SETUVAR --export MY_LIST:one\\x1eaB3dE5fG7hJ9kL1mN3pQ5rS7tU9vHIDDEN\\x1etwo",
+                "MY_LIST",
+            ),
+            (
+                "SETUVAR X:a\\x3ab\\x20my\\x2dknown\\x2dlogin\\x2dvalue",
+                "X",
+            ),
             ("sk-ant-api03-HIDDENhidden0123456789", "a key"),
         ] {
             let (out, names) = cleaned(".config/fish/fish_variables", &format!("{line}\n{keep}"));

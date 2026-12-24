@@ -257,6 +257,19 @@ fn yes() -> bool {
     true
 }
 
+impl Meta {
+    /// What is in the VM although it could act as the user anywhere: named, because no
+    /// template may be made of it.
+    pub fn copied_in(&self) -> Option<String> {
+        let secret = self.secrets.iter().find(|s| s.copy_in);
+        let login = self.logins.iter().find(|l| l.copied);
+        secret
+            .map(|s| format!("the secret {} (--copy-secret)", s.name))
+            .or(login
+                .map(|l| format!("a copy of the {} login for {}", l.agent.label(), l.provider)))
+    }
+}
+
 /// Open host-side streams of a pocket and when the last one started or ended.
 #[derive(Default)]
 pub struct Activity {
@@ -672,12 +685,10 @@ impl Daemon {
         ]
         .concat()
         .join("\0");
-        // A real secret copied in would end up in the snapshot's memory.
         let project_key = req
             .setup
             .as_ref()
-            .filter(|_| snapshot_eligible && req.copy_secrets.is_empty())
-            .filter(|_| cacheable)
+            .filter(|_| snapshot_eligible && cacheable)
             .map(|s| crate::templates::project_key(&base_key, s, &at));
         let pooled = if snapshot_eligible && req.setup.is_none() && saved.is_none() {
             self.pool.take(&base_key)
@@ -883,7 +894,14 @@ impl Daemon {
             if let (false, Some(setup)) = (from_template, &req.setup) {
                 progress(&format!("running setup: {}", setup.command));
                 run_setup(&live, setup).await?;
-                if let Some((tpl, key)) = &template {
+                let copied = Self::meta(&self.find(&name)?).copied_in();
+                if let (Some(what), Some(_)) = (&copied, &template) {
+                    progress(&format!(
+                        "note: the next VM of this project runs setup again: this one holds {what}, \
+                         so no template is made of it"
+                    ));
+                }
+                if let Some((tpl, key)) = template.as_ref().filter(|_| copied.is_none()) {
                     let snapshot = project_key
                         .as_ref()
                         .map(|k| (k.as_str(), shape, &layers, preset.as_str()));
