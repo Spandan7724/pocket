@@ -207,16 +207,6 @@ fn open_quote(s: &str) -> bool {
     quote.is_some()
 }
 
-/// A variable that usually holds a secret. Shells have shorter names than settings files.
-fn secret_var(name: &str) -> bool {
-    let up = name.to_ascii_uppercase();
-    let last = up.rsplit(['_', '-']).next().unwrap_or(&up);
-    keys::secret_name(name)
-        || (up.contains('_')
-            && ["KEY", "PASS", "PAT", "PW", "PWD", "PSK", "AUTH", "DSN"].contains(&last))
-        || ["PASS", "PASSPHRASE", "PAT"].contains(&up.as_str())
-}
-
 fn known_or_shaped(text: &str, known: &[String]) -> bool {
     keys::has_key(text)
         || known
@@ -258,7 +248,7 @@ fn secret_in(line: &str, vars: bool, only_shape: bool, known: &[String]) -> Opti
             if ok {
                 last = Some(bare.to_string());
                 if holds(value)
-                    && (secret_var(bare) || random(value) || known_or_shaped(value, known))
+                    && (keys::secret_var(bare) || random(value) || known_or_shaped(value, known))
                 {
                     return Some(bare.into());
                 }
@@ -273,7 +263,7 @@ fn secret_in(line: &str, vars: bool, only_shape: bool, known: &[String]) -> Opti
                 let value: Vec<_> = rest.take_while(|w| !is_end(w)).collect();
                 if value
                     .iter()
-                    .any(|v| holds(v) && (secret_var(name) || random(v)))
+                    .any(|v| holds(v) && (keys::secret_var(name) || random(v)))
                 {
                     return Some(name.clone());
                 }
@@ -306,7 +296,7 @@ fn fish_variable(line: &str, known: &[String]) -> Option<String> {
     if let Some((name, value)) = set {
         let value = unescape(value);
         let mut parts = value.split(|c: char| c == '\x1e' || c.is_whitespace());
-        if (!value.is_empty() && secret_var(name)) || parts.any(random) {
+        if (!value.is_empty() && keys::secret_var(name)) || parts.any(random) {
             return Some(name.into());
         }
     }

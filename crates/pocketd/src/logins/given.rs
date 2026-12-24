@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use super::{Account, Agent, Login, Refused, Row, Secret};
 use crate::daemon::now_ms;
 use crate::inject::{jwt_claims, placeholder_jwt, rfc3339};
-use crate::keys::secret_name;
+use crate::keys::{has_key, in_address, secret_var};
 use crate::secrets::placeholder;
 
 /// Access stand-ins a program may still hold from before a renewal.
@@ -125,10 +125,32 @@ impl Given {
     /// The entry in the agent's format.
     pub fn entry(&self, l: &Login) -> Value {
         let raw = &l.raw;
+        let mine: Vec<&str> = match &l.secret {
+            Secret::Key(k) => vec![k],
+            Secret::Account(a) => [&a.access, &a.refresh]
+                .into_iter()
+                .chain(&a.id_token)
+                .map(String::as_str)
+                .collect(),
+        };
+        // Never the values: only which fields the VM goes without.
+        let checked = |name: &str, v: &Value| {
+            let mut left_out = vec![];
+            let kept = harmless(v, name, &mine, &mut left_out);
+            if !left_out.is_empty() {
+                tracing::info!(
+                    "{} login for {}: left out {}, which may hold another secret",
+                    l.agent.label(),
+                    l.provider,
+                    left_out.join(", ")
+                );
+            }
+            kept
+        };
         let keep = |out: &mut Value, keys: &[&str]| {
             for k in keys {
-                if let Some(v) = raw.get(*k) {
-                    out[*k] = harmless(v);
+                if let Some(v) = raw.get(*k).and_then(|v| checked(k, v)) {
+                    out[*k] = v;
                 }
             }
         };
@@ -174,8 +196,9 @@ impl Given {
                     "refresh_token": self.stand_in,
                     "account_id": a.account_id,
                 }, "last_refresh": rfc3339(now_ms() / 1000)});
-                if let Some(p) = raw["tokens"].get("oauth_provenance") {
-                    v["tokens"]["oauth_provenance"] = harmless(p);
+                const FROM: &str = "oauth_provenance";
+                if let Some(p) = raw["tokens"].get(FROM).and_then(|p| checked(FROM, p)) {
+                    v["tokens"][FROM] = p;
                 }
                 v
             }
@@ -194,17 +217,35 @@ impl Given {
     }
 }
 
-/// Without anything that looks like another secret.
-fn harmless(v: &Value) -> Value {
+/// `v` without anything that looks like another secret or is one of `mine`; the places of what
+/// was dropped go into `left_out`.
+fn harmless(v: &Value, at: &str, mine: &[&str], left_out: &mut Vec<String>) -> Option<Value> {
+    let secret = |s: &str| {
+        has_key(s) || in_address(s) || mine.iter().any(|m| !m.is_empty() && s.contains(m))
+    };
     match v {
-        Value::Object(m) => Value::Object(
-            m.iter()
-                .filter(|(k, _)| !secret_name(k))
-                .map(|(k, v)| (k.clone(), harmless(v)))
-                .collect::<Map<_, _>>(),
+        Value::Object(m) => {
+            let mut out = Map::new();
+            for (k, v) in m {
+                let at = format!("{at}.{k}");
+                if secret_var(k) {
+                    left_out.push(at);
+                } else if let Some(v) = harmless(v, &at, mine, left_out) {
+                    out.insert(k.clone(), v);
+                }
+            }
+            Some(out.into())
+        }
+        Value::Array(a) => Some(
+            a.iter()
+                .filter_map(|v| harmless(v, at, mine, left_out))
+                .collect(),
         ),
-        Value::Array(a) => a.iter().map(harmless).collect(),
-        v => v.clone(),
+        Value::String(s) if secret(s) => {
+            left_out.push(at.into());
+            None
+        }
+        v => Some(v.clone()),
     }
 }
 

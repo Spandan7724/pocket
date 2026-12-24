@@ -550,6 +550,56 @@ fn a_vm_gets_working_files_without_real_values() {
     assert_eq!(tokens.len(), all.len(), "stand-ins are not told apart");
 }
 
+/// Settings next to a login go along, what could be another secret does not.
+#[test]
+fn extra_fields_bring_no_other_secret() {
+    let h = Home::new("extra");
+    let l = Logins::at(&h.0);
+    h.put(
+        ".pi/agent/auth.json",
+        &json!({"groq": {"type": "api_key", "key": "gsk_own-key-12345678", "env": {
+            "REGION": "eu-1", "KEYBOARD": "de", "GATEWAY": "https://gw.example.com/v1",
+            "CF_AIG_KEY": "HIDDEN1", "DB_PASS": "HIDDEN2", "MY_DSN": "HIDDEN3",
+            "OTHER": "sk-ant-api03-HIDDENhidden0123456789",
+            "HOOK": "https://x.example.com/?api_key=HIDDEN4",
+            "SAME": "gsk_own-key-12345678",
+        }}})
+        .to_string(),
+    );
+    h.opencode(&[(
+        "c1",
+        "deepseek",
+        "",
+        json!({"type": "key", "key": "sk-12345678", "metadata": {
+            "clientID": "app_EMoamEEZ73f0CkXaXp7hrann", "resourceName": "mine",
+            "auth": {"user_pw": "HIDDEN5", "note": ["ghp_HIDDENhidden0123456789", "fine"]},
+        }}),
+    )]);
+    let entry = |a: Agent| {
+        let new = deliver::new_ones(a, &l.of(a), true, &[], &[]);
+        new[0].1.value.clone()
+    };
+    let (pi, oc) = (entry(Agent::Pi), entry(Agent::OpenCode));
+    for v in [&pi, &oc] {
+        let t = v.to_string();
+        assert!(!t.contains("HIDDEN") && !t.contains("own-key"), "{t}");
+    }
+    assert_eq!(
+        pi["env"],
+        json!({"REGION": "eu-1", "KEYBOARD": "de", "GATEWAY": "https://gw.example.com/v1"})
+    );
+    assert_eq!(
+        oc["metadata"],
+        json!({"clientID": "app_EMoamEEZ73f0CkXaXp7hrann", "resourceName": "mine",
+            "auth": {"note": ["fine"]}})
+    );
+    // A label that is the key itself.
+    let mut found = (*l.of(Agent::OpenCode)).clone();
+    found.logins[0].row.as_mut().unwrap().label = "my sk-12345678".into();
+    let new = deliver::new_ones(Agent::OpenCode, &found, true, &[], &[]);
+    assert_eq!(new[0].1.row.as_ref().unwrap().label, "default");
+}
+
 #[test]
 fn what_happened_inside_stays() {
     let h = Home::new("inside");

@@ -58,7 +58,15 @@ pub fn new_ones(
             id: l.id.clone(),
             provider: l.provider.clone(),
             value: given.entry(l),
-            row: l.row.clone(),
+            row: l.row.clone().map(|mut r| {
+                // The user's own words, and they may be the key itself.
+                if crate::keys::has_key(&r.label)
+                    || matches!(&l.secret, Secret::Key(k) if r.label.contains(k.as_str()))
+                {
+                    r.label = "default".into();
+                }
+                r
+            }),
             instead_of: old
                 .or_else(gone)
                 .filter(|g| !g.stand_in.is_empty())

@@ -28,6 +28,25 @@ pub fn secret_name(name: &str) -> bool {
     .any(|w| k.contains(w))
 }
 
+/// Like [`secret_name`], with the shorter names that variables have.
+pub fn secret_var(name: &str) -> bool {
+    let up = name.to_ascii_uppercase();
+    let last = up.rsplit(['_', '-']).next().unwrap_or(&up);
+    secret_name(name)
+        || (up.contains('_')
+            && ["KEY", "PASS", "PAT", "PW", "PWD", "PSK", "AUTH", "DSN"].contains(&last))
+        || ["PASS", "PASSPHRASE", "PAT"].contains(&up.as_str())
+}
+
+/// Whether an address in the text has a secret among its parameters (`?api_key=abc`).
+pub fn in_address(text: &str) -> bool {
+    text.split_whitespace()
+        .filter_map(|w| w.split_once("://")?.1.split_once('?'))
+        .flat_map(|(_, query)| query.split(['&', '#']))
+        .filter_map(|p| p.split_once('='))
+        .any(|(k, v)| !v.is_empty() && !reference(v) && (secret_var(k) || k == "key"))
+}
+
 /// How the keys of well-known services start, and how long the rest is at least.
 const SHAPES: &[(&str, usize)] = &[
     ("sk-", 16),
@@ -149,6 +168,24 @@ mod tests {
             "EDITOR",
         ] {
             assert!(!secret_name(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn parameters_of_addresses() {
+        for yes in [
+            "https://a.example/?api_key=abc",
+            "see https://a.example/x?a=1&key=abc#top",
+        ] {
+            assert!(in_address(yes), "{yes}");
+        }
+        for no in [
+            "https://a.example/key=abc",
+            "https://a.example/?version=2&key=",
+            "https://a.example/?key=$KEY",
+            "what? key=abc",
+        ] {
+            assert!(!in_address(no), "{no}");
         }
     }
 
