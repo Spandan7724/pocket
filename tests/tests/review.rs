@@ -265,25 +265,27 @@ fn review_loop_escape_tests_guardrails_and_ssh_rewrite() {
     );
     assert_eq!(git(&repo, &["status", "--porcelain"]), "");
 
-    // apply: squash onto main, merge onto m1, cherry-pick onto m2
-    let out = env.ok(&["apply", &n, "--squash"]);
-    assert!(out.contains("squashed") && out.contains("main"), "{out}");
-    assert_eq!(
-        std::fs::read_to_string(repo.join("b.txt")).unwrap(),
-        "two\n"
+    // These would run the repository's hooks on what the VM wrote, without a review.
+    let was = git(&repo, &["for-each-ref", "refs/heads", "HEAD"]);
+    for args in [
+        &["--squash"][..],
+        &["--merge", "--onto", "m1"],
+        &["--cherry-pick"],
+        &["--squash", "--uncommitted", "--message", "x"],
+    ] {
+        let o = env.pocket(&[&["apply", &n][..], args].concat());
+        let text = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success(), "{args:?}");
+        assert!(text.contains("only for VMs made before pocket 2"), "{text}");
+    }
+    assert_eq!(git(&repo, &["for-each-ref", "refs/heads", "HEAD"]), was);
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+    let out = env.ok(&["apply", &n, "--commits", "--yes"]);
+    assert!(
+        out.contains("add b") && out.contains(".gitattributes"),
+        "{out}"
     );
-    assert!(git(&repo, &["log", "-1", "--format=%B"]).contains("- add b"));
-    let out = env.ok(&["apply", &n, "--merge", "--onto", "m1"]);
-    assert!(out.contains("merged") && out.contains("m1"), "{out}");
-    assert_eq!(git(&repo, &["rev-list", "--count", "--merges", "m1"]), "1");
-    let out = env.ok(&["apply", &n, "--cherry-pick", "--onto", "m2"]);
-    assert!(out.contains("cherry-picked"), "{out}");
-    assert_eq!(git(&repo, &["log", "-1", "--format=%s", "m2"]), "add b");
-    git(&repo, &["switch", "-q", "main"]);
-    // Dirty host tree: apply refuses.
-    std::fs::write(repo.join("a.txt"), "local edit\n").unwrap();
-    let o = env.pocket(&["apply", &n, "--squash"]);
-    assert_eq!(o.status.code(), Some(5));
+    assert_eq!(git(&repo, &["log", "-1", "--format=%s"]), "add b");
     git(&repo, &["checkout", "-q", "a.txt"]);
 
     // pr: pushed from the host to the bare remote, PR opened on the fake API.

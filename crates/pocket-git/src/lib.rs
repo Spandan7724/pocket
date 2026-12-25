@@ -74,6 +74,43 @@ pub fn git(repo: &Path) -> Command {
     c
 }
 
+/// As [`git`], for commands that merge or write files. A `.gitattributes` among those files
+/// chooses filters and merge drivers from the user's settings: none of them runs.
+pub fn git_without_programs(repo: &Path) -> Result<Command, GitError> {
+    use std::os::unix::ffi::OsStrExt;
+    let names = r"^(filter|merge)\..*\.(clean|smudge|process|required|driver)$";
+    let o = git(repo)
+        .args(["config", "--name-only", "-z", "--get-regexp", names])
+        .output()?;
+    // 1: there are none.
+    if !matches!(o.status.code(), Some(0 | 1)) {
+        return Err(GitError::Failed {
+            args: "config".into(),
+            msg: String::from_utf8_lossy(&o.stderr).trim().to_string(),
+        });
+    }
+    let mut c = git(repo);
+    let mut n = 0;
+    for key in o.stdout.split(|b| *b == 0).filter(|k| !k.is_empty()) {
+        let value = if key.ends_with(b".driver") {
+            // What git does itself; an empty driver would silently take one side.
+            "git merge-file %A %O %B || exit 1"
+        } else if key.ends_with(b".required") {
+            "false"
+        } else {
+            ""
+        };
+        c.env(
+            format!("GIT_CONFIG_KEY_{n}"),
+            std::ffi::OsStr::from_bytes(key),
+        )
+        .env(format!("GIT_CONFIG_VALUE_{n}"), value);
+        n += 1;
+    }
+    c.env("GIT_CONFIG_COUNT", n.to_string());
+    Ok(c)
+}
+
 /// The commit a name stands for in `repo`.
 pub fn commit(repo: &Path, name: &str) -> Option<String> {
     let name = format!("{name}^{{commit}}");
@@ -314,8 +351,9 @@ pub fn pocket_refs(repo: &Path, name: &str) -> Result<Vec<(String, String)>, Git
         .collect())
 }
 
-/// Runs host git in the user's repo with the user's own config and hooks (the guest never
-/// touched them) but no submodule recursion; returns stdout or the error text.
+/// Runs host git in the user's repo with the user's own config and hooks, but no submodule
+/// recursion; returns stdout or the error text. Only for what writes no file: a hook can be one
+/// of the project's files.
 pub fn user_git(repo: &Path, args: &[&str]) -> Result<String, GitError> {
     let o = Command::new("git")
         .args(["-c", "submodule.recurse=false", "-c", "protocol.allow=user"])

@@ -183,7 +183,7 @@ fn replay(repo: &Path, commit_id: &str, onto: &str) -> Result<String, CommitsErr
     let base = commit(repo, &from, &[], b"base", PLAIN, who)?;
     let ours = commit(repo, &tree(onto)?, &[&base], b"ours", PLAIN, who)?;
     let theirs = commit(repo, &tree(commit_id)?, &[&base], b"theirs", PLAIN, who)?;
-    let o = git(repo)
+    let o = crate::git_without_programs(repo)?
         .args(["merge-tree", "--write-tree", "--name-only", "--no-messages"])
         .args(["-z", &ours, &theirs])
         .output()
@@ -357,6 +357,69 @@ pub fn must_go_back(repo: &Path, m: &Moved) -> Result<bool, CommitsError> {
         ));
     }
     ready(repo).map(|()| true)
+}
+
+/// How [`take`] adds commits to the user's history.
+pub enum Take<'a> {
+    /// As one commit with this message.
+    Squash(&'a str),
+    /// With a merge commit with this message.
+    Merge(&'a str),
+    Each,
+}
+
+/// For VMs from before pocket 2: makes `plan` the user's history and writes its files. The
+/// folder must be as its last commit has it. Runs no hook, filter, editor or signing program.
+/// Returns the new commit.
+pub fn take(repo: &Path, plan: &Plan, how: Take) -> Result<String, CommitsError> {
+    let Some(old) = &plan.moved.old else {
+        return Err(CommitsError::NotNow("the project has no commit yet".into()));
+    };
+    // git would write over ignored files.
+    let before = tree(repo, old)?;
+    let taken: Vec<String> = plan
+        .files
+        .iter()
+        .filter(|(p, e)| e.is_some() && !before.contains_key(p))
+        .filter(|(p, _)| repo.join(p.as_path()).symlink_metadata().is_ok())
+        .map(|(p, _)| p.to_string())
+        .collect();
+    if !taken.is_empty() {
+        return Err(CommitsError::NotNow(format!(
+            "something that is not in git is in the place of {}",
+            taken.join(", ")
+        )));
+    }
+    let files = format!("{}^{{tree}}", plan.moved.new);
+    let files = text(repo, &["rev-parse", "--verify", &files])?;
+    let one = |msg: &str, parents: &[&str]| {
+        let parents = parents.iter().flat_map(|p| ["-p", p]);
+        let mut args = vec!["commit-tree", &files, "-m", msg];
+        args.extend(parents);
+        text(repo, &args)
+    };
+    let new = match how {
+        Take::Squash(msg) => one(msg, &[old])?,
+        Take::Merge(msg) => one(msg, &[old, &plan.theirs])?,
+        Take::Each => plan.moved.new.clone(),
+    };
+    let o = crate::git_without_programs(repo)?
+        .args([
+            "reset",
+            "--quiet",
+            "--keep",
+            "--no-recurse-submodules",
+            &new,
+        ])
+        .output()
+        .map_err(GitError::from)?;
+    if !o.status.success() {
+        return Err(CommitsError::Git(GitError::Failed {
+            args: "reset --keep".into(),
+            msg: String::from_utf8_lossy(&o.stderr).trim().to_string(),
+        }));
+    }
+    Ok(new)
 }
 
 #[cfg(test)]

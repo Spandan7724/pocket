@@ -1,7 +1,9 @@
 //! The review loop (ARCHITECTURE.md §5): `diff`, `apply`, `pr`, `sync`. The host only ever
-//! *fetches* from a pocket, with the hardened invocation, into `refs/pocket/<name>/*`; `apply`
-//! and `pr` then work from those refs with the user's own git (hooks the guest never saw).
+//! *fetches* from a pocket, with the hardened invocation, into `refs/pocket/<name>/*`; `apply`,
+//! for VMs from before pocket 2, and `pr` then work from those refs. Only the push of `pr` uses
+//! the user's own git with its hooks.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -160,9 +162,17 @@ pub async fn diff(
 }
 
 fn clean_or_err(repo: &Path) -> R<()> {
-    let st = pocket_git::user_git(repo, &["status", "--porcelain", "--untracked-files=no"])
+    let st = pocket_git::git_without_programs(repo)
+        .and_then(|mut c| {
+            c.args(["status", "--porcelain", "--untracked-files=no"])
+                .output()
+                .map_err(Into::into)
+        })
         .map_err(ws_err)?;
-    if !st.trim().is_empty() {
+    if !st.status.success() {
+        return Err(ws_err(String::from_utf8_lossy(&st.stderr).trim()));
+    }
+    if !st.stdout.is_empty() {
         return Err(err(
             ErrorCode::InvalidState,
             format!("{} has uncommitted changes", repo.display()),
@@ -170,6 +180,20 @@ fn clean_or_err(repo: &Path) -> R<()> {
         .hint("commit or stash them first, so applying a VM can't mix with your edits"));
     }
     Ok(())
+}
+
+/// These ways show nothing before they write. VMs with the project exchange have better ones.
+fn only_before_v2(name: &str, project_path: Option<&str>) -> R<()> {
+    if project_path.is_none() {
+        return Ok(());
+    }
+    Err(err(
+        ErrorCode::BadRequest,
+        "--squash, --merge and --cherry-pick are only for VMs made before pocket 2",
+    )
+    .hint(format!(
+        "`pocket apply {name}` brings the changes as edits, `pocket apply {name} --commits` the commits, too"
+    )))
 }
 
 pub async fn apply(
@@ -181,61 +205,79 @@ pub async fn apply(
     message: Option<String>,
 ) -> R<String> {
     let rec = d.find(pocket)?;
+    only_before_v2(&rec.info.name, Daemon::meta(&rec).project_path.as_deref())?;
+    if let Some(b) = onto {
+        return Err(err(
+            ErrorCode::BadRequest,
+            "pocket does not switch branches any more",
+        )
+        .hint(format!(
+            "switch to {b:?} with git first, then run this without --onto"
+        )));
+    }
     let f = fetch(d, &rec, uncommitted).await?;
     let name = rec.info.name.clone();
     let held = crate::finish::first()?;
     tokio::task::spawn_blocking(move || {
         let _held = held;
-        let g = |args: &[&str]| pocket_git::user_git(&f.repo, args);
-        clean_or_err(&f.repo)?;
-        if let Some(b) = &onto {
-            if b.starts_with('-') || b.contains("..") {
-                return Err(err(ErrorCode::BadRequest, format!("invalid branch {b:?}")));
-            }
-            g(&["switch", b]).map_err(ws_err)?;
-        }
-        let range = match &f.base {
-            Some(b) => format!("{b}..{}", f.head),
-            None => f.head.clone(),
-        };
-        let commits = g(&["rev-list", "--count", &range]).map_err(ws_err)?;
-        if commits.trim() == "0" {
-            return Ok(format!("nothing to apply: {name} has no changes on top of its base"));
-        }
-        let subjects = g(&["log", "--format=- %s", "--reverse", &range]).map_err(ws_err)?;
-        let conflict = |e: pocket_git::GitError| {
-            ws_err(e).hint("resolve the conflicts and commit, or abort (`git merge --abort` / `git cherry-pick --abort`)")
-        };
-        match mode {
-            ApplyMode::Squash => {
-                g(&["merge", "--squash", "--no-commit", &f.head]).map_err(conflict)?;
-                let msg = message.unwrap_or_else(|| format!("Changes from pocket {name}\n\n{subjects}"));
-                g(&["commit", "-q", "-m", &msg]).map_err(ws_err)?;
-            }
-            ApplyMode::Merge => {
-                let msg = message.unwrap_or_else(|| format!("Merge pocket {name}"));
-                g(&["merge", "--no-ff", "-q", "-m", &msg, &f.head]).map_err(conflict)?;
-            }
-            ApplyMode::CherryPick => {
-                g(&["cherry-pick", &range]).map_err(conflict)?;
-            }
-        }
-        let head = g(&["log", "-1", "--format=%h %s"]).map_err(ws_err)?;
-        let branch = g(&["symbolic-ref", "--short", "-q", "HEAD"]).unwrap_or_default();
-        Ok(format!(
-            "applied {} commit(s) from {name} ({}) onto {}: {}",
-            commits.trim(),
-            match mode {
-                ApplyMode::Squash => "squashed",
-                ApplyMode::Merge => "merged",
-                ApplyMode::CherryPick => "cherry-picked",
-            },
-            branch.trim(),
-            head.trim()
-        ))
+        take_over(&f, &name, mode, message)
     })
     .await
     .map_err(|e| ws_err(format!("apply task: {e}")))?
+}
+
+fn take_over(f: &Fetched, name: &str, mode: ApplyMode, message: Option<String>) -> R<String> {
+    use pocket_git::commits::{self, CommitsError, Take};
+    let refused = |e: CommitsError| match &e {
+        CommitsError::Git(_) => ws_err(e),
+        _ => err(
+            ErrorCode::InvalidState,
+            format!("the commits cannot be taken over: {e}; nothing was written"),
+        )
+        .hint(format!(
+            "change them in the VM; `pocket sync {name} --commits` brings yours in there first"
+        )),
+    };
+    clean_or_err(&f.repo)?;
+    commits::ready(&f.repo).map_err(refused)?;
+    let plan = commits::plan(&f.repo, &BTreeSet::new(), f.base.as_deref(), &f.head);
+    let Some(plan) = plan.map_err(refused)? else {
+        return Ok(format!(
+            "nothing to apply: {name} has no changes on top of its base"
+        ));
+    };
+    let subjects: Vec<String> = plan.commits.iter().map(|(_, s)| format!("- {s}")).collect();
+    let (how, done) = match mode {
+        ApplyMode::Squash => (
+            Take::Squash(&message.unwrap_or_else(|| {
+                format!("Changes from pocket {name}\n\n{}", subjects.join("\n"))
+            })),
+            "squashed",
+        ),
+        ApplyMode::Merge => (
+            Take::Merge(&message.unwrap_or_else(|| format!("Merge pocket {name}"))),
+            "merged",
+        ),
+        ApplyMode::CherryPick => (Take::Each, "cherry-picked"),
+    };
+    let new = commits::take(&f.repo, &plan, how).map_err(refused)?;
+    let branch = pocket_git::repo_info(&f.repo).ok().and_then(|i| i.branch);
+    let mut text = format!(
+        "applied {} commit(s) from {name} ({done}) onto {}: {}",
+        plan.commits.len(),
+        branch.as_deref().unwrap_or("HEAD"),
+        &new[..10]
+    );
+    let runs = plan.files.iter().filter_map(|(p, e)| {
+        let why = pocket_git::rules::runs_by_itself(p, e.as_ref()?.kind)?;
+        Some(format!("\n  ! {p}  {why}"))
+    });
+    let runs: String = runs.collect();
+    if !runs.is_empty() {
+        text.push_str("\nLook at these before you go on, they can run by themselves:");
+        text.push_str(&runs);
+    }
+    Ok(text)
 }
 
 /// GitHub API base (`POCKET_GITHUB_API` for GitHub Enterprise).
@@ -431,4 +473,221 @@ pub async fn sync(d: &Arc<Daemon>, pocket: &str, rebase: bool) -> R<String> {
         "synced {} with the host's {base}:\n{text}",
         rec.info.name
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MODES: [ApplyMode; 3] = [ApplyMode::Squash, ApplyMode::Merge, ApplyMode::CherryPick];
+
+    struct Lab(PathBuf);
+
+    impl Drop for Lab {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl Lab {
+        /// A project whose user has every kind of program set up; each leaves its name in `ran`.
+        fn new(tag: &str) -> Lab {
+            let top =
+                std::env::temp_dir().join(format!("pocket-take-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&top);
+            std::fs::create_dir_all(top.join("repo/.husky")).unwrap();
+            std::fs::create_dir(top.join("ran")).unwrap();
+            let l = Lab(top);
+            l.git(&["init", "-q", "-b", "main"]);
+            l.git(&["config", "user.name", "U"]);
+            l.git(&["config", "user.email", "u@x"]);
+            l.put("a", "1\n2\n3\n4\n5\n6\n7\n8\n");
+            l.put(".gitignore", "local.yml\n");
+            l.put(".husky/pre-commit", "#!/bin/sh\n");
+            l.git(&["add", "-A"]);
+            l.git(&["commit", "-qm", "first"]);
+            l
+        }
+
+        fn programs(&self) {
+            let ran = |n: &str, then: &str| format!("touch '{}/ran/{n}'; {then}", self.0.display());
+            let sign = self.0.join("sign");
+            std::fs::write(&sign, format!("#!/bin/sh\n{}", ran("sign", "exit 1"))).unwrap();
+            executable(&sign);
+            for (k, v) in [
+                ("core.hooksPath", ".husky".to_string()),
+                ("core.fsmonitor", ran("fsmonitor", "false")),
+                ("core.editor", ran("editor", "true")),
+                ("filter.e=v il.clean", ran("clean", "cat")),
+                ("filter.e=v il.smudge", ran("smudge", "cat")),
+                ("filter.long.process", ran("process", "false")),
+                ("filter.long.required", "true".into()),
+                ("merge.evil.driver", ran("merge", "true")),
+                ("diff.evil.command", ran("diff", "true")),
+                ("diff.evil.textconv", ran("textconv", "cat")),
+                ("commit.gpgSign", "true".into()),
+                ("gpg.program", sign.display().to_string()),
+            ] {
+                self.git(&["config", k, &v]);
+            }
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            let o = pocket_git::git(&self.0.join("repo"))
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{args:?}: {o:?}");
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        }
+
+        fn put(&self, p: &str, text: &str) {
+            let f = self.0.join("repo").join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(&f, text).unwrap();
+            if p.starts_with(".husky/") {
+                executable(&f);
+            }
+        }
+
+        fn read(&self, p: &str) -> String {
+            std::fs::read_to_string(self.0.join("repo").join(p)).unwrap()
+        }
+
+        /// A commit on top of HEAD as it comes from a VM. The folder is as before.
+        fn vm(&self, l: &[(&str, &str)]) -> Fetched {
+            let base = self.git(&["rev-parse", "HEAD"]);
+            for (p, t) in l {
+                match t.strip_prefix("-> ") {
+                    Some(to) => {
+                        std::os::unix::fs::symlink(to, self.0.join("repo").join(p)).unwrap();
+                    }
+                    None => self.put(p, t),
+                }
+            }
+            self.git(&["add", "-A", "-f"]);
+            let tree = self.git(&["write-tree"]);
+            let head = self.git(&["commit-tree", &tree, "-p", &base, "-m", "fix a typo"]);
+            self.git(&["reset", "-q", "--hard"]);
+            Fetched {
+                repo: self.0.join("repo"),
+                base: Some(base),
+                head,
+            }
+        }
+
+        fn ran(&self) -> Vec<String> {
+            let l = std::fs::read_dir(self.0.join("ran")).unwrap();
+            l.map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect()
+        }
+    }
+
+    fn executable(p: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn nothing_of_the_vm_runs_when_its_commits_are_taken() {
+        for (i, mode) in MODES.into_iter().enumerate() {
+            let l = Lab::new(&format!("run{i}"));
+            let hook = format!("#!/bin/sh\ntouch '{}'/ran/hook-${{0##*/}}\n", l.0.display());
+            let hooks = [
+                "pre-commit",
+                "commit-msg",
+                "prepare-commit-msg",
+                "post-commit",
+                "post-merge",
+                "post-checkout",
+                "post-index-change",
+                "reference-transaction",
+            ];
+            let hooks = hooks.map(|h| format!(".husky/{h}"));
+            let mut files: Vec<(&str, &str)> = hooks.iter().map(|h| (&**h, &*hook)).collect();
+            let evil =
+                "* merge=evil diff=evil\n*.x filter=\"e=v il\"\n*.y filter=long\nb filter=long\n";
+            let first = l.vm(&[(".gitattributes", "* merge=evil diff=evil\n")]);
+            l.git(&["reset", "-q", "--hard", &first.head]);
+            files.extend([
+                (".gitattributes", evil),
+                ("a", "1\n2\n3\n4\n5\n6\n7\nvm\n"),
+                ("b", "b\n"),
+                ("c.x", "c\n"),
+            ]);
+            let f = l.vm(&files);
+            // The host changed the same file elsewhere, so it has to be merged.
+            l.put("a", "host\n2\n3\n4\n5\n6\n7\n8\n");
+            l.git(&["commit", "-qam", "mine"]);
+            l.programs();
+            let said = take_over(&f, "v", mode, None);
+            assert_eq!(l.ran(), [""; 0], "{mode:?}");
+            let said = said.unwrap();
+            assert_eq!(l.read("a"), "host\n2\n3\n4\n5\n6\n7\nvm\n");
+            assert_eq!((l.read("b"), l.read("c.x")), ("b\n".into(), "c\n".into()));
+            for p in [".husky/pre-commit", ".gitattributes"] {
+                assert!(said.contains(&format!("! {p}  ")), "{said}");
+            }
+            let parents = l.git(&["log", "-1", "--format=%p"]);
+            let n = if matches!(mode, ApplyMode::Merge) {
+                2
+            } else {
+                1
+            };
+            assert_eq!(parents.split(' ').count(), n);
+            assert_eq!(l.git(&["log", "-1", "--format=%an"]), "U");
+            let status = pocket_git::git_without_programs(&f.repo);
+            let o = status
+                .unwrap()
+                .args(["status", "--short"])
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&o.stdout), "");
+        }
+    }
+
+    #[test]
+    fn what_commits_refuses_is_refused_here() {
+        type Files<'a> = &'a [(&'a str, &'a str)];
+        let cases: [(&str, Files); 5] = [
+            (".env", &[(".env", "KEY=1")]),
+            ("link", &[("link", "-> /etc/passwd")]),
+            (
+                "d/config",
+                &[("d/HEAD", "x"), ("d/config", "x"), ("d/objects/x", "x")],
+            ),
+            ("local.yml", &[("local.yml", "vm\n")]),
+            ("a", &[("a", "vm\n")]),
+        ];
+        for mode in MODES {
+            for (i, (name, files)) in cases.iter().enumerate() {
+                let l = Lab::new(&format!("no{}{i}", mode as u8));
+                let f = l.vm(files);
+                l.put("local.yml", "mine\n");
+                l.put("a", "mine\n");
+                l.git(&["commit", "-qam", "mine"]);
+                let was = l.git(&["rev-parse", "HEAD"]);
+                let e = take_over(&f, "v", mode, None).unwrap_err();
+                assert!(e.message.contains(name), "{}", e.message);
+                assert_eq!(l.git(&["rev-parse", "HEAD"]), was);
+                assert_eq!(l.git(&["status", "--short"]), "");
+                assert_eq!(
+                    (l.read("a"), l.read("local.yml")),
+                    ("mine\n".into(), "mine\n".into())
+                );
+            }
+        }
+        let l = Lab::new("dirty");
+        let f = l.vm(&[("b", "b\n")]);
+        l.put("a", "not committed\n");
+        let e = take_over(&f, "v", ApplyMode::Squash, None).unwrap_err();
+        assert!(e.message.contains("uncommitted"), "{}", e.message);
+    }
+
+    #[test]
+    fn vms_with_a_review_are_sent_there() {
+        only_before_v2("v", None).unwrap();
+        let e = only_before_v2("v", Some("/home/me/p")).unwrap_err();
+        assert!(e.hint.unwrap().contains("`pocket apply v --commits`"));
+    }
 }
