@@ -53,7 +53,7 @@ fn path() -> std::path::PathBuf {
 }
 
 /// `None` when there is no config file.
-fn read() -> Result<Option<toml_edit::DocumentMut>, String> {
+pub fn read() -> Result<Option<toml_edit::DocumentMut>, String> {
     let path = path();
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,

@@ -401,6 +401,10 @@ pub async fn pull(
     if let Ok(img) = resolve(d, name) {
         return Ok(img);
     }
+    let out = place(d, name, &key(p))?;
+    if crate::downloads::get(d, name, &key(p), &out, progress).await? {
+        return record(d, name, &key(p), out, "downloaded", progress);
+    }
     let parent = from_registry(d, p.parent, progress).await?;
     let layers = Layers {
         base: parent,
@@ -482,7 +486,13 @@ pub async fn build_into_store(
     recipe: Recipe<'_>,
     progress: &(dyn Fn(&str) + Send + Sync),
 ) -> R<Image> {
-    // With a preset cache the image is built straight into it: one copy, not two.
+    let out = place(d, name, key)?;
+    build(d, name, recipe, &out, progress).await?;
+    record(d, name, key, out, "built", progress)
+}
+
+/// Where version `key` of `name` goes. With a preset cache straight into that: one copy, not two.
+fn place(d: &Daemon, name: &str, key: &str) -> R<PathBuf> {
     let out = cache_path(name, key).unwrap_or_else(|| d.paths.images().join(data_file(name, key)));
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir).map_err(|e| {
@@ -492,7 +502,17 @@ pub async fn build_into_store(
             )
         })?;
     }
-    build(d, name, recipe, &out, progress).await?;
+    Ok(out)
+}
+
+fn record(
+    d: &Arc<Daemon>,
+    name: &str,
+    key: &str,
+    out: PathBuf,
+    how: &str,
+    progress: &(dyn Fn(&str) + Send + Sync),
+) -> R<Image> {
     let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
     let digest = format!("sha256:{key}");
     let image = held(d, out.clone(), &digest)
@@ -508,7 +528,7 @@ pub async fn build_into_store(
         })
     })?;
     progress(&format!(
-        "{name}: built ({:.0} MiB)",
+        "{name}: {how} ({:.0} MiB)",
         size as f64 / 1048576.0
     ));
     crate::images::auto(d);

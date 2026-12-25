@@ -68,7 +68,7 @@ pub enum ImageError {
     Manifest(String),
 }
 
-fn io_err(what: impl Into<String>) -> impl FnOnce(io::Error) -> ImageError {
+pub(crate) fn io_err(what: impl Into<String>) -> impl FnOnce(io::Error) -> ImageError {
     let what = what.into();
     move |source| ImageError::Io { what, source }
 }
@@ -287,7 +287,7 @@ struct Registry {
     preferred: usize,
 }
 
-fn http(url: &str, e: impl std::fmt::Display) -> ImageError {
+pub(crate) fn http(url: &str, e: impl std::fmt::Display) -> ImageError {
     ImageError::Http {
         url: url.into(),
         msg: e.to_string(),

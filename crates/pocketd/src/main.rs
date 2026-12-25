@@ -7,6 +7,7 @@ mod bench;
 mod config;
 mod daemon;
 mod doctor;
+mod downloads;
 mod enter;
 mod expiry;
 mod files;
@@ -156,7 +157,10 @@ fn main() -> ExitCode {
         .enable_all()
         .build()
         .expect("tokio runtime");
-    rt.block_on(run(paths))
+    let code = rt.block_on(run(paths));
+    // An apply that is writing files gets to its end; a download would not end for long.
+    rt.shutdown_timeout(std::time::Duration::from_secs(4));
+    code
 }
 
 async fn run(paths: paths::Paths) -> ExitCode {
