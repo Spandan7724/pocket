@@ -108,6 +108,7 @@ impl LaunchSpec {
 
 const NAME: &str = "cloud-hypervisor";
 const API_READY_TIMEOUT: Duration = Duration::from_secs(5);
+const API_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Cloud Hypervisor driver (D3).
 pub struct CloudHypervisor {
@@ -175,12 +176,7 @@ impl CloudHypervisor {
         let deadline = Instant::now() + API_READY_TIMEOUT;
         loop {
             if !process::alive(h.pid, h.start_time) {
-                let tail = std::fs::read_to_string(log).unwrap_or_default();
-                let tail: String = tail.lines().rev().take(20).collect::<Vec<_>>().join("\n");
-                return Err(VmmError::Io {
-                    what: format!("{NAME} exited during start (log: {})", log.display()),
-                    source: std::io::Error::other(tail),
-                });
+                return Err(ended(log));
             }
             if api(&h.api_socket, "GET", "vmm.ping", None).await.is_ok() {
                 return Ok(());
@@ -272,6 +268,69 @@ impl CloudHypervisor {
         Ok(h)
     }
 
+    async fn load(
+        &self,
+        snap: &SnapshotRef,
+        spec: &VmSpec,
+        resume: bool,
+    ) -> Result<VmHandle, VmmError> {
+        if snap.backend != NAME {
+            return Err(VmmError::Unsupported(
+                "restoring another backend's snapshot",
+            ));
+        }
+        if snap.host_fingerprint != host_fingerprint(&self.version) {
+            return Err(VmmError::Unsupported(
+                "restoring a snapshot taken on another host, kernel or VMM version",
+            ));
+        }
+        let ls = self.launch_spec(spec);
+        std::fs::create_dir_all(&spec.runtime_dir).map_err(VmmError::io(format!(
+            "create {}",
+            spec.runtime_dir.display()
+        )))?;
+        for s in [&ls.api_socket, &ls.vsock_uds] {
+            let _ = std::fs::remove_file(s);
+        }
+        let dir = spec.runtime_dir.join("restore");
+        prepare_restore_dir(&snap.dir, &dir, &ls)?;
+        let mode = if self.capabilities().lazy_restore && ls.fs.is_empty() && ls.net_vhost.is_none()
+        {
+            "copyonwrite"
+        } else {
+            "copy"
+        };
+        let mut inner = Command::new(&self.binary);
+        inner
+            .arg("--api-socket")
+            .arg(&ls.api_socket)
+            .arg("--restore")
+            .arg(format!(
+                "source_url=file://{},memory_restore_mode={mode},resume={resume}",
+                dir.display()
+            ));
+        self.spawn(spec, inner, ls.api_socket, ls.vsock_uds).await
+    }
+
+    /// The API answers before the memory is there.
+    async fn wait_loaded(&self, vm: &VmHandle, log: &Path) -> Result<(), VmmError> {
+        let deadline = Instant::now() + API_TIMEOUT;
+        loop {
+            match state(&vm.api_socket).await {
+                Ok(s) if s == "Paused" => return Ok(()),
+                Err(e) if Instant::now() > deadline => return Err(e),
+                _ if Instant::now() > deadline => {
+                    return Err(VmmError::Io {
+                        what: "load the VM's memory".into(),
+                        source: std::io::ErrorKind::TimedOut.into(),
+                    });
+                }
+                _ if !process::alive(vm.pid, vm.start_time) => return Err(ended(log)),
+                _ => tokio::time::sleep(Duration::from_millis(1)).await,
+            }
+        }
+    }
+
     async fn kill(&self, vm: &VmHandle) -> Result<(), VmmError> {
         process::kill(vm.pid, vm.start_time, libc::SIGKILL);
         process::wait_exit(vm.pid, vm.start_time)
@@ -324,43 +383,23 @@ impl VmmBackend for CloudHypervisor {
     }
 
     fn restore<'a>(&'a self, snap: &'a SnapshotRef, spec: &'a VmSpec) -> BoxFut<'a, VmHandle> {
+        Box::pin(self.load(snap, spec, true))
+    }
+
+    fn restore_paused<'a>(
+        &'a self,
+        snap: &'a SnapshotRef,
+        spec: &'a VmSpec,
+    ) -> BoxFut<'a, VmHandle> {
         Box::pin(async move {
-            if snap.backend != NAME {
-                return Err(VmmError::Unsupported(
-                    "restoring another backend's snapshot",
-                ));
+            let vm = self.load(snap, spec, false).await?;
+            match self.wait_loaded(&vm, &spec.log_path).await {
+                Ok(()) => Ok(vm),
+                Err(e) => {
+                    let _ = self.kill(&vm).await;
+                    Err(e)
+                }
             }
-            if snap.host_fingerprint != host_fingerprint(&self.version) {
-                return Err(VmmError::Unsupported(
-                    "restoring a snapshot taken on another host, kernel or VMM version",
-                ));
-            }
-            let ls = self.launch_spec(spec);
-            std::fs::create_dir_all(&spec.runtime_dir).map_err(VmmError::io(format!(
-                "create {}",
-                spec.runtime_dir.display()
-            )))?;
-            for s in [&ls.api_socket, &ls.vsock_uds] {
-                let _ = std::fs::remove_file(s);
-            }
-            let dir = spec.runtime_dir.join("restore");
-            prepare_restore_dir(&snap.dir, &dir, &ls)?;
-            let mode =
-                if self.capabilities().lazy_restore && ls.fs.is_empty() && ls.net_vhost.is_none() {
-                    "copyonwrite"
-                } else {
-                    "copy"
-                };
-            let mut inner = Command::new(&self.binary);
-            inner
-                .arg("--api-socket")
-                .arg(&ls.api_socket)
-                .arg("--restore")
-                .arg(format!(
-                    "source_url=file://{},memory_restore_mode={mode},resume=true",
-                    dir.display()
-                ));
-            self.spawn(spec, inner, ls.api_socket, ls.vsock_uds).await
         })
     }
 
@@ -369,7 +408,15 @@ impl VmmBackend for CloudHypervisor {
     }
 
     fn resume<'a>(&'a self, vm: &'a VmHandle) -> BoxFut<'a, ()> {
-        Box::pin(async move { api_ok(&vm.api_socket, "vm.resume", None).await })
+        Box::pin(async move {
+            let Err(e) = api_ok(&vm.api_socket, "vm.resume", None).await else {
+                return Ok(());
+            };
+            match state(&vm.api_socket).await {
+                Ok(s) if s == "Running" => Ok(()),
+                _ => Err(e),
+            }
+        })
     }
 
     fn snapshot<'a>(&'a self, vm: &'a VmHandle, dest: &'a Path) -> BoxFut<'a, SnapshotRef> {
@@ -541,6 +588,29 @@ pub fn host_fingerprint(vmm_version: &str) -> HostFingerprint {
     }
 }
 
+fn ended(log: &Path) -> VmmError {
+    let tail = std::fs::read_to_string(log).unwrap_or_default();
+    let tail: String = tail.lines().rev().take(20).collect::<Vec<_>>().join("\n");
+    VmmError::Io {
+        what: format!("{NAME} exited during start (log: {})", log.display()),
+        source: std::io::Error::other(tail),
+    }
+}
+
+/// `Running`, `Paused`, …
+async fn state(sock: &Path) -> Result<String, VmmError> {
+    let (status, text) = api(sock, "GET", "vm.info", None).await?;
+    let info: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    match info["state"].as_str() {
+        Some(s) if status == 200 => Ok(s.to_string()),
+        _ => Err(VmmError::Api {
+            call: "vm.info".into(),
+            status,
+            body: text,
+        }),
+    }
+}
+
 async fn api_ok(sock: &Path, call: &str, body: Option<&str>) -> Result<(), VmmError> {
     let method = if call == "vmm.ping" { "GET" } else { "PUT" };
     let (status, text) = api(sock, method, call, body).await?;
@@ -618,7 +688,7 @@ async fn api(
             String::from_utf8_lossy(&buf[head_end..end]).into_owned(),
         ))
     };
-    tokio::time::timeout(Duration::from_secs(10), run)
+    tokio::time::timeout(API_TIMEOUT, run)
         .await
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))
         .and_then(|r| r)

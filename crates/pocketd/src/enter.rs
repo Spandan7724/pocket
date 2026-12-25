@@ -11,8 +11,8 @@ use crate::daemon::{Daemon, Live, R, err, guest_err, list_sessions};
 use crate::lease::Lease;
 
 /// What was running in it is gone, so nobody should look for it.
-pub const STARTED_AGAIN: &str = "note: its memory could not be used, as pocket or this machine's \
-    kernel is another one now; it was started again from its disk";
+pub const STARTED_AGAIN: &str = "note: its memory could not be used: pocket or this machine's \
+    kernel is another one now, or it was cut off while it woke; it was started again from its disk";
 
 pub struct Terminal {
     pub at: PathBuf,

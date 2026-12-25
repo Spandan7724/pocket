@@ -3,6 +3,7 @@
 //! the VMM; resume from either runs the restore hook (clock, RNG) before anything else.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -140,32 +141,34 @@ impl Daemon {
         first: Option<Option<&crate::enter::Terminal>>,
         started: Instant,
     ) -> R<bool> {
-        let meta = Self::meta(rec);
-        let (dir, fp) = meta.hibernation.clone().ok_or_else(|| {
-            err(
-                ErrorCode::InvalidState,
-                format!("VM {} has no hibernation image", rec.info.name),
-            )
-            .hint(format!("start it with `pocket start {}`", rec.info.name))
-        })?;
-        let snap = SnapshotRef {
-            dir: self.paths.pocket_dir(&rec.info.id).join(&dir),
-            backend: self.backend.name().into(),
-            host_fingerprint: fp,
-            disks: vec![],
-        };
+        let mut rec = rec.clone();
+        if rec.vm_json.is_some() {
+            // One began to go on from this memory.
+            self.end_leftover(&rec).await?;
+            rec = self.again(&rec)?;
+        }
+        let snap = Self::meta(&rec)
+            .hibernation
+            .map(|(dir, host_fingerprint)| SnapshotRef {
+                dir: self.paths.pocket_dir(&rec.info.id).join(dir),
+                backend: self.backend.name().into(),
+                host_fingerprint,
+                disks: vec![],
+            });
         // The saved memory refers to the exact image it ran on, never a newer build.
-        let resumed = match crate::presets::layers(
+        let layers = crate::presets::layers(
             self,
             &rec.info.preset,
             &rec.info.image_digest,
             rec.info.tools_digest.as_deref(),
-        ) {
-            Ok(layers) => self
-                .boot_now(rec, &layers, Launch::Hibernation(snap))
+        );
+        let resumed = match (snap, layers) {
+            (None, _) => Err("it was used before".into()),
+            (Some(snap), Ok(layers)) => self
+                .boot_now(&rec, &layers, Launch::Hibernation(snap))
                 .await
                 .map_err(|e| e.message),
-            Err(e) => Err(e.message),
+            (_, Err(e)) => Err(e.message),
         };
         let goes_on = resumed.is_ok();
         match resumed {
@@ -177,16 +180,17 @@ impl Daemon {
                     "{}: resume from hibernation failed ({why}); booting the disk",
                     rec.info.name
                 );
+                rec = self.again(&rec)?;
                 let layers = crate::presets::layers_of(self, &rec.info)?;
-                let live = self.boot_now(rec, &layers, Launch::Cold).await?;
+                let live = self.boot_now(&rec, &layers, Launch::Cold).await?;
                 self.db(|s| s.set_image_digest(&rec.info.id, &layers.base.digest))?;
                 if let Some(t) = first {
-                    self.first_session(rec, &live, t).await?;
+                    self.first_session(&rec, &live, t).await?;
                 }
             }
         }
         let _ = self.db(|s| s.touch(&rec.info.id, now_ms()));
-        self.set_state(rec, PocketState::Running)?;
+        self.set_state(&rec, PocketState::Running)?;
         tracing::info!(
             "{}: resumed from hibernation in {:.1} ms",
             rec.info.name,
@@ -258,7 +262,11 @@ impl Daemon {
         let dir = self.paths.pocket_dir(&rec.info.id).join(&dir_name);
         let snap = async {
             self.backend.pause(&live.vm).await.map_err(vmm_err)?;
-            self.backend.snapshot(&live.vm, &dir).await.map_err(vmm_err)
+            let snap = self.backend.snapshot(&live.vm, &dir).await;
+            let snap = snap.map_err(vmm_err)?;
+            let disk = self.paths.pocket_dir(&rec.info.id).join("disk.raw");
+            on_disk(&dir, disk).await?;
+            Ok(snap)
         }
         .await;
         let snap = match snap {
@@ -285,10 +293,10 @@ impl Daemon {
         live.stopping.store(true, Ordering::SeqCst);
         let _ = self.backend.stop(&live.vm, StopMode::Kill).await;
         self.live.lock().unwrap().remove(&rec.info.id);
-        self.db(|s| s.set_vm(&rec.info.id, None))?;
-        let mut meta = Self::meta(&rec);
+        let mut meta = Self::meta(&self.again(&rec)?);
         meta.hibernation = Some((dir_name.clone(), snap.host_fingerprint));
-        self.save_meta(&rec.info.id, &meta)?;
+        let meta = serde_json::to_string(&meta).unwrap();
+        self.db(|s| s.set_vm_and_meta(&rec.info.id, None, &meta))?;
         remove_hibernations(self, &rec.info.id, Some(&dir_name));
         self.set_state(&rec, PocketState::Hibernated)?;
         tracing::info!(
@@ -299,6 +307,27 @@ impl Daemon {
         );
         Ok(self.info(self.again(&rec)?))
     }
+}
+
+/// Memory and disk of a VM belong together also after a power cut.
+async fn on_disk(dir: &Path, disk: PathBuf) -> R<()> {
+    let dir = dir.to_path_buf();
+    let sync = move || -> std::io::Result<()> {
+        for f in std::fs::read_dir(&dir)? {
+            std::fs::File::open(f?.path())?.sync_all()?;
+        }
+        std::fs::File::open(&dir)?.sync_all()?;
+        std::fs::File::open(dir.parent().unwrap_or(&dir))?.sync_all()?;
+        std::fs::File::open(disk)?.sync_data()
+    };
+    tokio::task::spawn_blocking(sync)
+        .await
+        .map_err(std::io::Error::other)
+        .and_then(|r| r)
+        .map_err(|e| {
+            let what = format!("write the VM's memory to the disk: {e}");
+            err(ErrorCode::HostSetup, what)
+        })
 }
 
 /// Below this there is nothing to win.

@@ -273,6 +273,9 @@ impl Store {
     pub fn open(path: &Path) -> Result<Store> {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // Each change is on the disk before the next step: whether a VM's saved memory was used
+        // must be known after a power cut, too.
+        conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let mut s = Store { conn };
@@ -383,6 +386,15 @@ impl Store {
         self.conn.execute(
             "UPDATE pockets SET vm_json = ?2 WHERE id = ?1",
             params![id, vm_json],
+        )?;
+        Ok(())
+    }
+
+    /// Both at once: after a crash they never contradict each other.
+    pub fn set_vm_and_meta(&self, id: &str, vm_json: Option<&str>, meta_json: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE pockets SET vm_json = ?2, meta_json = ?3 WHERE id = ?1",
+            params![id, vm_json, meta_json],
         )?;
         Ok(())
     }

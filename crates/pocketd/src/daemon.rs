@@ -54,6 +54,15 @@ pub async fn answered<T: Send + 'static>(
     })
 }
 
+/// Tests end pocketd in here.
+pub async fn test_hold(var: &str) {
+    let v = std::env::var(var).ok();
+    if let Some(ms) = v.and_then(|v| pocket_proto::rpc::parse_duration_ms(&v)) {
+        tracing::info!("test: waits");
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    }
+}
+
 /// Tests let days pass with this.
 pub fn test_later_ms() -> Option<u64> {
     static LATER: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -1261,7 +1270,40 @@ impl Daemon {
             // The restore hook runs right after the resume below.
             Launch::Pool(_) => ("pool", None, true),
         };
+        let used;
+        let mut rec = rec;
         let (vm, pre) = match launch {
+            Launch::Hibernation(snap) => {
+                let vm = self
+                    .backend
+                    .restore_paused(&snap, &spec)
+                    .await
+                    .map_err(|e| {
+                        err(ErrorCode::Vmm, e.to_string())
+                            .hint(format!("see {}", spec.log_path.display()))
+                    })?;
+                test_hold("POCKETD_TEST_LOADED").await;
+                // On the disk before the VM runs: from then on this memory is older than the files.
+                let goes_on = match self.used_up(rec, Some(&vm)) {
+                    Ok(rec) => {
+                        let resumed = self.backend.resume(&vm).await;
+                        resumed
+                            .map(|()| rec)
+                            .map_err(|e| err(ErrorCode::Vmm, e.to_string()))
+                    }
+                    Err(e) => Err(e),
+                };
+                match goes_on {
+                    Ok(r) => used = r,
+                    Err(e) => {
+                        let _ = self.backend.stop(&vm, StopMode::Kill).await;
+                        return Err(e);
+                    }
+                }
+                rec = &used;
+                test_hold("POCKETD_TEST_WAKING").await;
+                (vm, None)
+            }
             Launch::Pool(p) => {
                 let (vm, guest, rx) = p.into_parts();
                 let mut m = Self::meta(rec);
@@ -1306,19 +1348,32 @@ impl Daemon {
                 (vm, Some((guest, rx)))
             }
             other => {
+                if meta.hibernation.is_some() {
+                    used = self.used_up(rec, None)?;
+                    rec = &used;
+                }
                 let vm = match &other {
                     Launch::Template(t) => self.backend.restore(&t.snapshot(), &spec).await,
-                    Launch::Hibernation(snap) => self.backend.restore(snap, &spec).await,
                     _ => self.backend.create(&spec).await,
                 }
                 .map_err(|e| {
+                    if matches!(e, pocket_vmm::VmmError::Spawn { .. }) && meta.hibernation.is_some()
+                    {
+                        // Nothing ran, so its memory is as good as before.
+                        let _ = self.save_meta(id, &meta);
+                    }
                     err(ErrorCode::Vmm, e.to_string())
                         .hint(format!("see {}", spec.log_path.display()))
                 })?;
                 (vm, None)
             }
         };
-        self.db(|s| s.set_vm(id, Some(&serde_json::to_string(&vm).unwrap())))?;
+        if kind != "hibernation"
+            && let Err(e) = self.db(|s| s.set_vm(id, Some(&serde_json::to_string(&vm).unwrap())))
+        {
+            let _ = self.backend.stop(&vm, StopMode::Kill).await;
+            return Err(e);
+        }
         let live = match self
             .attach_guest(
                 rec,
@@ -1343,12 +1398,26 @@ impl Daemon {
                 return Err(e);
             }
         };
-        if let Ok(Some(r)) = self.db(|s| s.pocket(&rec.info.name)) {
+        if let Ok(r) = self.again(rec) {
             let mut m = Self::meta(&r);
-            m.started_from = Some(kind.into());
-            let _ = self.save_meta(id, &m);
+            if m.started_from.as_deref() != Some(kind) {
+                m.started_from = Some(kind.into());
+                let _ = self.save_meta(id, &m);
+            }
         }
         Ok(live)
+    }
+
+    /// The saved memory of this VM must not be loaded again, whatever happens from now on. `vm`:
+    /// the process that goes on from it. Returns the record as it is then.
+    pub(crate) fn used_up(&self, rec: &PocketRecord, vm: Option<&VmHandle>) -> R<PocketRecord> {
+        let mut rec = self.again(rec)?;
+        let mut meta = Self::meta(&rec);
+        meta.hibernation = None;
+        rec.meta_json = serde_json::to_string(&meta).unwrap();
+        rec.vm_json = vm.map(|vm| serde_json::to_string(vm).unwrap());
+        self.db(|s| s.set_vm_and_meta(&rec.info.id, rec.vm_json.as_deref(), &rec.meta_json))?;
+        Ok(rec)
     }
 
     async fn attach_guest(
@@ -1538,7 +1607,7 @@ impl Daemon {
 
     /// Ends the VM of a pocket this daemon could not connect to, mostly one that an older pocket
     /// started. Two VMs on one disk would destroy it. It saves its files first if it still can.
-    async fn end_leftover(&self, rec: &PocketRecord) -> R<()> {
+    pub(crate) async fn end_leftover(&self, rec: &PocketRecord) -> R<()> {
         let vm = rec.vm_json.as_deref();
         if let Some(vm) = vm.and_then(|j| serde_json::from_str::<VmHandle>(j).ok()) {
             let mut mode = StopMode::Kill;
@@ -1558,7 +1627,10 @@ impl Daemon {
                 .await
                 .map_err(|e| err(ErrorCode::Vmm, format!("end the old VM process: {e}")))?;
         }
-        self.db(|s| s.set_vm(&rec.info.id, None))
+        for pid in crate::strays::vm_in(&self.paths.pocket_runtime(&rec.info.id)) {
+            crate::strays::end_process(pid).await;
+        }
+        self.used_up(rec, None).map(drop)
     }
 
     /// After a daemon restart: re-adopt VMs that still run, mark the rest broken.
@@ -1570,7 +1642,18 @@ impl Daemon {
                 return;
             }
         };
+        let vms = crate::strays::vms();
         for rec in recs {
+            let vm = rec.vm_json.as_deref();
+            let vm = vm.and_then(|j| serde_json::from_str::<VmHandle>(j).ok());
+            let dir = self.paths.pocket_runtime(&rec.info.id);
+            for (pid, _) in vms.iter().filter(|(_, d)| *d == dir) {
+                // The last pocketd ended before it could record it.
+                if vm.as_ref().is_none_or(|vm| vm.pid != *pid as u32) {
+                    tracing::warn!("{}: ended a VM process nobody knew", rec.info.name);
+                    crate::strays::end_process(*pid).await;
+                }
+            }
             let unfinished = rec.info.state == PocketState::Creating
                 && matches!(rec.info.kind, PocketKind::Folder);
             if unfinished || crate::lease::is_over(&rec) {
@@ -1594,6 +1677,21 @@ impl Daemon {
                     );
                     continue;
                 }
+                // It was waking, and may have run since.
+                PocketState::Hibernated
+                    if vm
+                        .as_ref()
+                        .is_some_and(|vm| pocket_vmm::process::alive(vm.pid, vm.start_time)) => {}
+                PocketState::Hibernated if rec.vm_json.is_some() => {
+                    tracing::warn!("{}: ended after it began to wake", rec.info.name);
+                    match self.used_up(&rec, None) {
+                        Ok(_) => {
+                            crate::lifecycle::remove_hibernations(self, &rec.info.id, None);
+                        }
+                        Err(e) => tracing::error!("{}: {}", rec.info.name, e.message),
+                    }
+                    continue;
+                }
                 PocketState::Hibernated | PocketState::Stopped => {
                     let keep = Self::meta(&rec).hibernation.map(|(dir, _)| dir);
                     crate::lifecycle::remove_hibernations(self, &rec.info.id, keep.as_deref());
@@ -1602,11 +1700,7 @@ impl Daemon {
                 PocketState::Broken { .. } => continue,
             }
             let result = async {
-                let vm: VmHandle = rec
-                    .vm_json
-                    .as_deref()
-                    .and_then(|j| serde_json::from_str(j).ok())
-                    .ok_or_else(|| err(ErrorCode::Internal, "no VM recorded"))?;
+                let vm = vm.ok_or_else(|| err(ErrorCode::Internal, "no VM recorded"))?;
                 self.backend
                     .adopt(&vm)
                     .await
@@ -1614,11 +1708,10 @@ impl Daemon {
                 // A paused guest cannot accept the control connection; the idle manager pauses it
                 // again if it stays idle. One that is said to run may be paused, too, if the last
                 // pocketd ended while it saved the VM's memory.
-                let resumed = self.backend.resume(&vm).await;
-                let stood_still = resumed.is_ok();
-                if rec.info.state == PocketState::Paused {
-                    resumed.map_err(|e| err(ErrorCode::Vmm, e.to_string()))?;
-                }
+                self.backend
+                    .resume(&vm)
+                    .await
+                    .map_err(|e| err(ErrorCode::Vmm, e.to_string()))?;
                 let (proxy, hooks) = self.egress(&rec)?;
                 let mut tasks = net::listen(self, &rec, &vm.vsock_uds, proxy.clone())?;
                 self.agent_listener(&rec, &vm.vsock_uds, &mut tasks)?;
@@ -1630,7 +1723,8 @@ impl Daemon {
                     &mut tasks,
                     GuestSetup {
                         configure: false,
-                        restore: stood_still.then_some(Restore::Own),
+                        // It stood still, or is still sealed for a sleep or from one.
+                        restore: Some(Restore::Own),
                         pre: None,
                     },
                 )
@@ -2075,9 +2169,12 @@ impl Daemon {
     }
 
     pub(crate) async fn stop_locked(self: &Arc<Self>, rec: &PocketRecord) -> R<PocketInfo> {
-        if matches!(rec.info.state, PocketState::Broken { .. }) {
+        if matches!(
+            rec.info.state,
+            PocketState::Broken { .. } | PocketState::Hibernated
+        ) {
             self.end_leftover(rec).await?;
-        } else if rec.info.state != PocketState::Hibernated {
+        } else {
             let live = self.running(rec)?;
             self.shutdown_live(&live).await?;
             self.live.lock().unwrap().remove(&rec.info.id);

@@ -31,21 +31,36 @@ fn marked(paths: &Paths) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Processes of the VM whose runtime folder is `dir`.
-fn vm_in(dir: &Path) -> Vec<i32> {
-    let sock = dir.join("api.sock");
-    let runs = |pid: i32| {
-        let args = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+/// Every VM's process, with its runtime folder.
+pub fn vms() -> Vec<(i32, PathBuf)> {
+    let dir = |pid: i32| {
+        let args = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
         let mut args = args
             .split(|b| *b == 0)
             .skip_while(|a| *a != b"--api-socket");
-        args.nth(1)
-            .is_some_and(|a| Path::new(OsStr::from_bytes(a)) == sock)
+        let sock = Path::new(OsStr::from_bytes(args.nth(1)?));
+        (sock.file_name()? == "api.sock").then(|| sock.parent().map(Path::to_path_buf))?
     };
     let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
     all.filter_map(|e| e.file_name().to_str()?.parse().ok())
-        .filter(|pid| runs(*pid))
+        .filter_map(|pid| Some((pid, dir(pid)?)))
         .collect()
+}
+
+/// Processes of the VM whose runtime folder is `dir`.
+pub fn vm_in(dir: &Path) -> Vec<i32> {
+    let all = vms().into_iter();
+    all.filter_map(|(pid, d)| (d == dir).then_some(pid))
+        .collect()
+}
+
+/// Ends a VM's process that no record knows.
+pub async fn end_process(pid: i32) {
+    let pid = pid as u32;
+    if let Some(start) = pocket_vmm::process::start_time(pid) {
+        pocket_vmm::process::kill(pid, start, libc::SIGKILL);
+        let _ = pocket_vmm::process::wait_exit(pid, start).await;
+    }
 }
 
 /// Ends all helper VMs. Only while nothing is being built: before pocketd begins its work, and

@@ -624,3 +624,92 @@ fn only_a_whole_name_deletes_a_vm() {
     assert_eq!(env.ok(&["rm", "-f", &id]), "removed app-1\n");
     assert_eq!(env.json(&["ls"]).as_array().unwrap().len(), 0);
 }
+
+fn kill(pid: i32, signal: i32) {
+    // SAFETY: plain kill(2) on a process of this environment.
+    assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+}
+
+/// VM processes of this environment.
+fn vmms(env: &Env) -> Vec<i32> {
+    let ours = env.root.join("run").display().to_string();
+    let all = std::fs::read_dir("/proc").unwrap().flatten();
+    all.filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+        .filter(|pid| {
+            let args = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            let args = String::from_utf8_lossy(&args).into_owned();
+            let program = args.split('\0').next().unwrap();
+            program.ends_with("cloud-hypervisor") && args.contains(&ours)
+        })
+        .collect()
+}
+
+fn wake_and_kill_pocketd(env: &mut Env, at: &str) {
+    env.ok(&["hibernate", "web"]);
+    env.ok(&["daemon", "stop"]);
+    env.extra.push((at.into(), "20s".into()));
+    env.ok(&["ls"]);
+    let said = env.log().matches("test: waits").count();
+    let mut c = env.cmd("pocket");
+    let mut wakes = c
+        .args(["exec", "web", "--", "true"])
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait("the VM's process", 30, || {
+        env.log().matches("test: waits").count() > said
+    });
+    std::thread::sleep(Duration::from_millis(1500));
+    kill(env.daemon_pid(), libc::SIGKILL);
+    wakes.wait().unwrap();
+    env.extra.retain(|(k, _)| k != at);
+}
+
+/// pocketd is killed while a VM wakes. Whatever the VM wrote since then stays.
+#[test]
+fn memory_a_vm_went_on_from_is_never_used_again() {
+    let Some(mut env) = env("twice", "") else {
+        return;
+    };
+    assert!(new(&env, "web").status.success());
+    let count = "echo kept > /dev/shm/a; (i=0; while :; do i=$((i+1)); echo $i > ~/n.tmp; \
+                 mv ~/n.tmp ~/n; sync; sleep 0.05; done) >/dev/null 2>&1 &";
+    env.ok(&["exec", "web", "--", "sh", "-c", count]);
+    let n = |env: &Env| -> (u64, String) {
+        let o = env.pocket(&["exec", "web", "--", "sh", "-c", "cat ~/n"]);
+        let n = String::from_utf8_lossy(&o.stdout).trim().parse().unwrap();
+        (n, String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+    let memory = ["exec", "web", "--", "cat", "/dev/shm/a"];
+
+    // Loaded, but it did not run yet: the memory is as good as before.
+    wake_and_kill_pocketd(&mut env, "POCKETD_TEST_LOADED");
+    assert_eq!(vmms(&env).len(), 1);
+    assert_eq!(env.ok(&memory), "kept\n");
+    assert_eq!(vmms(&env).len(), 1);
+
+    // It runs, and goes on running.
+    wake_and_kill_pocketd(&mut env, "POCKETD_TEST_WAKING");
+    let vm = vmms(&env);
+    assert_eq!(env.ok(&memory), "kept\n");
+    assert_eq!(vmms(&env), vm);
+
+    // It ran, and ended before the next pocketd.
+    let (before, _) = n(&env);
+    wake_and_kill_pocketd(&mut env, "POCKETD_TEST_WAKING");
+    for pid in vmms(&env) {
+        kill(pid, libc::SIGKILL);
+    }
+    wait("the end of the VM", 10, || vmms(&env).is_empty());
+    let (after, said) = n(&env);
+    assert!(said.contains("started again from its disk"), "{said}");
+    assert!(after > before + 10, "{before}, then {after}");
+
+    for at in ["POCKETD_TEST_LOADED", "POCKETD_TEST_WAKING"] {
+        wake_and_kill_pocketd(&mut env, at);
+        assert_eq!(vmms(&env).len(), 1);
+        env.ok(&["rm", "-f", "web"]);
+        assert_eq!(vmms(&env), [0; 0]);
+        assert!(new(&env, "web").status.success());
+    }
+}

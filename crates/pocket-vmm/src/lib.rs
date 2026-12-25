@@ -186,7 +186,14 @@ pub trait VmmBackend: Send + Sync {
     /// Cold boot.
     fn create<'a>(&'a self, spec: &'a VmSpec) -> BoxFut<'a, VmHandle>;
     fn restore<'a>(&'a self, snap: &'a SnapshotRef, spec: &'a VmSpec) -> BoxFut<'a, VmHandle>;
+    /// As `restore`, but the VM does not run before `resume`.
+    fn restore_paused<'a>(
+        &'a self,
+        snap: &'a SnapshotRef,
+        spec: &'a VmSpec,
+    ) -> BoxFut<'a, VmHandle>;
     fn pause<'a>(&'a self, vm: &'a VmHandle) -> BoxFut<'a, ()>;
+    /// `Ok` once the VM runs, also if it did before.
     fn resume<'a>(&'a self, vm: &'a VmHandle) -> BoxFut<'a, ()>;
     /// The VM must be paused.
     fn snapshot<'a>(&'a self, vm: &'a VmHandle, dest: &'a Path) -> BoxFut<'a, SnapshotRef>;
