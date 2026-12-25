@@ -3,6 +3,7 @@
 
 mod boot;
 mod control;
+mod docker;
 mod exec;
 mod guestsock;
 mod hostport;

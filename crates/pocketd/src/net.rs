@@ -10,7 +10,9 @@ use std::task::{Context, Poll};
 
 use pocket_net::mitm::Mitm;
 use pocket_net::policy::{Policy, Rule};
-use pocket_net::proxy::{Connector, ProxyCtx, Resolver, SystemResolver, TcpConnector};
+use pocket_net::proxy::{
+    Connector, DIRECT, FROM_CONTAINER, ProxyCtx, Resolver, SystemResolver, TcpConnector,
+};
 use pocket_proto::frame::{MAX_FRAME, decode};
 use pocket_proto::guest::{GIT_PORT, GitOpen, HOST_PORT, PROXY_PORT, ProxyOpen};
 use pocket_proto::rpc::{ErrorCode, Event};
@@ -301,8 +303,14 @@ pub fn listen(
                     Some(ProxyOpen::HttpProxy) => pocket_net::proxy::serve(s, ctx).await,
                     // Transparent mode: policed exactly like CONNECT (the guest is hostile
                     // either way; a guest in proxy mode gains nothing by sending these).
-                    Some(ProxyOpen::Direct { host, port, .. }) => {
-                        pocket_net::proxy::serve_direct(s, ctx, &host, port).await
+                    Some(ProxyOpen::Direct {
+                        host,
+                        port,
+                        container,
+                        ..
+                    }) => {
+                        let from = if container { FROM_CONTAINER } else { DIRECT };
+                        pocket_net::proxy::serve_direct(s, ctx, &host, port, from).await
                     }
                     Some(ProxyOpen::Dns { name }) => {
                         let r = pocket_net::proxy::dns_check(&ctx, &name).await;

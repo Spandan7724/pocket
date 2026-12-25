@@ -76,6 +76,10 @@ fn version() -> u32 {
     }
 }
 
+/// Containers may take 5 s to end, then other programs 3 s, and killed ones a few more. Cut off
+/// earlier, the VM's disk would not be written to its end.
+pub const SHUTDOWN_LIMIT: Duration = Duration::from_secs(18);
+
 /// Only in protocol 9 was `Shutdown` number 11.
 fn ask_to_shut_down(mut frame: Vec<u8>, proto_version: u32) -> Vec<u8> {
     // Length (4 bytes), `Request`, its id, the number of the request.
@@ -189,7 +193,7 @@ impl GuestConn {
                 }
             }
         };
-        let most = Duration::from_secs(12);
+        let most = SHUTDOWN_LIMIT;
         tokio::time::timeout(most, ask)
             .await
             .map_err(|_| GuestConnError::Timeout(most))?

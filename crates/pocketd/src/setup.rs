@@ -129,6 +129,7 @@ pub fn info(d: &Daemon) -> R<SetupInfo> {
                 .collect(),
             agents: chosen,
             languages: vec![],
+            docker: false,
             copy_logins: vec![],
             git_name,
             git_email,
@@ -172,6 +173,7 @@ fn check(d: &Daemon, s: &Settings) -> R<()> {
     tools::Choice {
         agents: s.agents.clone(),
         languages: s.languages.clone(),
+        docker: s.docker,
     }
     .check()?;
     for a in &s.logins {

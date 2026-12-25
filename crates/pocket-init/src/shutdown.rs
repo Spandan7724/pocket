@@ -66,7 +66,11 @@ fn wait_gone(deadline: Instant) -> bool {
     }
 }
 
+/// The host waits for longer than all of this can take.
+const FOR_CONTAINERS: Duration = Duration::from_secs(5);
+
 pub fn shutdown(timeout_ms: u32) -> Result<(), String> {
+    crate::docker::stop(FOR_CONTAINERS);
     let _ = sys::kill(-1, libc::SIGTERM);
     if !wait_gone(Instant::now() + Duration::from_millis(timeout_ms as u64)) {
         log!(

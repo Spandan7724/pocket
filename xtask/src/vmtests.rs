@@ -168,6 +168,18 @@ const LARGE: &[(&str, Need)] = &[
         need(750, 1600),
     ),
     ("sdk::commands_and_processes", need(750, 1300)),
+    (
+        "docker::hello_world_and_a_compose_project_with_a_database",
+        need(300, 2600),
+    ),
+    (
+        "docker::containers_have_the_network_rules_of_their_vm",
+        need(300, 4600),
+    ),
+    (
+        "docker::containers_reach_sites_that_pocket_looks_into",
+        need(300, 2600),
+    ),
 ];
 /// Enough for any other test.
 const USUAL: Need = need(750, 750);

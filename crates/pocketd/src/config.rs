@@ -194,6 +194,7 @@ fn nothing_chosen() -> Settings {
     Settings {
         agents: vec![],
         languages: vec![],
+        docker: false,
         logins: vec![],
         copy_logins: vec![],
         git_name: None,
@@ -224,6 +225,7 @@ fn settings_from(doc: &toml_edit::DocumentMut, other: Settings) -> Result<Settin
     Ok(Settings {
         agents: list("tools", "agents", other.agents),
         languages: list("tools", "languages", other.languages),
+        docker: docker_from(doc).unwrap_or(other.docker),
         logins: list("logins", "agents", other.logins),
         copy_logins: list("logins", "copy", other.copy_logins),
         git_name: git_name.or(other.git_name),
@@ -269,6 +271,7 @@ fn write_settings(doc: &mut toml_edit::DocumentMut, s: &Settings) {
     for (table, key, item) in [
         ("tools", "agents", list(&s.agents)),
         ("tools", "languages", list(&s.languages)),
+        ("tools", "docker", value(s.docker)),
         ("logins", "agents", list(&s.logins)),
         ("logins", "copy", list(&s.copy_logins)),
         ("git", "name", text(&s.git_name)),
@@ -384,7 +387,12 @@ fn tools_from(doc: &toml_edit::DocumentMut) -> crate::tools::Choice {
     crate::tools::Choice {
         agents: strings(doc, "tools", "agents"),
         languages: strings(doc, "tools", "languages"),
+        docker: docker_from(doc).unwrap_or(false),
     }
+}
+
+fn docker_from(doc: &toml_edit::DocumentMut) -> Option<bool> {
+    doc.get("tools")?.get("docker")?.as_bool()
 }
 
 impl DaemonConfig {
@@ -459,6 +467,7 @@ mod tests {
         let c = tools_from(&doc("[tools]\nagents = [\"mu\", \"pi@1.2.3\"]\n"));
         assert_eq!(c.agents, ["mu", "pi@1.2.3"]);
         assert!(tools_from(&doc("")).is_empty());
+        assert!(!tools_from(&doc("[tools]\ndocker = true\n")).is_empty());
         assert!(tools_from(&doc("tools = 3")).is_empty());
     }
 
@@ -472,6 +481,7 @@ mod tests {
         let s = Settings {
             agents: vec!["mu".into(), "pi@1.2.3".into()],
             languages: vec!["go".into()],
+            docker: true,
             logins: vec!["mu".into()],
             copy_logins: vec!["pi/amazon-bedrock".into()],
             git_name: Some("Sam \"S\" Doe".into()),

@@ -31,6 +31,7 @@ fn info() -> SetupInfo {
         settings: Settings {
             agents: ["mu", "claude", "pi"].map(String::from).to_vec(),
             languages: vec![],
+            docker: false,
             logins: vec!["mu".into(), "pi".into()],
             copy_logins: vec![],
             git_name: Some("Sam Doe".into()),
@@ -188,6 +189,8 @@ fn every_answer_can_be_changed() {
     press(&mut f, &[KeyCode::Right]);
     go(&mut f, "[ ] Rust");
     press(&mut f, &[SPACE]);
+    go(&mut f, "[ ] Docker");
+    press(&mut f, &[SPACE]);
     go(&mut f, "CPUs");
     press(&mut f, &[KeyCode::Right, KeyCode::Right]);
     go(&mut f, "Memory");
@@ -214,7 +217,7 @@ fn every_answer_can_be_changed() {
         ("bash", &["rust".to_string()][..])
     );
     assert_eq!((s.cpus, s.memory_mib, s.disk_mib), (6, 6 << 10, 60 << 10));
-    assert_eq!(s.model_port, Some(8001));
+    assert_eq!((s.docker, s.model_port), (true, Some(8001)));
 }
 
 #[test]

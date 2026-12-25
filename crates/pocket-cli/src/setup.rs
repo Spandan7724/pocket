@@ -40,6 +40,11 @@ pub struct SettingsArgs {
     /// go, rust, java, ruby, bun, deno. `none` for none.
     #[arg(long, value_delimiter = ',', value_name = "LIST")]
     languages: Option<Vec<String>>,
+    /// Install Docker, with compose, inside VMs.
+    #[arg(long, overrides_with = "no_docker")]
+    docker: bool,
+    #[arg(long)]
+    no_docker: bool,
     /// The most CPUs one VM uses.
     #[arg(long)]
     cpus: Option<u8>,
@@ -88,6 +93,8 @@ impl SettingsArgs {
             || self.shell_settings
             || self.no_shell_settings
             || self.languages.is_some()
+            || self.docker
+            || self.no_docker
             || self.model_port.is_some()
     }
 
@@ -183,6 +190,7 @@ impl SettingsArgs {
         if let Some(l) = &self.languages {
             s.languages = list(l);
         }
+        s.docker = (s.docker || self.docker) && !self.no_docker;
         s.cpus = self.cpus.unwrap_or(s.cpus);
         s.memory_mib = self.memory_mib()?.unwrap_or(s.memory_mib);
         if let Some(d) = &self.disk {
@@ -293,7 +301,8 @@ fn save(c: &mut Client, info: &SetupInfo, a: Answers, build: bool, j: bool) -> R
         }
     }
     let old = &info.settings;
-    let tools = new.agents != old.agents || new.languages != old.languages;
+    let layer = |s: &Settings| (s.agents.clone(), s.languages.clone(), s.docker);
+    let tools = layer(&new) != layer(old);
     if build || tools {
         let r = c.request_with(Request::Prepare, progress_printer(j));
         end_progress();
@@ -386,6 +395,9 @@ pub fn config(c: &mut Client, args: &ConfigArgs, j: bool) -> Result<u8> {
     }
     if old.languages != new.languages {
         only_new.push("languages");
+    }
+    if old.docker != new.docker {
+        only_new.push("Docker setting");
     }
     if old.disk_mib != new.disk_mib {
         only_new.push("disk size");
@@ -490,6 +502,7 @@ fn show(info: &SetupInfo, j: bool) {
             },
         ),
         ("languages", or_none(&s.languages)),
+        ("docker", if s.docker { "on" } else { "off" }.into()),
         (
             "size",
             format!(

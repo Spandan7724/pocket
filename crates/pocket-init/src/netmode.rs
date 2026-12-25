@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read};
-use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::sync::Mutex;
 
@@ -22,6 +22,10 @@ use pocket_proto::guest::{DnsReply, PROXY_PORT, ProxyOpen};
 use crate::{log, netlink, sys};
 
 pub const TRANSPARENT_PORT: u16 = 3129;
+/// Answers DNS queries of containers. Not port 53 on all addresses: that is the user's.
+/// Of the VM itself; whatever is routed for a container keeps the container's.
+const ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);
+const CONTAINER_DNS_PORT: u16 = 3130;
 const TUN: &str = "pocket0";
 
 /// Opens the TUN device and drains it: packets that are not redirected (UDP other than
@@ -66,8 +70,13 @@ pub fn start_transparent() -> io::Result<()> {
         return Ok(());
     }
     tun()?;
-    netlink::configure(TUN, Ipv4Addr::new(10, 77, 0, 2), 24, None)?;
-    netlink::redirect_output(TUN, TRANSPARENT_PORT, 53)?;
+    netlink::configure(TUN, ADDRESS, 24, None)?;
+    let to = netlink::Takers {
+        tcp: TRANSPARENT_PORT,
+        dns: 53,
+        container_dns: CONTAINER_DNS_PORT,
+    };
+    netlink::redirect(TUN, to)?;
     resolv_conf("nameserver 127.0.0.1\noptions ndots:0 attempts:2\n")?;
     let tcp = TcpListener::bind((Ipv4Addr::UNSPECIFIED, TRANSPARENT_PORT))?;
     std::thread::spawn(move || {
@@ -79,8 +88,13 @@ pub fn start_transparent() -> io::Result<()> {
             });
         }
     });
-    let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 53))?;
-    std::thread::spawn(move || dns_loop(udp));
+    for at in [
+        (Ipv4Addr::LOCALHOST, 53),
+        (Ipv4Addr::UNSPECIFIED, CONTAINER_DNS_PORT),
+    ] {
+        let udp = UdpSocket::bind(at)?;
+        std::thread::spawn(move || dns_loop(udp));
+    }
     let _ = STARTED.set(());
     log!("transparent networking: TUN {TUN}, TCP → :{TRANSPARENT_PORT}, DNS → 127.0.0.1:53");
     Ok(())
@@ -158,6 +172,8 @@ fn original_dst(s: &TcpStream) -> io::Result<(Ipv4Addr, u16)> {
 
 fn redirected(c: TcpStream) -> io::Result<()> {
     let (ip, port) = original_dst(&c)?;
+    let own = |from: IpAddr| from.is_loopback() || from == IpAddr::V4(ADDRESS);
+    let container = !own(c.peer_addr()?.ip());
     let host = name_of(ip).unwrap_or_else(|| ip.to_string());
     crate::netshim::forward_with(
         c,
@@ -165,6 +181,7 @@ fn redirected(c: TcpStream) -> io::Result<()> {
             host,
             port,
             sni: None,
+            container,
         },
     )
 }

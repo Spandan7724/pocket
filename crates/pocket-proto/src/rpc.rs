@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::guest::{ExitStatus, SessionInfo};
 
 /// Bump on every incompatible change to the types in this module.
-pub const RPC_VERSION: u32 = 10;
+pub const RPC_VERSION: u32 = 11;
 pub const MAX_RPC_FRAME: usize = 16 << 20;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -935,6 +935,9 @@ pub struct Settings {
     /// `name` or `name@version`.
     pub agents: Vec<String>,
     pub languages: Vec<String>,
+    /// Docker inside VMs (V18).
+    #[serde(default)]
+    pub docker: bool,
     /// Agents whose login on the host VMs may use. The login itself stays outside.
     pub logins: Vec<String>,
     /// `agent/provider`: real logins copied into VMs, each after a yes.

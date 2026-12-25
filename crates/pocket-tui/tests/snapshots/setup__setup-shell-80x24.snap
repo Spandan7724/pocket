@@ -19,7 +19,7 @@ expression: "screen(&f, 80, 24)"
  Languages       [ ] Go
                  [ ] Rust
 
- Size of a VM    CPUs    ‹ 4 ›                         of 32                  ↓
+ Containers      [ ] Docker                            with compose           ↓
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │Copied once, when a VM is made. Nothing is copied back.                       │
 │~/.config/fish/config.fish  left out: OPENAI_API_KEY (line 12)                │

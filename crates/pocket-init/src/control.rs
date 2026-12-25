@@ -179,6 +179,10 @@ fn handle(id: u64, req: HostReq) -> Result<Reply, GuestError> {
             }
             crate::ports::start_watcher(vec![proxy_port, crate::netmode::TRANSPARENT_PORT]);
             crate::guestsock::start();
+            // Files and shells work without it.
+            if let Err(e) = crate::docker::start(user.as_deref()) {
+                log!("docker: {e}");
+            }
             if process::GLOBAL_ENV
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

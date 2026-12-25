@@ -391,6 +391,7 @@ where
         return Some(o);
     }
     if let Some(m) = &ctx.mitm
+        && kind != FROM_CONTAINER
         && m.hooks.intercepts(&host, port)
     {
         return crate::mitm::serve(guest, head, &host, port, ctx, m, o).await;
@@ -627,12 +628,24 @@ where
     Ok(())
 }
 
+/// The kinds of transparent connections, as the log names them.
+pub const DIRECT: &str = "direct";
+pub const FROM_CONTAINER: &str = "container";
+
 /// Transparent mode: a TCP stream the guest redirected to `host:port` (a name its DNS shim
 /// handed out an address for, or an IP literal). It takes exactly the CONNECT path —
 /// policy, resolution and always-denied ranges, SNI check, interception, logging — with
 /// the proxy's HTTP replies swallowed, since the client never spoke to a proxy.
-pub async fn serve_direct<S>(guest: S, ctx: Arc<ProxyCtx>, host: &str, port: u16)
-where
+///
+/// From a container the same rules hold, but nothing is intercepted: it would not trust the
+/// certificate, and is not given logins.
+pub async fn serve_direct<S>(
+    guest: S,
+    ctx: Arc<ProxyCtx>,
+    host: &str,
+    port: u16,
+    from: &'static str,
+) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let host = normalize_host(host);
@@ -648,7 +661,7 @@ where
         rest: vec![],
     };
     let mut g = Quiet::new(guest);
-    if let Some(o) = connect(&mut g, head, &ctx, "direct").await {
+    if let Some(o) = connect(&mut g, head, &ctx, from).await {
         (ctx.log)(o.entry);
     }
 }

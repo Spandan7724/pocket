@@ -38,6 +38,7 @@ enum Row {
     Shell,
     ShellSettings,
     Language(usize),
+    Docker,
     Cpus,
     Memory,
     Disk,
@@ -139,7 +140,7 @@ impl Form {
             r.push(Row::ShellSettings);
         }
         r.extend((0..self.info.languages.len()).map(Row::Language));
-        r.extend([Row::Cpus, Row::Memory, Row::Disk, Row::Port]);
+        r.extend([Row::Docker, Row::Cpus, Row::Memory, Row::Disk, Row::Port]);
         r
     }
 
@@ -253,6 +254,7 @@ impl Form {
             }
             Row::GitHub => self.answers.github ^= true,
             Row::ShellSettings => self.answers.settings.shell_settings ^= true,
+            Row::Docker => self.answers.settings.docker ^= true,
             Row::Language(i) => {
                 let name = self.info.languages[i].name.clone();
                 toggle(&mut self.answers.settings.languages, &name);
@@ -334,6 +336,7 @@ impl Form {
             Row::GitHub | Row::GitName | Row::GitEmail => "Git",
             Row::Shell | Row::ShellSettings => "Shell",
             Row::Language(_) => "Languages",
+            Row::Docker => "Containers",
             Row::Cpus | Row::Memory | Row::Disk => "Size of a VM",
             Row::Port => "Local models",
         }
@@ -416,6 +419,7 @@ impl Form {
                 let l = &self.info.languages[i];
                 (tick(has(&s.languages, &l.name), &l.label), String::new())
             }
+            Row::Docker => (tick(s.docker, "Docker"), "with compose".into()),
             Row::Cpus => (
                 value("CPUs", s.cpus.to_string()),
                 format!("of {}", self.info.host_cpus),
@@ -489,6 +493,11 @@ impl Form {
             Row::Language(_) => one(
                 "For every VM. What a project needs besides that is found when you enter it. \
                  Python and Node are always there.",
+            ),
+            Row::Docker => one(
+                "Docker of its own inside every new VM. It starts when it is first used. \
+                 Containers have the same network rules as the VM, and your Docker here is \
+                 never touched.",
             ),
             Row::Cpus | Row::Memory | Row::Disk => one(
                 "The most one VM can use. It takes only what it needs, so this can be more than \

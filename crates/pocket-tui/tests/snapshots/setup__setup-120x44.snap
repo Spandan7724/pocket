@@ -25,13 +25,13 @@ expression: "screen(&f, 120, 44)"
  Languages       [ ] Go
                  [ ] Rust
 
+ Containers      [ ] Docker                            with compose
+
  Size of a VM    CPUs    ‹ 4 ›                         of 32
                  Memory  ‹ 7 GB ›                      of 30 GB, used as needed
                  Disk    ‹ 50 GB ›                     used as needed
 
  Local models    [ ] Open a port of this machine
-
-
 
 
 

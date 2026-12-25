@@ -91,6 +91,8 @@ fn version_ok(v: &str) -> bool {
         && !v.starts_with('-')
 }
 
+const DOCKER: &str = include_str!("../../../guest/tools/docker.sh");
+
 const NPM: &str = include_str!("../../../guest/tools/npm.sh");
 
 const CLEANUP: &str = "rm -rf ~/.npm ~/.cache ~/.claude/downloads ~/.codex/tmp";
@@ -113,11 +115,12 @@ pub struct Choice {
     pub agents: Vec<String>,
     /// The same, for programming languages.
     pub languages: Vec<String>,
+    pub docker: bool,
 }
 
 impl Choice {
     pub fn is_empty(&self) -> bool {
-        self.agents.is_empty() && self.languages.is_empty()
+        self.agents.is_empty() && self.languages.is_empty() && !self.docker
     }
 
     pub fn check(&self) -> R<()> {
@@ -201,6 +204,9 @@ impl Choice {
         for (l, _, version) in self.languages()? {
             h.update(format!("{l}\0{version}\0{LANGUAGE}\0").as_bytes());
         }
+        if self.docker {
+            h.update(DOCKER.as_bytes());
+        }
         Ok(pocket_image::oci::hex(&h.finalize()))
     }
 }
@@ -279,6 +285,14 @@ pub async fn ensure(
             as_user: true,
         });
     }
+    if choice.docker {
+        steps.push(Step {
+            what: "installing Docker",
+            script: DOCKER,
+            env: vec![],
+            as_user: false,
+        });
+    }
     let names: Vec<&str> = agents.iter().map(|(a, _)| a.name).collect();
     steps.push(Step {
         what: "making the agents available",
@@ -327,6 +341,7 @@ mod tests {
         Choice {
             agents: a.iter().map(|s| s.to_string()).collect(),
             languages: vec![],
+            docker: false,
         }
     }
 
@@ -358,6 +373,11 @@ mod tests {
         let mut go = c.clone();
         go.languages = vec!["go".into()];
         assert_ne!(first, k(&go, "b1", &sam()), "languages");
+        let docker = Choice {
+            docker: true,
+            ..c.clone()
+        };
+        assert_ne!(first, k(&docker, "b1", &sam()), "docker");
     }
 
     #[test]
@@ -374,6 +394,7 @@ mod tests {
             let c = Choice {
                 agents: vec![],
                 languages: vec![bad.replace("mu", "go")],
+                docker: false,
             };
             assert!(c.check().is_err(), "{bad}");
         }

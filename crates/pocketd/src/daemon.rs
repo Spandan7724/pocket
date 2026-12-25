@@ -2027,14 +2027,9 @@ impl Daemon {
         if live.paused.load(Ordering::SeqCst) {
             let _ = self.backend.resume(&live.vm).await;
         }
-        let asked = tokio::time::timeout(
-            Duration::from_secs(8),
-            live.guest.request_id(
-                HostReq::Shutdown { timeout_ms: 3000 },
-                Duration::from_secs(8),
-            ),
-        )
-        .await;
+        let most = crate::guest::SHUTDOWN_LIMIT;
+        let ask = HostReq::Shutdown { timeout_ms: 3000 };
+        let asked = tokio::time::timeout(most, live.guest.request_id(ask, most)).await;
         let mode = if matches!(asked, Ok(Ok(_))) {
             StopMode::Graceful { timeout_ms: 5000 }
         } else {

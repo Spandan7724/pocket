@@ -188,7 +188,7 @@ fn port_is(list: Attrs, port: u16) -> Attrs {
 }
 
 /// Rewrites the destination to this machine, `port`.
-fn redirect(list: Attrs, port: u16) -> Attrs {
+fn send_to(list: Attrs, port: u16) -> Attrs {
     let data = Attrs::default().raw(DATA_VALUE, &port.to_be_bytes());
     let list = expr(
         list,
@@ -198,16 +198,40 @@ fn redirect(list: Attrs, port: u16) -> Attrs {
     expr(list, "redir", Attrs::default().num(1, REG_1))
 }
 
-/// Redirects what leaves through `dev`: every TCP connection to `tcp`, UDP port 53 to `dns`.
+/// Goes on only if the packet, which came in from a container, will leave through `dev`.
+fn routed_to(list: Attrs, dev: &[u8]) -> Attrs {
+    const OIFNAME: u32 = 2;
+    const DADDR: u32 = 2;
+    let look = Attrs::default().num(1, REG_1).num(2, OIFNAME).num(3, DADDR);
+    equals(expr(list, "fib", look), dev)
+}
+
+/// Ports on this machine that take over connections and DNS queries.
+#[derive(Clone, Copy)]
+pub struct Takers {
+    pub tcp: u16,
+    pub dns: u16,
+    /// DNS queries of containers, which do not come from this machine's loopback.
+    pub container_dns: u16,
+}
+
+/// Redirects what leaves through `dev`, from this machine and from containers in it: every TCP
+/// connection and UDP port 53. Containers reach each other, as that does not leave.
 ///
 /// ```text
-/// table ip pocket { chain output { type nat hook output priority -100; policy accept;
+/// table ip pocket {
+///   chain output { type nat hook output priority -100; policy accept;
 ///     oifname DEV meta l4proto tcp redirect to :TCP
-///     oifname DEV udp dport 53 redirect to :DNS } }
+///     oifname DEV udp dport 53 redirect to :DNS }
+///   chain containers { type nat hook prerouting priority -100; policy accept;
+///     fib daddr oifname DEV meta l4proto tcp redirect to :TCP
+///     fib daddr oifname DEV udp dport 53 redirect to :CONTAINER_DNS } }
 /// ```
-fn redirect_batch(dev: &str, tcp: u16, dns: u16) -> Vec<u8> {
+fn redirect_batch(dev: &str, to: Takers) -> Vec<u8> {
     const TABLE: &str = "pocket";
-    const CHAIN: &str = "output";
+    const OUTPUT: &str = "output";
+    const CONTAINERS: &str = "containers";
+    const PRE_ROUTING: u32 = 0;
     const LOCAL_OUT: u32 = 3;
     const DSTNAT: i32 = -100;
     const ACCEPT: u32 = 1;
@@ -220,46 +244,44 @@ fn redirect_batch(dev: &str, tcp: u16, dns: u16) -> Vec<u8> {
     let mut name = dev.as_bytes().to_vec();
     name.resize(libc::IFNAMSIZ, 0);
     let out = || meta_is(Attrs::default(), META_OIFNAME, &name);
+    let routed = || routed_to(Attrs::default(), &name);
     let proto = |l: Attrs, p: libc::c_int| meta_is(l, META_L4PROTO, &[p as u8]);
-    let rule = |seq: u32, exprs: Attrs| {
-        let a = Attrs::default().text(1, TABLE).text(2, CHAIN);
+    let dns = |l: Attrs| port_is(proto(l, libc::IPPROTO_UDP), 53);
+    let rule = |seq: u32, chain: &str, exprs: Attrs| {
+        let a = Attrs::default().text(1, TABLE).text(2, chain);
         op(NEW_RULE, APPEND, seq, a.nest(4, exprs))
     };
-    let hook = Attrs::default().num(1, LOCAL_OUT).num(2, DSTNAT as u32);
-    let chain = Attrs::default()
-        .text(1, TABLE)
-        .text(3, CHAIN)
-        .nest(4, hook)
-        .num(5, ACCEPT)
-        .text(7, "nat");
+    let chain = |seq: u32, name: &str, hook: u32| {
+        let a = Attrs::default()
+            .text(1, TABLE)
+            .text(3, name)
+            .nest(4, Attrs::default().num(1, hook).num(2, DSTNAT as u32))
+            .num(5, ACCEPT)
+            .text(7, "nat");
+        op(NEW_CHAIN, 0, seq, a)
+    };
+    let mark =
+        |kind: libc::c_int, seq: u32| message(kind as u16, 0, seq, &marker, Attrs::default());
     [
-        message(
-            libc::NFNL_MSG_BATCH_BEGIN as u16,
-            0,
-            1,
-            &marker,
-            Attrs::default(),
-        ),
+        mark(libc::NFNL_MSG_BATCH_BEGIN, 1),
         op(NEW_TABLE, 0, 2, Attrs::default().text(1, TABLE)),
-        op(NEW_CHAIN, 0, 3, chain),
-        rule(4, redirect(proto(out(), libc::IPPROTO_TCP), tcp)),
+        chain(3, OUTPUT, LOCAL_OUT),
+        rule(4, OUTPUT, send_to(proto(out(), libc::IPPROTO_TCP), to.tcp)),
+        rule(5, OUTPUT, send_to(dns(out()), to.dns)),
+        chain(6, CONTAINERS, PRE_ROUTING),
         rule(
-            5,
-            redirect(port_is(proto(out(), libc::IPPROTO_UDP), 53), dns),
+            7,
+            CONTAINERS,
+            send_to(proto(routed(), libc::IPPROTO_TCP), to.tcp),
         ),
-        message(
-            libc::NFNL_MSG_BATCH_END as u16,
-            0,
-            6,
-            &marker,
-            Attrs::default(),
-        ),
+        rule(8, CONTAINERS, send_to(dns(routed()), to.container_dns)),
+        mark(libc::NFNL_MSG_BATCH_END, 9),
     ]
     .concat()
 }
 
-pub fn redirect_output(dev: &str, tcp: u16, dns: u16) -> io::Result<()> {
-    talk(libc::NETLINK_NETFILTER, &redirect_batch(dev, tcp, dns), 4)
+pub fn redirect(dev: &str, to: Takers) -> io::Result<()> {
+    talk(libc::NETLINK_NETFILTER, &redirect_batch(dev, to), 7)
 }
 
 #[cfg(test)]
@@ -271,7 +293,14 @@ mod tests {
         let a = Attrs::default().text(1, "abcd").num(2, 7);
         assert_eq!(a.0.len(), 12 + 8);
         assert_eq!(&a.0[..2], &9u16.to_ne_bytes());
-        let batch = redirect_batch("pocket0", 3129, 53);
+        let batch = redirect_batch(
+            "pocket0",
+            Takers {
+                tcp: 3129,
+                dns: 53,
+                container_dns: 3130,
+            },
+        );
         let mut b = &batch[..];
         let mut n = 0;
         while !b.is_empty() {
@@ -280,6 +309,6 @@ mod tests {
             b = &b[len..];
             n += 1;
         }
-        assert_eq!(n, 6);
+        assert_eq!(n, 9);
     }
 }

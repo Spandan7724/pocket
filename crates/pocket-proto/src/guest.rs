@@ -15,7 +15,7 @@ use crate::frame::Validate;
 use crate::{ProtoError, invalid};
 
 /// Bump on every change to the types in this module.
-pub const PROTO_VERSION: u32 = 12;
+pub const PROTO_VERSION: u32 = 13;
 
 pub const CONTROL_PORT: u32 = 1024;
 pub const STREAM_PORT: u32 = 1025;
@@ -472,6 +472,9 @@ pub enum ProxyOpen {
         host: String,
         port: u16,
         sni: Option<String>,
+        /// It comes from a container in the VM, which does not know pocket's certificate. The
+        /// host may believe it: who is left out of the interception gets no login either.
+        container: bool,
     },
     /// Transparent mode: may the guest resolve `name`? The host checks the policy, logs,
     /// resolves, and answers one [`DnsReply`]; the guest hands out a local address.
@@ -857,7 +860,9 @@ impl Validate for ProxyOpen {
     fn validate(&self) -> Result<(), ProtoError> {
         match self {
             ProxyOpen::HttpProxy => Ok(()),
-            ProxyOpen::Direct { host, port, sni } => {
+            ProxyOpen::Direct {
+                host, port, sni, ..
+            } => {
                 check(*port != 0, "port 0")?;
                 check(
                     valid_hostname(host) || host.parse::<std::net::IpAddr>().is_ok(),
@@ -1256,6 +1261,7 @@ mod tests {
             host: "example.com".into(),
             port: 443,
             sni: Some("example.com".into()),
+            container: false,
         });
         roundtrip(GitOpen {
             service: GitService::UploadPack,
@@ -1362,16 +1368,19 @@ mod tests {
                 host: "a b".into(),
                 port: 1,
                 sni: None,
+                container: false,
             },
             ProxyOpen::Direct {
                 host: "a".into(),
                 port: 0,
                 sni: None,
+                container: false,
             },
             ProxyOpen::Direct {
                 host: "a".into(),
                 port: 1,
                 sni: Some("x\0".into()),
+                container: false,
             },
         ] {
             assert!(decode::<ProxyOpen>(&payload(&bad)).is_err(), "{bad:?}");

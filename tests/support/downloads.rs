@@ -27,6 +27,7 @@ const HOSTS: &[&str] = &[
     "dl.google.com",
     "github.com",
     "mise-versions.jdx.dev",
+    "mirror.gcr.io",
 ];
 
 /// Answers that can change, such as "the latest version", are asked again after this long.
@@ -84,6 +85,7 @@ fn fixed(req: &Req) -> bool {
         .iter()
         .any(|e| p.ends_with(e))
         || (req.sni == "static.crates.io" && p.ends_with("/download"))
+        || (req.sni == "mirror.gcr.io" && p.contains("/sha256:"))
         || (req.sni == "downloads.claude.ai"
             && p.split('/')
                 .any(|s| s.contains('.') && s.starts_with(|c: char| c.is_ascii_digit())))
@@ -104,7 +106,8 @@ fn head(out: &mut dyn Write, status: u16, kind: &str, len: u64) -> io::Result<()
 
 fn answer(agent: &ureq::Agent, dir: &Path, req: &Req, out: &mut dyn Write) -> io::Result<()> {
     let url = format!("https://{}{}", req.sni, req.path);
-    let readable = req.method == "GET" || req.method == "HEAD";
+    // Tokens for a registry are short-lived.
+    let readable = (req.method == "GET" || req.method == "HEAD") && !req.path.contains("/token");
     let accept = req.header("accept").unwrap_or_else(|| "*/*".into());
     let key: String = Sha256::digest(format!("{} {url} {accept}", req.method))
         .iter()
