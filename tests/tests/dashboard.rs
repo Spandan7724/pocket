@@ -58,7 +58,7 @@ fn dashboard_previews_attaches_and_acts_without_disturbing_sessions() {
     let other_before = other.text_since(0).len();
 
     let mut c = env.cmd("pocket");
-    c.current_dir(&env.root);
+    c.arg("ui").current_dir(&env.root);
     let mut dash = Pty::spawn(c, 36, 120);
     let screen = dash.wait_screen(
         |s| s.contains("POCKETS") && s.contains(&live) && s.contains("MARK-42"),

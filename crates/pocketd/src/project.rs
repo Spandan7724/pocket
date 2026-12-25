@@ -207,6 +207,39 @@ pub async fn send(d: &Daemon, folder: &Path, is_git: bool, live: &Live) -> R<Vec
         .collect())
 }
 
+/// The folder's files for an image without git: they go in as they are, and nothing comes back.
+pub async fn send_plain(d: &Daemon, folder: &Path, is_git: bool, live: &Live) -> R<Vec<String>> {
+    let lock = folder_lock(d, folder).await;
+    let p = open(d, folder, is_git)?;
+    let tar = PathBuf::from(format!("{}.tar", p.store.dir().join(&live.id).display()));
+    let file = tar.clone();
+    let (left, saved) = tokio::task::spawn_blocking(move || -> R<_> {
+        let _lock = lock;
+        let saved = p.recover().map_err(write_err)?;
+        let (files, left) = p.ours(&Files::new(), &Files::new()).map_err(ws)?;
+        let tree = p.store.write_tree(&files).map_err(ws)?;
+        let out = std::fs::File::create(&file).map_err(ws)?;
+        p.store.archive(&tree, out).map_err(ws)?;
+        Ok((left, saved))
+    })
+    .await
+    .map_err(ws)??;
+    let argv = ["tar", "-x", "-f", "-", "-C", &live.dir];
+    let sent = tokio::time::timeout(TIMEOUT, crate::files::stream_stdin(live, &argv, &tar)).await;
+    let _ = std::fs::remove_file(&tar);
+    let (status, said) =
+        sent.map_err(|_| ws(format!("the VM did not take the files within {TIMEOUT:?}")))??;
+    if status != Some(ExitStatus::Code(0)) {
+        let said = pocket_git::files::printable_text(said.as_bytes());
+        return Err(ws(format!("copying files into the VM failed: {said}"))
+            .hint("the image needs `git` or `tar`; `--no-files` runs without the project"));
+    }
+    Ok(left_out(&left)
+        .into_iter()
+        .chain(set_aside(&saved))
+        .collect())
+}
+
 async fn folder_lock(d: &Daemon, folder: &Path) -> tokio::sync::OwnedMutexGuard<()> {
     d.op_lock(&format!("folder:{}", folder.display()))
         .lock_owned()
@@ -245,7 +278,7 @@ async fn put(live: &Live, kind: &str, from: &str, to: &str, pack: &Path) -> R<()
             ErrorCode::Workspace,
             "this image has no git, which pocket needs to bring a project into the VM",
         )
-        .hint("use an image with git in it, or `--no-repo` for a VM without the project")),
+        .hint("use an image with git in it, or `--no-files` for a VM without the project")),
         _ => Err(ws(format!("copying files into the VM failed: {said}"))),
     }
 }
@@ -442,6 +475,7 @@ fn token(r: &Review, tree: &str, want: ReviewOf, plan: Option<&Plan>) -> String 
         ReviewOf::Apply | ReviewOf::Diff => b"apply",
         ReviewOf::Commits => b"commits",
         ReviewOf::Sync => b"sync",
+        ReviewOf::Discard => b"discard",
     });
     add(tree.as_bytes());
     for (p, e) in &r.ours {
@@ -596,6 +630,10 @@ pub async fn review(d: &Arc<Daemon>, pocket: &str, want: ReviewOf) -> R<FolderRe
         _lock,
     } = l;
     let (p, tree, missing) = fetch(project, &live).await?;
+    let lost = match want {
+        ReviewOf::Discard => own_commits(&live, &rec).await,
+        _ => 0,
+    };
     let id = rec.info.id.clone();
     tokio::task::spawn_blocking(move || {
         let _lock = _lock;
@@ -628,8 +666,14 @@ pub async fn review(d: &Arc<Daemon>, pocket: &str, want: ReviewOf) -> R<FolderRe
         };
         let changes = match want {
             ReviewOf::Sync => p.changes_in_vm(&r),
+            ReviewOf::Discard => p.discarded(&r, &tree).map_err(ws)?.1,
             _ => r.changes(),
         };
+        let mut notes: Vec<String> = set_aside(&saved).into_iter().collect();
+        if lost > 0 {
+            let commits = if lost == 1 { "commit" } else { "commits" };
+            notes.push(format!("{lost} {commits} made in the VM would go, too"));
+        }
         Ok(FolderReview {
             folder: p.folder.clone(),
             token: token(&r, &tree, want, plan.as_ref()),
@@ -650,13 +694,47 @@ pub async fn review(d: &Arc<Daemon>, pocket: &str, want: ReviewOf) -> R<FolderRe
                 .as_ref()
                 .map(|plan| only_committed(&r, plan))
                 .unwrap_or_default(),
-            notes: set_aside(&saved).into_iter().collect(),
+            notes,
             commits: plan.map(|p| p.commits).unwrap_or_default(),
             diff,
         })
     })
     .await
     .map_err(ws)?
+}
+
+/// Commits on the VM's branch that the host does not have.
+async fn own_commits(live: &Live, rec: &PocketRecord) -> u32 {
+    let (Some(base), Some(_)) = (&rec.info.base_ref, &rec.info.branch) else {
+        return 0;
+    };
+    let range = format!("{base}..HEAD");
+    let argv = ["git", "-C", &live.dir, "rev-list", "--count", &range];
+    match guest(live, &argv).await {
+        Ok(o) => String::from_utf8_lossy(&o.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
+/// Puts the VM's branch back to the last commit both sides know. The files stay as they are.
+async fn forget_commits(live: &Live, rec: &PocketRecord) -> R<()> {
+    let (Some(base), Some(branch)) = (&rec.info.base_ref, &rec.info.branch) else {
+        return Ok(());
+    };
+    let script = "cd \"$1\" && { git rebase --quit; git cherry-pick --quit; git revert --quit; } 2>/dev/null; \
+                  git symbolic-ref HEAD \"refs/heads/$2\" && git reset --quiet --mixed \"$3\"";
+    let argv = ["/bin/sh", "-c", script, "sh", &live.dir, branch, base];
+    let o = guest(live, &argv).await?;
+    if o.status != ExitStatus::Code(0) {
+        return Err(ws(format!(
+            "the files are as in your folder again, but the VM's commits are still there: {}",
+            pocket_git::files::printable(o.stderr_text().as_bytes())
+        )));
+    }
+    Ok(())
 }
 
 fn files(n: usize) -> String {
@@ -718,6 +796,20 @@ pub async fn apply(
                 ),
             )
             .hint("run the command again to see the current state"));
+        }
+        if want == ReviewOf::Discard {
+            let (to, changes) = p.discarded(&r, &tree).map_err(ws)?;
+            let pack = PathBuf::from(format!("{}.pack", p.store.dir().join(id).display()));
+            let out = std::fs::File::create(&pack).map_err(ws)?;
+            p.store.pack(&to, Some(&tree), out).map_err(ws)?;
+            return Ok(Done::ToVm {
+                ours: r.ours,
+                from: tree,
+                to,
+                pack,
+                n: changes.len(),
+                p,
+            });
         }
         if picks.len() != r.conflicts().len() {
             return Err(err(
@@ -793,6 +885,13 @@ pub async fn apply(
             tokio::task::spawn_blocking(move || p.agree(&id, &ours).map_err(ws))
                 .await
                 .map_err(ws)??;
+            if want == ReviewOf::Discard {
+                forget_commits(&live, &rec).await?;
+                return Ok(format!(
+                    "{name} has your folder's files again; {} taken back",
+                    files(n)
+                ));
+            }
             Ok(match n {
                 0 => format!("nothing to bring in: {name} already has your edits"),
                 n => format!("brought {} into {name}", files(n)),

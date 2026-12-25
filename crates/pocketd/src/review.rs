@@ -46,7 +46,7 @@ fn repo_of(rec: &PocketRecord) -> R<PathBuf> {
             ErrorCode::BadRequest,
             format!("pocket {} has no repository", rec.info.name),
         )
-        .hint("this pocket was created with --no-repo; copy files out with `pocket exec … cat`")
+        .hint("this VM was made without files; copy files out with `pocket exec … cat`")
     })
 }
 

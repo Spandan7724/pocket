@@ -445,6 +445,14 @@ impl Project {
         Ok((c, changes))
     }
 
+    /// What taking all changes of the VM back would do there: its `tree` becomes the folder's
+    /// files again. What the review held back is a change, too.
+    pub fn discarded(&self, r: &Review, tree: &str) -> Result<(String, Vec<Changed>), GitError> {
+        let now = self.store.list(tree)?.files;
+        let c = self.store.commit(&self.store.write_tree(&r.ours)?, None)?;
+        Ok((c, differences(&now, &r.ours)))
+    }
+
     /// Takes the last apply back and returns the VM it came from and the restored paths.
     /// `None` if there is nothing to undo.
     pub fn undo(&self) -> Result<Option<Undone>, WriteError> {

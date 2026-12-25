@@ -19,7 +19,7 @@ expression: "scenes::text(&buf)"
                                                      No pockets yet
 
                                            Press n to create your first pocket
-                                         or run `pocket new` inside a repository
+                                           or run `pocket` in a project folder
 
 
 

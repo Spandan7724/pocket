@@ -508,6 +508,7 @@ fn handle(st: &mut State, c: Cmd, kick: &Sender<()>) {
                             terminfo: std::env::var("TERM")
                                 .ok()
                                 .and_then(|t| pocket_proto::rpc::find_terminfo(&t)),
+                            at: None,
                         },
                         "opened a shell in",
                     ),

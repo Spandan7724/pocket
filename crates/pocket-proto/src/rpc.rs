@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::guest::{ExitStatus, SessionInfo};
 
 /// Bump on every incompatible change to the types in this module.
-pub const RPC_VERSION: u32 = 9;
+pub const RPC_VERSION: u32 = 10;
 pub const MAX_RPC_FRAME: usize = 16 << 20;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -68,6 +68,11 @@ pub enum PocketKind {
 }
 
 impl PocketKind {
+    /// Gone with the program that asked for it.
+    pub fn is_leased(self) -> bool {
+        matches!(self, PocketKind::Run | PocketKind::Sdk)
+    }
+
     /// Kept after its command ends, and given the user's agent logins (V9).
     pub fn is_kept(self) -> bool {
         matches!(self, PocketKind::Folder | PocketKind::Named)
@@ -160,6 +165,25 @@ pub struct NewPocket {
     /// Secret files of the project its VMs may have, from now on.
     #[serde(default)]
     pub include: Vec<String>,
+    /// Whether it gets the agent logins and stored secrets of `setup`; `None`: if it is kept.
+    #[serde(default)]
+    pub logins: Option<bool>,
+    /// Folder of the host, in the project, where the first session starts.
+    #[serde(default)]
+    pub start_in: Option<PathBuf>,
+}
+
+/// What a terminal in a folder joins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entered {
+    pub pocket: PocketInfo,
+    pub session: String,
+    /// The VM is new.
+    pub created: bool,
+    /// The session was left open earlier.
+    pub back: bool,
+    /// Programs at work in the VM.
+    pub running: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,6 +280,21 @@ pub struct SecretAdd {
 #[allow(clippy::large_enum_variant)]
 pub enum Request {
     NewPocket(NewPocket),
+    /// The VM of the project folder `folder`, awake, with a session for a terminal in `at`. If
+    /// there is none it is made from `new`; without that the answer is `NotFound`.
+    Enter {
+        folder: PathBuf,
+        at: PathBuf,
+        rows: u16,
+        cols: u16,
+        term: Option<String>,
+        terminfo: Option<Vec<u8>>,
+        new: Option<Box<NewPocket>>,
+    },
+    /// Programs at work in a VM and terminals open in it. Wakes nothing.
+    Busy {
+        pocket: String,
+    },
     List,
     /// What `pocket setup` asks about, with an answer filled in for everything.
     Setup,
@@ -285,6 +324,9 @@ pub enum Request {
         argv: Vec<String>,
         env: Vec<(String, String)>,
         cwd: Option<String>,
+        /// Instead of `cwd`: a folder of the host, in the project.
+        #[serde(default)]
+        at: Option<PathBuf>,
         tty: Option<(u16, u16)>,
         root: bool,
     },
@@ -297,6 +339,9 @@ pub enum Request {
         term: Option<String>,
         #[serde(default)]
         terminfo: Option<Vec<u8>>,
+        /// Folder of the host, in the project, to start in.
+        #[serde(default)]
+        at: Option<PathBuf>,
     },
     SessionList {
         pocket: String,
@@ -490,6 +535,11 @@ pub enum Response {
     Setup(Box<SetupInfo>),
     Pocket(PocketInfo),
     Pockets(Vec<PocketInfo>),
+    Entered(Box<Entered>),
+    Busy {
+        programs: Vec<String>,
+        terminals: u32,
+    },
     ExecStarted {
         exec_id: u64,
         vsock_uds: PathBuf,
@@ -786,6 +836,8 @@ pub enum ReviewOf {
     Commits,
     /// The other direction: host edits into the VM.
     Sync,
+    /// The VM's project files become the host's again; its own changes are gone.
+    Discard,
 }
 
 /// Which side of a conflict to keep.
@@ -1182,6 +1234,7 @@ mod tests {
             last_output_unix_ms: out,
             last_bell_unix_ms: bell,
             tail: tail.into(),
+            program: None,
         };
         let now = 100_000;
         let shell = ["/bin/sh", "-c", "exec \"${SHELL:-/bin/sh}\" -l"];
@@ -1228,6 +1281,8 @@ mod tests {
                 req: Request::NewPocket(NewPocket {
                     large: false,
                     include: vec![],
+                    logins: None,
+                    start_in: None,
                     kind: PocketKind::Named,
                     name: Some("a".into()),
                     preset: None,

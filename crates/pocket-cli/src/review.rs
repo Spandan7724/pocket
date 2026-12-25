@@ -64,24 +64,20 @@ pub fn diff(c: &mut Client, pocket: &str, json: bool) -> Result<u8> {
 
 /// `text` comes from the daemon, which made it safe to print.
 pub fn print_diff(text: &str) {
-    let on = color();
     for l in text.lines() {
-        let code = match l.as_bytes().first() {
-            _ if l.starts_with("diff ") || l.starts_with("+++") || l.starts_with("---") => "1",
-            Some(b'+') => "32",
-            Some(b'-') => "31",
-            Some(b'@') => "36",
-            _ => "0",
-        };
-        println!(
-            "{}",
-            if code == "0" {
-                l.into()
-            } else {
-                paint(on, code, l)
-            }
-        );
+        println!("{}", colored(l));
     }
+}
+
+fn colored(l: &str) -> String {
+    let code = match l.as_bytes().first() {
+        _ if l.starts_with("diff ") || l.starts_with("+++") || l.starts_with("---") => "1",
+        Some(b'+') => "32",
+        Some(b'-') => "31",
+        Some(b'@') => "36",
+        _ => return l.into(),
+    };
+    paint(color(), code, l)
 }
 
 /// The lines two sides disagree on: the user's above the VM's.
@@ -226,10 +222,103 @@ fn line() -> Option<String> {
     }
 }
 
-fn ask(question: &str) -> Option<String> {
+pub fn ask(question: &str) -> Option<String> {
     print!("{question} ");
     let _ = std::io::stdout().flush();
     line()
+}
+
+const SHOWN: usize = 15;
+
+/// The VM's changes, for someone who is about to decide about them.
+pub fn overview(r: &FolderReview, pocket: &str) {
+    let n = r.changes.len() + r.conflicts.len();
+    println!("\n{pocket} changed {}:", crate::enter::files(n));
+    let more = r.changes.len().saturating_sub(SHOWN);
+    let mut some = r.clone();
+    some.changes.truncate(SHOWN);
+    list(&some);
+    if more > 0 {
+        println!("  … and {more} more");
+    }
+    notes(r);
+    println!();
+}
+
+/// A diff, a screen at a time if it is longer than one.
+pub fn page(text: &str) {
+    let (rows, _) = term::size();
+    let long = text.lines().count() + 2 > rows as usize;
+    let less = || {
+        std::process::Command::new("less")
+            .args(["-R", "-F", "-X"])
+            .env_remove("LESS")
+            .env("LESSSECURE", "1")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+    };
+    if long && let Ok(mut p) = less() {
+        if let Some(mut i) = p.stdin.take() {
+            for l in text.lines() {
+                // The user may have seen enough.
+                if writeln!(i, "{}", colored(l)).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = p.wait();
+        return;
+    }
+    print_diff(text);
+}
+
+/// Asks about every file both sides changed. `None`: the user does not want to say.
+pub fn questions(r: &FolderReview) -> Result<Option<Vec<Pick>>> {
+    let mut v = vec![];
+    for f in &r.conflicts {
+        println!("{}: {}", f.path, f.why);
+        if let Some(w) = &f.runs {
+            println!("  {}", paint(color(), "1;33", &format!("! {w}")));
+        }
+        if let Some(l) = &f.lines {
+            print_lines(l);
+        }
+        let q = if f.both {
+            "  keep [m]ine, take the [v]m's, or [b]oth with markers? (q quits)"
+        } else {
+            "  keep [m]ine or take the [v]m's? (q quits)"
+        };
+        v.push(loop {
+            match ask(q).as_deref() {
+                Some("m" | "mine") => break Pick::Mine,
+                Some("v" | "vm") => break Pick::Vm,
+                Some("b" | "both") if f.both => break Pick::Both,
+                None | Some("q" | "quit") => return Ok(None),
+                _ => {}
+            }
+        });
+    }
+    Ok(Some(v))
+}
+
+/// Writes what `r` showed. Returns what was done, in words.
+pub fn write(
+    c: &mut Client,
+    pocket: &str,
+    r: &FolderReview,
+    want: ReviewOf,
+    picks: Vec<Pick>,
+) -> Result<String> {
+    let done = c.request(Request::ApplyFiles {
+        pocket: pocket.into(),
+        token: r.token.clone(),
+        want,
+        picks,
+    })?;
+    match done {
+        Response::Text { text, .. } => Ok(text),
+        _ => Err(CliError::new("internal", 70, "unexpected reply")),
+    }
 }
 
 pub fn apply(
@@ -270,33 +359,10 @@ pub fn apply(
     let picks = match pick {
         Some(p) => vec![p; r.conflicts.len()],
         None if r.conflicts.is_empty() => vec![],
-        None if asking => {
-            let mut v = vec![];
-            for f in &r.conflicts {
-                println!("{}: {}", f.path, f.why);
-                if let Some(w) = &f.runs {
-                    println!("  {}", paint(color(), "1;33", &format!("! {w}")));
-                }
-                if let Some(l) = &f.lines {
-                    print_lines(l);
-                }
-                let q = if f.both {
-                    "  keep [m]ine, take the [v]m's, or [b]oth with markers? (q quits)"
-                } else {
-                    "  keep [m]ine or take the [v]m's? (q quits)"
-                };
-                v.push(loop {
-                    match ask(q).as_deref() {
-                        Some("m" | "mine") => break Pick::Mine,
-                        Some("v" | "vm") => break Pick::Vm,
-                        Some("b" | "both") if f.both => break Pick::Both,
-                        None | Some("q" | "quit") => return stop(),
-                        _ => {}
-                    }
-                });
-            }
-            v
-        }
+        None if asking => match questions(&r)? {
+            Some(v) => v,
+            None => return stop(),
+        },
         None => {
             let files: Vec<&str> = r.conflicts.iter().map(|f| f.path.as_str()).collect();
             return Err(CliError::new(
@@ -323,15 +389,7 @@ pub fn apply(
             _ => return stop(),
         }
     }
-    let done = c.request(Request::ApplyFiles {
-        pocket: pocket.into(),
-        token: r.token.clone(),
-        want,
-        picks,
-    })?;
-    let Response::Text { text, .. } = done else {
-        return Err(CliError::new("internal", 70, "unexpected reply"));
-    };
+    let text = write(c, pocket, &r, want, picks)?;
     if json {
         println!("{}", serde_json::json!({ "message": text, "review": r }));
     } else {

@@ -222,11 +222,28 @@ fn form(info: &SetupInfo) -> Result<Option<Answers>> {
 }
 
 /// The first `pocket` on a machine begins with setup. False: cancelled.
-pub fn first_time(c: &mut Client) -> Result<bool> {
-    if ask(c)?.configured {
-        return Ok(true);
+pub fn first_time(c: &mut Client) -> Result<First> {
+    let info = ask(c)?;
+    if info.configured {
+        return Ok(First::Before);
     }
-    Ok(setup(c, &SettingsArgs::default(), false)?.is_some())
+    Ok(match form(&info)? {
+        Some(a) => {
+            save(c, &info, a, true, false)?;
+            First::Done
+        }
+        None => {
+            eprintln!("nothing changed");
+            First::Cancelled
+        }
+    })
+}
+
+pub enum First {
+    /// Setup was done earlier.
+    Before,
+    Done,
+    Cancelled,
 }
 
 /// `None`: cancelled, nothing changed.

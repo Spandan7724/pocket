@@ -312,6 +312,14 @@ fn handle(id: u64, req: HostReq) -> Result<Reply, GuestError> {
         HostReq::HostPort { port } => crate::hostport::set(port)
             .map(|()| Reply::Done)
             .map_err(io_err("host port")),
+        HostReq::Running => {
+            let mut l = session::foreground();
+            l.extend(exec::running());
+            l.sort();
+            l.dedup();
+            l.truncate(pocket_proto::guest::MAX_RUNNING);
+            Ok(Reply::Running(l))
+        }
         HostReq::Shutdown { .. } => unreachable!("handled by the caller"),
     }
 }

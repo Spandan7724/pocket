@@ -628,9 +628,25 @@ fn run(
     }
 }
 
-/// Attaches to `pocket` (`session` `None` = most recent) until detach or exit; returns
-/// the process exit code.
-pub fn attach(client: &mut Client, pocket: &str, mut session: Option<String>) -> Result<u8> {
+/// How a terminal left a session.
+pub struct Left {
+    pub code: u8,
+    /// The session has ended; otherwise it goes on without a terminal.
+    pub exited: bool,
+}
+
+pub fn attach(client: &mut Client, pocket: &str, session: Option<String>) -> Result<u8> {
+    attach_to(client, pocket, session, false).map(|l| l.code)
+}
+
+/// Attaches to `pocket` (`session` `None` = most recent) until detach or exit. `folder`: the
+/// user came by `pocket` in a folder and knows no names.
+pub fn attach_to(
+    client: &mut Client,
+    pocket: &str,
+    mut session: Option<String>,
+    folder: bool,
+) -> Result<Left> {
     if !term::is_tty(0) {
         return Err(CliError::usage("attach needs a terminal on stdin")
             .hint("use `pocket exec` for non-interactive commands"));
@@ -682,6 +698,7 @@ pub fn attach(client: &mut Client, pocket: &str, mut session: Option<String>) ->
                     terminfo: std::env::var("TERM")
                         .ok()
                         .and_then(|t| pocket_proto::rpc::find_terminfo(&t)),
+                    at: crate::vm::cwd().ok(),
                 })?
                 else {
                     return Err(CliError::new(
@@ -694,15 +711,27 @@ pub fn attach(client: &mut Client, pocket: &str, mut session: Option<String>) ->
             }
             End::Detached => {
                 drop(guard);
-                eprintln!(
-                    "[detached from {pocket}:{name} · reattach: pocket attach {pocket}:{name}]"
-                );
-                return Ok(0);
+                if folder {
+                    eprintln!("[left {pocket} running · `pocket` here brings you back]");
+                } else {
+                    eprintln!(
+                        "[detached from {pocket}:{name} · reattach: pocket attach {pocket}:{name}]"
+                    );
+                }
+                return Ok(Left {
+                    code: 0,
+                    exited: false,
+                });
             }
             End::Exited(st) => {
                 drop(guard);
-                eprintln!("[{pocket}:{name} exited with status {}]", st.code());
-                return Ok(st.code().clamp(0, 255) as u8);
+                if !folder {
+                    eprintln!("[{pocket}:{name} exited with status {}]", st.code());
+                }
+                return Ok(Left {
+                    code: st.code().clamp(0, 255) as u8,
+                    exited: true,
+                });
             }
             End::Lost(why) => {
                 drop(guard);

@@ -19,6 +19,7 @@ const CHUNK: usize = 32 * 1024;
 
 struct Entry {
     pid: i32,
+    root: bool,
     stdin: Option<File>,
     outputs: Vec<(File, bool)>, // (fd, is_stderr)
     pty: Option<File>,
@@ -26,6 +27,17 @@ struct Entry {
 }
 
 static EXECS: Mutex<Option<HashMap<u64, Entry>>> = Mutex::new(None);
+/// Commands whose output somebody reads, by exec id.
+static ATTACHED: Mutex<Vec<(u64, i32)>> = Mutex::new(Vec::new());
+
+/// Commands of the user that run now. Those of pocketd itself are root's or `pocket-guest`.
+pub fn running() -> Vec<String> {
+    let l = ATTACHED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    l.into_iter()
+        .map(|(_, pid)| crate::process::program(pid))
+        .filter(|n| n != "pocket-guest")
+        .collect()
+}
 
 pub fn start(
     id: u64,
@@ -50,6 +62,7 @@ pub fn start(
             let (child, status) = spawn(argv, env, cwd, Stdio3::Pty(slave), user)?;
             Entry {
                 pid: child.id() as i32,
+                root: user.is_none(),
                 stdin: None,
                 outputs: vec![(master.try_clone().map_err(io)?, false)],
                 pty: Some(master),
@@ -63,6 +76,7 @@ pub fn start(
             let stdin = File::from(std::os::fd::OwnedFd::from(child.stdin.take().unwrap()));
             Entry {
                 pid: child.id() as i32,
+                root: user.is_none(),
                 stdin: Some(stdin),
                 outputs: vec![(out, false), (err, true)],
                 pty: None,
@@ -100,6 +114,10 @@ pub fn attach_io(id: u64, conn: File) {
     let Ok(out_conn) = conn.try_clone() else {
         return;
     };
+    if !e.root {
+        let mut l = ATTACHED.lock().unwrap_or_else(|e| e.into_inner());
+        l.push((id, e.pid));
+    }
     let outputs = std::mem::take(&mut e.outputs);
     let status = e.status;
     let pump = std::thread::spawn(move || pump_output(outputs, status, out_conn));
@@ -127,8 +145,11 @@ pub fn attach_io(id: u64, conn: File) {
                 }
             }
             ExecIn::CloseStdin => stdin = None,
+            // To the whole group, as a terminal does: the command may be a shell that waits.
             ExecIn::Signal(sig) => {
-                let _ = sys::kill(e.pid, sig);
+                if sys::kill(-e.pid, sig).is_err() {
+                    let _ = sys::kill(e.pid, sig);
+                }
             }
             ExecIn::Resize(size) => {
                 if let Some(p) = &e.pty {
@@ -139,11 +160,21 @@ pub fn attach_io(id: u64, conn: File) {
     }
     drop(stdin);
     let _ = pump.join();
+    ATTACHED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(i, _)| *i != id);
 }
 
+/// Ends with the command. What it left running may hold its output open for ever; from then on
+/// that is read and dropped, so that nothing there breaks on a closed pipe.
 fn pump_output(mut outputs: Vec<(File, bool)>, status: Receiver<ExitStatus>, conn: File) {
     let mut buf = vec![0u8; CHUNK];
+    let mut ended: Option<ExitStatus> = None;
     while !outputs.is_empty() {
+        if ended.is_none() {
+            ended = status.try_recv().ok();
+        }
         let mut fds: Vec<libc::pollfd> = outputs
             .iter()
             .map(|(f, _)| libc::pollfd {
@@ -153,12 +184,20 @@ fn pump_output(mut outputs: Vec<(File, bool)>, status: Receiver<ExitStatus>, con
             })
             .collect();
         // SAFETY: fds points to a live Vec of pollfd.
-        let r = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        // Everything the command wrote before it ended is there without waiting.
+        let wait = if ended.is_some() { 0 } else { 50 };
+        let r = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) };
         if r < 0 {
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
             return;
+        }
+        if r == 0 {
+            if ended.is_some() {
+                break;
+            }
+            continue;
         }
         let mut closed = vec![];
         for (i, p) in fds.iter().enumerate() {
@@ -185,8 +224,14 @@ fn pump_output(mut outputs: Vec<(File, bool)>, status: Receiver<ExitStatus>, con
             outputs.remove(i);
         }
     }
-    if let Ok(st) = status.recv() {
+    if let Some(st) = ended.or_else(|| status.recv().ok()) {
         let _ = send(&mut &conn, &ExecOut::Exited(st));
     }
     sys::shutdown_write(&conn);
+    for (mut f, _) in outputs {
+        std::thread::spawn(move || {
+            let mut junk = [0u8; 4096];
+            while f.read(&mut junk).is_ok_and(|n| n > 0) {}
+        });
+    }
 }

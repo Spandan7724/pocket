@@ -240,9 +240,13 @@ fn a_login_is_copied_only_after_a_yes() {
 fn the_first_pocket_in_a_terminal_asks_and_enter_is_enough() {
     let Some(a) = kvm_or_skip() else { return };
     let env = untouched("first", a.system.parent().unwrap());
+    let dir = env.root.join("first project");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("hello.txt"), "from the host\n").unwrap();
     let run = || {
         let mut c = env.cmd("pocket");
         c.env("TERM", "xterm-256color").env("SHELL", "/bin/bash");
+        c.current_dir(&dir);
         Pty::spawn(c, 40, 110)
     };
     let mut p = run();
@@ -254,10 +258,12 @@ fn the_first_pocket_in_a_terminal_asks_and_enter_is_enough() {
     let mut p = run();
     p.wait_screen(|s| s.contains("pocket setup"), T);
     p.write(b"\r");
-    // Setup installs, then the dashboard opens.
-    p.wait_screen(|s| s.contains("No pockets yet"), T);
-    p.write(b"q");
-    p.wait_exit(T);
+    // Setup installs, then the folder's VM opens.
+    p.wait_screen(|s| s.contains("a VM with a copy of"), T);
+    p.write(b"cat hello.txt; mu --version >/dev/null && printf 'mu is %d\\n' 42\r");
+    p.wait_screen(|s| s.contains("from the host") && s.contains("mu is 42"), T);
+    p.write(b"exit\r");
+    assert!(p.wait_exit(T).success());
     assert!(
         std::fs::read_to_string(env.config())
             .unwrap()

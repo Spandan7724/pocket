@@ -13,8 +13,7 @@ use crate::files::{Files, Kind, Listing, RelPath, parse_ls_tree};
 use crate::merge::{Renames, Text};
 use crate::rules::{self, Secret};
 
-const ATTRIBUTES: &str =
-    "* -text -filter -ident -working-tree-encoding !eol !merge !diff !export-subst\n";
+const ATTRIBUTES: &str = "* -text -filter -ident -working-tree-encoding !eol !merge !diff !export-subst !export-ignore\n";
 /// Secrets are short; a key further into a file than this is not looked for.
 const SECRET_SCAN: u64 = 1 << 20;
 /// Repositories inside a plain folder, inside each other.
@@ -310,6 +309,19 @@ impl Store {
         let o = child.wait_with_output()?;
         if !o.status.success() {
             return Err(failed("pack-objects", &o));
+        }
+        Ok(())
+    }
+
+    /// Writes the files of `tree` to `out` as a tar archive.
+    pub fn archive(&self, tree: &str, out: std::fs::File) -> Result<(), GitError> {
+        let mut c = self.git();
+        c.args(["-c", "tar.umask=0022", "archive", "--format=tar", tree])
+            .stdout(out)
+            .stderr(Stdio::piped());
+        let o = c.spawn()?.wait_with_output()?;
+        if !o.status.success() {
+            return Err(failed("archive", &o));
         }
         Ok(())
     }

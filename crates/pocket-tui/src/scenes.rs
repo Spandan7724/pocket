@@ -62,6 +62,7 @@ fn session(name: &str, argv: &[&str], state: SessionState, attached: u32) -> Ses
             last_output_unix_ms: NOW - 1_000,
             last_bell_unix_ms: 0,
             tail: String::new(),
+            program: None,
         },
         state,
     }

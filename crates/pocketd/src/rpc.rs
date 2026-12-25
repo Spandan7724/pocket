@@ -11,6 +11,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 
 use crate::daemon::{Daemon, err};
+use crate::lease::Lease;
 use crate::{doctor, presets, secrets};
 
 pub async fn serve(d: Arc<Daemon>, l: UnixListener, stop: Arc<tokio::sync::Notify>) {
@@ -96,6 +97,7 @@ async fn connection(
     s: UnixStream,
     stop: Arc<tokio::sync::Notify>,
 ) -> std::io::Result<()> {
+    let lease = Lease::of(&s);
     let (mut r, mut w) = s.into_split();
     let (tx, mut rx) = mpsc::unbounded_channel::<DaemonMsg>();
     let writer = tokio::spawn(async move {
@@ -141,7 +143,7 @@ async fn connection(
         }
         _ => return Ok(()),
     }
-    while let Some(msg) = read_msg(&mut r).await? {
+    while let Ok(Some(msg)) = read_msg(&mut r).await {
         match msg {
             ClientMsg::Hello { .. } | ClientMsg::Cancel { .. } => {}
             ClientMsg::Subscribe { id, topics } => {
@@ -168,6 +170,7 @@ async fn connection(
             }
             ClientMsg::Request { id, req } => {
                 let (d, tx, stop) = (d.clone(), tx.clone(), stop.clone());
+                let lease = lease.clone();
                 tokio::spawn(async move {
                     let ptx = tx.clone();
                     let progress = move |stage: &str| {
@@ -178,7 +181,7 @@ async fn connection(
                         });
                     };
                     let is_stop = matches!(req, Request::DaemonStop);
-                    let result = handle(&d, req, &progress).await;
+                    let result = handle(&d, req, &lease, &progress).await;
                     let _ = tx.send(DaemonMsg::Response { id, result });
                     if is_stop {
                         stop.notify_one();
@@ -187,6 +190,7 @@ async fn connection(
             }
         }
     }
+    lease.end(&d);
     drop(tx);
     writer.abort();
     Ok(())
@@ -224,13 +228,46 @@ fn wakes(req: &Request) -> Option<&str> {
 async fn handle(
     d: &Arc<Daemon>,
     req: Request,
+    lease: &Lease,
     progress: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<Response, RpcError> {
     if let Some(p) = wakes(&req) {
         d.wake(p).await?;
     }
     Ok(match req {
-        Request::NewPocket(n) => Response::Pocket(d.new_pocket(n, progress).await?),
+        Request::NewPocket(n) if n.kind.is_leased() => {
+            let owner = lease.owner();
+            let p = d.new_pocket(n, owner, progress).await?;
+            lease.add(d, &p);
+            Response::Pocket(p)
+        }
+        Request::NewPocket(n) => Response::Pocket(d.new_pocket(n, None, progress).await?),
+        Request::Enter {
+            folder,
+            at,
+            rows,
+            cols,
+            term,
+            terminfo,
+            new,
+        } => {
+            let t = crate::enter::Terminal {
+                at,
+                rows,
+                cols,
+                term,
+                terminfo,
+            };
+            let e = crate::enter::enter(d, &folder, t, new, lease, progress).await?;
+            Response::Entered(Box::new(e))
+        }
+        Request::Busy { pocket } => {
+            let (programs, terminals) = crate::enter::busy(d, &pocket).await?;
+            Response::Busy {
+                programs,
+                terminals,
+            }
+        }
         Request::List => Response::Pockets(d.list()?),
         Request::Setup => Response::Setup(Box::new(crate::setup::info(d)?)),
         Request::SaveSettings(s) => {
@@ -258,6 +295,7 @@ async fn handle(
             argv,
             env,
             cwd,
+            at,
             tty,
             root,
         } => {
@@ -266,7 +304,9 @@ async fn handle(
                     err(ErrorCode::BadRequest, "nothing to run").hint("pass a command after `--`")
                 );
             }
-            let (exec_id, vsock_uds) = d.exec(&pocket, argv, env, cwd, tty, root).await?;
+            let (exec_id, vsock_uds) = d
+                .exec(&pocket, argv, env, cwd, at.as_deref(), tty, root)
+                .await?;
             Response::ExecStarted { exec_id, vsock_uds }
         }
         Request::SessionCreate {
@@ -277,11 +317,15 @@ async fn handle(
             cols,
             term,
             terminfo,
-        } => Response::Session {
-            name: d
-                .session_create(&pocket, name, argv, rows, cols, term, terminfo)
-                .await?,
-        },
+            at,
+        } => {
+            let at = at.as_deref();
+            Response::Session {
+                name: d
+                    .session_create(&pocket, name, argv, rows, cols, term, terminfo, at)
+                    .await?,
+            }
+        }
         Request::SessionList { pocket, peek } => {
             if peek {
                 let rec = d.find(&pocket)?;

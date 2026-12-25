@@ -46,7 +46,18 @@ impl Session {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The program in the foreground, unless it is the one the session began with.
+    fn program(&self) -> Option<String> {
+        if self.state().exited.is_some() {
+            return None;
+        }
+        sys::foreground(self.master.as_raw_fd())
+            .filter(|g| *g != self.pid as i32)
+            .map(crate::process::program)
+    }
+
     fn info(&self) -> SessionInfo {
+        let program = self.program();
         let st = self.state();
         SessionInfo {
             name: self.name.clone(),
@@ -59,6 +70,7 @@ impl Session {
             last_output_unix_ms: st.last_output_unix_ms,
             last_bell_unix_ms: st.last_bell_unix_ms,
             tail: st.tail.text(),
+            program,
         }
     }
 }
@@ -205,6 +217,11 @@ pub fn list() -> Vec<SessionInfo> {
             .then(a.name.cmp(&b.name))
     });
     v
+}
+
+/// The programs in the foreground of all sessions.
+pub fn foreground() -> Vec<String> {
+    list().into_iter().filter_map(|s| s.program).collect()
 }
 
 pub fn kill(name: &str, signal: i32) -> Result<(), GuestError> {

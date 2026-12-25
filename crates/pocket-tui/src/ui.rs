@@ -153,7 +153,7 @@ fn empty_state(f: &mut Frame, app: &App, area: Rect) {
             Span::styled("n", t.key()),
             Span::raw(" to create your first pocket"),
         ]),
-        Line::styled("or run `pocket new` inside a repository", t.dim()),
+        Line::styled("or run `pocket` in a project folder", t.dim()),
     ];
     let h = lines.len() as u16;
     let y = area.y + area.height.saturating_sub(h) / 2;

@@ -6,15 +6,19 @@ mod bench;
 mod client;
 mod dashboard;
 mod diff;
+mod enter;
 mod error;
 mod exec;
+mod help;
 mod notice;
 mod project;
 mod review;
+mod run;
 mod secrets;
 mod setup;
 mod ssh;
 mod term;
+mod vm;
 mod vsock;
 
 use std::io::Write;
@@ -23,7 +27,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use pocket_proto::rpc::{
-    Check, NetEntry, NewPocket, PocketInfo, Request, Response, ReviewOf, Topic, Verdict,
+    Check, NetEntry, NewPocket, PocketInfo, PocketKind, Request, Response, ReviewOf, Topic, Verdict,
 };
 
 use crate::client::Client;
@@ -33,13 +37,15 @@ use crate::error::{CliError, Result};
 #[command(
     name = "pocket",
     version,
-    about = "Disposable microVM sandboxes for coding agents"
+    about = "Work in a VM that has a copy of your folder",
+    disable_help_subcommand = true,
+    override_help = help::SHORT
 )]
 struct Cli {
     /// Machine-readable output.
     #[arg(long, global = true)]
     json: bool,
-    /// Without a command: the dashboard.
+    /// Without a command: this folder's VM.
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -47,106 +53,71 @@ struct Cli {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Cmd {
-    /// Create a pocket (cloning the current repo) and attach to its shell.
+    /// Another VM with its own copy of the current folder.
     New {
         name: Option<String>,
-        #[arg(long)]
-        preset: Option<String>,
-        /// Start from an image of a registry instead, such as debian:stable. Used as it is.
-        #[arg(long, conflicts_with_all = ["preset", "template"])]
-        image: Option<String>,
-        /// Project folder to copy in (default: the repository around the current directory).
-        #[arg(long, conflicts_with = "no_repo")]
-        repo: Option<PathBuf>,
-        /// A secret file of the project (such as .env) its pockets may have, from now on.
-        #[arg(long, conflicts_with = "no_repo")]
-        include: Vec<PathBuf>,
-        /// Copy the project without asking, even if it is very large.
-        #[arg(long, short)]
-        yes: bool,
-        #[arg(long)]
-        no_repo: bool,
-        #[arg(long)]
-        cpus: Option<u8>,
-        /// Guest memory, e.g. 4G or 2048M.
-        #[arg(long)]
-        mem: Option<String>,
-        /// Disk quota (sparse), e.g. 20G.
-        #[arg(long)]
-        disk: Option<String>,
-        /// Network: open (any public address; the default), dev (package registries, forges and
-        /// agents), strict (agents only), offline, or full (a real NIC: NOT filtered, your home
-        /// network is reachable).
-        #[arg(long)]
-        net: Option<String>,
-        /// The default now; kept for old scripts.
-        #[arg(long, hide = true)]
-        transparent: bool,
-        /// Start from a template made with `pocket save P --as NAME`.
-        #[arg(long)]
-        template: Option<String>,
-        /// Extra allowed destinations (host, *.domain, CIDR, optional :port).
-        #[arg(long)]
-        allow: Vec<String>,
-        /// Create without attaching.
+        #[command(flatten)]
+        vm: vm::VmArgs,
+        /// Create it without opening it.
         #[arg(long, short)]
         detach: bool,
-        /// Inject only these secrets (repeatable; default: every stored secret).
-        #[arg(long = "secret")]
-        secrets: Vec<String>,
-        /// Inject no secrets.
+        /// Give it none of your logins and secrets.
         #[arg(long, conflicts_with = "secrets")]
         no_secrets: bool,
-        /// Copy this secret's REAL value into the pocket instead of a placeholder.
-        #[arg(long = "copy-secret")]
-        copy_secrets: Vec<String>,
-        /// Don't copy host agent config (~/.claude, ~/.codex) into the pocket.
+        /// Don't copy your agents' settings in.
         #[arg(long)]
         no_config: bool,
         /// Forward the host's ssh-agent; every signature needs your approval.
         #[arg(long)]
         ssh_agent: bool,
-        /// Environment for every process in the pocket (KEY=VALUE, repeatable).
-        #[arg(long = "env", short = 'e')]
-        envs: Vec<String>,
-        /// Forward GUEST[:HOST] port (repeatable); other ports forward automatically.
-        #[arg(long = "forward", short = 'p')]
-        forwards: Vec<String>,
-        /// Don't forward ports automatically when guest programs listen.
-        #[arg(long)]
-        no_auto_forward: bool,
-        /// Share a host directory into the pocket over virtio-fs: HOST[:GUEST][:ro]
-        /// (default /mnt/NAME). The pocket can change these files.
-        #[arg(long = "share-dir")]
-        share_dirs: Vec<String>,
-        /// Command for the default session instead of a login shell.
+        /// Command for the first session instead of a login shell.
         #[arg(last = true)]
         command: Vec<String>,
     },
-    /// List pockets.
+    /// Run one command in a VM that is deleted afterwards.
+    Run(run::RunArgs),
+    /// The dashboard: all VMs and what runs in them.
+    Ui,
+    /// Show help: the everyday commands, every command (--all), or one of them.
+    Help {
+        #[arg(long)]
+        all: bool,
+        command: Vec<String>,
+    },
+    /// List your VMs.
     Ls,
-    /// Attach to a session: POCKET[:SESSION] (default: the most recent session).
-    Attach { target: String },
-    /// Open a new shell session and attach.
-    Sh { pocket: String },
-    /// Run a command in a pocket; its exit status becomes ours.
+    /// Go back into a VM: VM[:SESSION] (default: this folder's VM, its latest session).
+    Attach {
+        #[arg(default_value = ".")]
+        target: String,
+    },
+    /// Open one more shell in a VM.
+    Sh {
+        #[arg(default_value = ".")]
+        pocket: String,
+    },
+    /// Run a command in a VM that is there already, with its exit status.
     Exec {
+        #[arg(default_value = ".")]
         pocket: String,
         /// Allocate a terminal.
         #[arg(short, long)]
         tty: bool,
-        /// Run as root instead of the pocket user.
+        /// Run as root instead of your user.
         #[arg(long)]
         root: bool,
-        /// Working directory (default /work).
+        /// Working directory (default: the current folder's copy).
         #[arg(long, short = 'w')]
         workdir: Option<String>,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
-    /// List a pocket's sessions.
-    Sessions { pocket: String },
-    /// Start a command as a new named session without attaching (e.g. `-- claude`).
+    /// List the sessions of a VM.
+    Sessions {
+        #[arg(default_value = ".")]
+        pocket: String,
+    },
+    /// Start a command in a session of its own, without opening it.
     RunIn {
         pocket: String,
         #[arg(long)]
@@ -154,28 +125,44 @@ enum Cmd {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
-    /// Kill a session (POCKET:SESSION); an exited session is forgotten.
+    /// End a session (VM:SESSION).
     Kill {
         target: String,
         #[arg(long, default_value_t = libc::SIGHUP)]
         signal: i32,
     },
-    /// Shut a pocket down (disk kept).
-    Stop { pocket: String },
-    /// Boot a stopped pocket (or resume a paused / hibernated one).
-    Start { pocket: String },
-    /// Freeze a pocket's vCPUs (memory stays; resumes in milliseconds).
-    Pause { pocket: String },
-    /// Resume a paused or hibernated pocket.
-    Resume { pocket: String },
-    /// Snapshot a pocket to disk and free its memory; `resume` or any use brings it back.
-    Hibernate { pocket: String },
+    /// Shut a VM down; its disk stays.
+    Stop {
+        #[arg(default_value = ".")]
+        pocket: String,
+    },
+    /// Start or wake a VM.
+    Start {
+        #[arg(default_value = ".")]
+        pocket: String,
+    },
+    /// Freeze a VM; it stays in memory.
+    Pause {
+        #[arg(default_value = ".")]
+        pocket: String,
+    },
+    /// Go on with a frozen or sleeping VM.
+    Resume {
+        #[arg(default_value = ".")]
+        pocket: String,
+    },
+    /// Put a VM to sleep on disk; any use wakes it.
+    Hibernate {
+        #[arg(default_value = ".")]
+        pocket: String,
+    },
     /// List snapshot templates and the warm pool.
     Templates,
     /// List built image versions, their size and what still uses them.
     Images,
-    /// Remove image versions nothing uses (old ones go automatically; this also cleans a
-    /// shared POCKET_PRESET_CACHE) and the snapshot templates built on them.
+    /// Remove images and templates that nothing uses.
+    ///
+    /// Old ones go by themselves; this also cleans a shared POCKET_PRESET_CACHE.
     Gc {
         /// Show what would be removed without removing it.
         #[arg(long)]
@@ -184,24 +171,27 @@ enum Cmd {
         #[arg(long, short)]
         force: bool,
     },
-    /// Copy files between the host and a pocket: `pocket cp ./x P:/work/x`, `pocket cp P:out .`
+    /// Copy files between here and a VM: `pocket cp ./x VM:/tmp/x`, `pocket cp VM:out .`
     Cp { src: String, dst: String },
-    /// Snapshot a configured pocket (memory, disk, setup) as a reusable template.
+    /// Save a VM as a template for new ones.
     Save {
+        #[arg(default_value = ".")]
         pocket: String,
         #[arg(long = "as")]
         name: String,
     },
-    /// OpenSSH ProxyCommand: connects stdin/stdout to the pocket's sshd over vsock.
+    /// OpenSSH ProxyCommand: connects stdin/stdout to the VM's sshd over vsock.
     SshProxy { pocket: String },
-    /// SSH into a pocket (OpenSSH over vsock); `-- CMD` runs a command.
+    /// SSH into a VM; `-- CMD` runs a command.
     Ssh {
+        #[arg(default_value = ".")]
         pocket: String,
         #[arg(last = true)]
         command: Vec<String>,
     },
-    /// Open the pocket in VS Code / Cursor / Zed over SSH.
+    /// Open a VM in VS Code, Cursor or Zed.
     Code {
+        #[arg(default_value = ".")]
         pocket: String,
         /// code, cursor or zed (default: the first one installed).
         #[arg(long)]
@@ -219,7 +209,7 @@ enum Cmd {
         /// Idle VMs for the density measurement (0 = skip).
         #[arg(long, default_value_t = 10)]
         density: u32,
-        /// Guest memory of the measured VMs (default: the `pocket new` default).
+        /// Guest memory of the measured VMs (default: the default of new VMs).
         #[arg(long)]
         mem: Option<String>,
         /// Fail (exit 1) when a p50 is >10% slower than this report from the same host.
@@ -229,7 +219,7 @@ enum Cmd {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Remove pockets with their disks.
+    /// Delete VMs with their disks.
     Rm {
         #[arg(required = true)]
         pockets: Vec<String>,
@@ -237,10 +227,11 @@ enum Cmd {
         #[arg(long, short)]
         force: bool,
     },
-    /// Fetch the pocket's work (hardened, into refs/pocket/NAME/*) and show the diff.
+    /// Show what a VM changed.
     Diff {
+        #[arg(default_value = ".")]
         pocket: String,
-        /// Only what is committed in the pocket.
+        /// Only what is committed in the VM.
         #[arg(long)]
         commits: bool,
         /// With --commits: and what is not.
@@ -250,8 +241,9 @@ enum Cmd {
         #[arg(long, hide = true)]
         stat: bool,
     },
-    /// Bring the pocket's changes into your folder. Asks where you both changed the same thing.
+    /// Bring a VM's changes into your folder. Asks where you both changed the same thing.
     Apply {
+        #[arg(default_value = ".")]
         pocket: String,
         /// Take the last apply back.
         #[arg(long, conflicts_with_all = ["pick", "mode"])]
@@ -259,25 +251,25 @@ enum Cmd {
         /// Where both sides changed the same thing, keep yours.
         #[arg(long, group = "pick")]
         mine: bool,
-        /// … take the pocket's.
+        /// … take the VM's.
         #[arg(long, group = "pick")]
         vm: bool,
         /// … keep both, between conflict markers.
         #[arg(long, group = "pick")]
         both: bool,
-        /// Bring the pocket's commits, too, onto the current branch.
+        /// Bring the VM's commits, too, onto the current branch.
         #[arg(long, conflicts_with = "undo")]
         commits: bool,
         /// Don't ask before writing.
         #[arg(long, short)]
         yes: bool,
-        /// The pocket's commits as one commit.
+        /// The VM's commits as one commit.
         #[arg(long, group = "mode", hide = true)]
         squash: bool,
-        /// The pocket's commits, with a merge commit.
+        /// The VM's commits, with a merge commit.
         #[arg(long, group = "mode", hide = true)]
         merge: bool,
-        /// The pocket's commits, one by one.
+        /// The VM's commits, one by one.
         #[arg(long, group = "mode", hide = true)]
         cherry_pick: bool,
         /// Switch to this branch first.
@@ -288,8 +280,9 @@ enum Cmd {
         #[arg(long, short, hide = true, requires = "mode")]
         message: Option<String>,
     },
-    /// Push the pocket branch from the host and open a pull request.
+    /// Push a VM's branch from here and open a pull request.
     Pr {
+        #[arg(default_value = ".")]
         pocket: String,
         #[arg(long)]
         title: Option<String>,
@@ -297,17 +290,18 @@ enum Cmd {
         body: Option<String>,
         #[arg(long)]
         draft: bool,
-        /// Base branch (default: the branch the pocket started from).
+        /// Base branch (default: the branch the VM started from).
         #[arg(long)]
         base: Option<String>,
     },
-    /// Bring your edits of the folder into the pocket. Asks where you both changed the same thing.
+    /// Bring your edits of the folder into a VM. Asks where you both changed the same thing.
     Sync {
+        #[arg(default_value = ".")]
         pocket: String,
         /// Where both sides changed the same thing, take yours.
         #[arg(long, group = "pick")]
         mine: bool,
-        /// … keep the pocket's.
+        /// … keep the VM's.
         #[arg(long, group = "pick")]
         vm: bool,
         /// … keep both, between conflict markers.
@@ -316,10 +310,10 @@ enum Cmd {
         /// Don't ask before writing.
         #[arg(long, short)]
         yes: bool,
-        /// Instead: merge the commits of the branch the pocket started from.
+        /// Instead: merge the commits of the branch the VM started from.
         #[arg(long, conflicts_with = "pick")]
         commits: bool,
-        /// With --commits: rebase the pocket's branch on them.
+        /// With --commits: rebase the VM's branch on them.
         #[arg(long, requires = "commits")]
         rebase: bool,
     },
@@ -328,13 +322,13 @@ enum Cmd {
     /// Answer a pending request (default: allow once).
     Approve {
         id: u64,
-        /// Allow for the pocket's lifetime (network requests).
+        /// Allow for the VM's lifetime (network requests).
         #[arg(long)]
         pocket: bool,
         #[arg(long)]
         deny: bool,
     },
-    /// Allow destinations for a pocket (host, *.domain, CIDR, optional :port).
+    /// Allow a VM to reach more destinations (host, *.domain, CIDR, optional :port).
     Allow {
         pocket: String,
         #[arg(required = true)]
@@ -346,7 +340,7 @@ enum Cmd {
         #[arg(long)]
         project: bool,
     },
-    /// Deny destinations for a pocket.
+    /// Refuse destinations to a VM.
     Deny {
         pocket: String,
         #[arg(required = true)]
@@ -359,19 +353,21 @@ enum Cmd {
     },
     /// Open a forwarded port in the host browser (default: the only/first one).
     Open { pocket: String, port: Option<u16> },
-    /// Show a pocket's network log.
+    /// Show what a VM connected to.
     Logs {
+        #[arg(default_value = ".")]
         pocket: String,
-        #[arg(long)]
+        #[arg(long, hide = true)]
         net: bool,
+        /// Go on with new entries as they come.
         #[arg(long, short)]
         follow: bool,
         #[arg(short = 'n', default_value_t = 50)]
         lines: u32,
     },
-    /// Build or fetch a preset image (base, claude, codex).
+    /// Build or fetch an image ahead of time.
     Pull { preset: String },
-    /// Store a provider credential host-side: claude, openai or github.
+    /// Store a login outside of all VMs: claude, openai or github.
     Login {
         provider: String,
         /// Secret name (default: the provider).
@@ -395,14 +391,14 @@ enum Cmd {
         #[command(flatten)]
         args: setup::ConfigArgs,
     },
-    /// Manage stored secrets and their destination bindings.
+    /// Manage stored secrets and where they may be sent.
     Secrets {
         #[command(subcommand)]
         cmd: secrets::SecretsCmd,
     },
     /// Check this host and suggest fixes.
     Doctor,
-    /// Write a pocket.toml for the current repository (detects the toolchain).
+    /// Write a pocket.toml for the current project.
     Init {
         /// Overwrite an existing pocket.toml.
         #[arg(long, short)]
@@ -569,7 +565,7 @@ fn include(c: &mut Client, paths: Vec<PathBuf>, remove: bool, j: bool) -> Result
     Ok(0)
 }
 
-/// `.` = the most recent pocket for the current directory's project.
+/// `.` = the VM of the current folder, or else the newest one with a copy of it.
 fn resolve_pocket(c: &mut Client, p: &str) -> Result<String> {
     if p != "." {
         return Ok(p.to_string());
@@ -578,11 +574,11 @@ fn resolve_pocket(c: &mut Client, p: &str) -> Result<String> {
     let root = project_folder(&list)?;
     list.into_iter()
         .filter(|p| p.repo_path.as_deref() == Some(root.as_path()))
-        .max_by_key(|p| p.created_at)
+        .max_by_key(|p| (p.kind == PocketKind::Folder, p.created_at))
         .map(|p| p.name)
         .ok_or_else(|| {
-            CliError::new("not_found", 3, format!("no pocket for {}", root.display()))
-                .hint("create one with `pocket new`")
+            CliError::new("not_found", 3, format!("no VM for {}", root.display()))
+                .hint("`pocket` makes one; `pocket ls` lists those you have")
         })
 }
 
@@ -649,6 +645,8 @@ fn default_new(name: Option<String>, preset: Option<String>, repo: Option<PathBu
         copy_secrets: vec![],
         large: false,
         include: vec![],
+        logins: None,
+        start_in: None,
         sync_config: true,
         ssh_agent: false,
         auto_forward: true,
@@ -677,32 +675,42 @@ fn now_ms() -> u64 {
 
 fn print_pockets(list: &[PocketInfo]) {
     if list.is_empty() {
-        println!("no pockets yet — create one with `pocket new`");
+        println!("no VMs yet — run `pocket` in a project folder");
         return;
     }
-    let w = list
-        .iter()
-        .map(|p| p.preset.len())
-        .max()
-        .unwrap_or(0)
-        .max(8);
+    let folder = |p: &PocketInfo| match &p.repo_path {
+        Some(f) => enter::short(f),
+        None => "-".into(),
+    };
+    let width = |min: usize, f: &dyn Fn(&PocketInfo) -> usize| {
+        list.iter().map(f).max().unwrap_or(0).clamp(min, 48)
+    };
+    let (n, w) = (
+        width(4, &|p| p.name.chars().count()),
+        width(6, &|p| folder(p).chars().count()),
+    );
+    let images = list.iter().any(|p| p.preset != "base");
+    let i = if images {
+        width(5, &|p| p.preset.chars().count()) + 2
+    } else {
+        0
+    };
+    let head = if images { "IMAGE" } else { "" };
     println!(
-        "{:<24} {:<12} {:<w$} {:<28} {:>5} {:>7} {:>8}  CREATED",
-        "NAME", "STATE", "IMAGE", "BRANCH", "CPUS", "MEM", "DISK"
+        "{:<n$}  {:<12}  {:<w$}  {head:<i$}{:>6}  {:>7}  USED",
+        "NAME", "STATE", "FOLDER", "MEM", "DISK"
     );
     for p in list {
         let state = p.state.label();
+        let image = if images { p.preset.as_str() } else { "" };
         println!(
-            "{:<24} {} {:<10} {:<w$} {:<28} {:>5} {:>7} {:>8}  {}",
+            "{:<n$}  {} {state:<10}  {:<w$}  {image:<i$}{:>6}  {:>7}  {}",
             p.name,
             glyph(state),
-            state,
-            p.preset,
-            p.branch.as_deref().unwrap_or("-"),
-            p.vcpus,
-            format!("{}M", p.memory_mib),
+            folder(p),
+            human_bytes((p.memory_mib as u64) << 20),
             human_bytes(p.disk_used_bytes),
-            ago(p.created_at)
+            ago(p.last_active_at)
         );
         if let Some(t) = setup::restart_note(p) {
             println!("    {t}");
@@ -835,12 +843,26 @@ fn confirm(question: &str) -> bool {
 fn run(cli: Cli) -> Result<u8> {
     let j = cli.json;
     let Some(cmd) = cli.cmd else {
-        if term::is_tty(0) && term::is_tty(1) && !setup::first_time(&mut Client::connect()?)? {
-            return Ok(0);
+        if !(0..2).all(term::is_tty) {
+            return Err(
+                CliError::usage("`pocket` opens a VM in a terminal, and this is none")
+                    .hint("`pocket run CMD` runs one command; `pocket help` shows the others"),
+            );
         }
-        return dashboard::run();
+        let mut c = Client::connect()?;
+        match setup::first_time(&mut c)? {
+            setup::First::Cancelled => return Ok(0),
+            // Whoever started here to look at the questions is done.
+            setup::First::Done if vm::around_home(&vm::cwd()?) => {
+                println!("ready — run `pocket` in a project folder");
+                return Ok(0);
+            }
+            _ => return enter::enter(&mut c),
+        }
     };
     match cmd {
+        Cmd::Help { all, command } => help::help(all, &command),
+        Cmd::Ui => dashboard::run(),
         Cmd::Doctor => {
             let checks = match Client::connect() {
                 Ok(mut c) => match c.request(Request::Doctor)? {
@@ -893,7 +915,7 @@ fn run(cli: Cli) -> Result<u8> {
                 println!("{}", serde_json::json!({ "path": path, "detected": found }));
             } else {
                 println!(
-                    "wrote {} ({})\nnext: review it, commit it, then `pocket new`",
+                    "wrote {} ({})\nnext: review it, commit it, then `pocket`",
                     path.display(),
                     if found.is_empty() {
                         "no toolchain detected".into()
@@ -953,213 +975,50 @@ fn run(cli: Cli) -> Result<u8> {
 
 fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
     match cmd {
+        Cmd::Run(args) => run::run(c, args, j),
         Cmd::New {
-            image,
-            yes,
-            include,
             name,
-            preset,
-            repo,
-            no_repo,
-            cpus,
-            mem,
-            disk,
-            net,
-            allow,
+            vm,
             detach,
-            secrets,
             no_secrets,
-            copy_secrets,
             no_config,
             ssh_agent,
-            envs,
-            forwards,
-            no_auto_forward,
-            share_dirs,
             command,
-            transparent,
-            template,
         } => {
-            let mut share = vec![];
-            for d in share_dirs {
-                let mut parts: Vec<&str> = d.split(':').collect();
-                let read_only = parts.last() == Some(&"ro");
-                if read_only {
-                    parts.pop();
-                }
-                let host = PathBuf::from(parts[0]);
-                let guest = parts.get(1).map(|s| s.to_string()).unwrap_or_else(|| {
-                    format!(
-                        "/mnt/{}",
-                        host.file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "share".into())
-                    )
-                });
-                if !read_only && !j {
-                    eprintln!(
-                        "warning: {} is shared writable: code in the pocket can change or delete these files",
-                        host.display()
-                    );
-                }
-                share.push(pocket_proto::rpc::ShareDir {
-                    host,
-                    guest,
-                    read_only,
-                });
+            let here = project_folder(&pockets(c)?)?;
+            let folder = (!vm::around_home(&here)).then_some(here);
+            let mut req = vm.request(PocketKind::Named, folder, j)?;
+            if no_secrets {
+                req.secrets = Some(vec![]);
             }
-            let flag_secrets = no_secrets || !secrets.is_empty();
-            let mut env = vec![];
-            for e in envs {
-                let (k, v) = e
-                    .split_once('=')
-                    .ok_or_else(|| CliError::usage(format!("--env {e:?}: use KEY=VALUE")))?;
-                env.push((k.to_string(), v.to_string()));
-            }
-            let mut forward = vec![];
-            for f in forwards {
-                forward.push(parse_forward(&f)?);
-            }
-            if !copy_secrets.is_empty() {
-                eprintln!(
-                    "warning: --copy-secret puts the real value of {} inside the pocket, where any code can read and send it",
-                    copy_secrets.join(", ")
-                );
-            }
-            // From the folder that --repo names, else from where the user is.
-            let base = match &repo {
-                Some(r) => r.canonicalize().unwrap_or_else(|_| r.clone()),
-                None => {
-                    std::env::current_dir().map_err(|e| CliError::io("current directory", e))?
-                }
-            };
-            let include = absolute(&base, &include)?;
-            let repo = if no_repo {
-                None
-            } else if let Some(r) = repo {
-                Some(
-                    r.canonicalize()
-                        .map_err(|e| CliError::io(&format!("--repo {}", r.display()), e))?,
-                )
-            } else {
-                let cwd =
-                    std::env::current_dir().map_err(|e| CliError::io("current directory", e))?;
-                repo_here(&cwd)
-            };
-            let mut req = NewPocket {
-                large: yes,
-                include,
-                kind: Default::default(),
-                name,
-                preset: image.map(|i| format!("image:{i}")).or(preset),
-                repo,
-                cpus,
-                memory_mib: mem
-                    .as_deref()
-                    .map(parse_size_mib)
-                    .transpose()?
-                    .map(|m| m as u32),
-                disk_mib: disk.as_deref().map(parse_size_mib).transpose()?,
-                net_profile: net.clone(),
-                allow,
-                deny: vec![],
-                command: (!command.is_empty()).then_some(command),
-                term: std::env::var("TERM").ok(),
-                secrets: if no_secrets {
-                    Some(vec![])
-                } else {
-                    (!secrets.is_empty()).then_some(secrets)
-                },
-                copy_secrets,
-                sync_config: !no_config,
-                ssh_agent,
-                auto_forward: !no_auto_forward,
-                forward,
-                env,
-                git_protected: vec![],
-                git_allow_push: vec![],
-                setup: None,
-                share,
-                idle_pause_ms: None,
-                idle_hibernate_ms: None,
-                net_mode: match net.as_deref() {
-                    Some("full") => Some("full".into()),
-                    _ => transparent.then(|| "transparent".into()),
-                },
-                template,
-                terminfo: std::env::var("TERM")
-                    .ok()
-                    .and_then(|t| pocket_proto::rpc::find_terminfo(&t)),
-            };
-            if let Some(repo) = req.repo.clone()
-                && let Some((path, p)) = project::load(&repo)?
-            {
-                project::apply(&p, &repo, &mut req, flag_secrets)?;
-                if !j {
-                    eprintln!("· using {}", path.display());
-                    for n in &p.notes {
-                        eprintln!("  note: {n}");
-                    }
-                }
-            }
-            if [&req.net_mode, &req.net_profile].contains(&&Some("full".to_string())) {
-                if !j {
-                    eprintln!(
-                        "⚠ --net full gives the pocket a real network interface: connections that \
-                         ignore the proxy settings are NOT filtered or logged, and it can reach \
-                         your LAN. Only the host's loopback stays out of reach."
-                    );
-                }
-                // A VM can have written the file.
-                if net.as_deref() != Some("full")
-                    && !confirm("The folder's pocket.toml asks for this. Go on?")
-                {
-                    return Err(CliError::new(
-                        "needs_yes",
-                        2,
-                        "the folder's pocket.toml asks for unfiltered network access",
-                    )
-                    .hint(
-                        "allow it with --net full, or remove `profile = \"full\"` from pocket.toml",
-                    ));
-                }
-            }
+            req.name = name;
+            req.sync_config = !no_config;
+            req.ssh_agent = ssh_agent;
+            req.command = (!command.is_empty()).then_some(command);
+            let secrets = req.secrets.is_some();
+            vm::with_project(&mut req, secrets, j)?;
             let started = std::time::Instant::now();
-            let mut r = c.request_with(Request::NewPocket(req.clone()), progress_printer(j));
-            end_progress();
-            if let Err(e) = &r
-                && e.code == "needs_yes"
-                && !j
-                && confirm(&format!("{}. Go on?", e.message))
-            {
-                req.large = true;
-                r = c.request_with(Request::NewPocket(req), progress_printer(j));
-                end_progress();
-            }
-            let Response::Pocket(p) = r? else {
-                return Err(CliError::new("internal", 70, "unexpected reply"));
-            };
+            let p = vm::create(c, &req, j)?;
             if j {
                 json(&p);
             } else {
+                let of = match &p.repo_path {
+                    Some(f) => format!("with a copy of {}", enter::short(f)),
+                    None => "without files of yours".into(),
+                };
                 eprintln!(
-                    "created {} ({}{}) in {:.1}s",
+                    "created {} {of} in {:.1}s",
                     p.name,
-                    p.preset,
-                    p.branch
-                        .as_deref()
-                        .map(|b| format!(", branch {b}"))
-                        .unwrap_or_default(),
                     started.elapsed().as_secs_f64()
                 );
             }
             if detach || j || !term::is_tty(0) {
                 if !j {
-                    eprintln!("attach with: pocket attach {}", p.name);
+                    eprintln!("open it with: pocket attach {}", p.name);
                 }
                 return Ok(0);
             }
-            attach::attach(c, &p.name, Some("shell".into()))
+            open(c, &p.name, Some("shell".into()))
         }
         Cmd::Ls => {
             let Response::Pockets(list) = c.request(Request::List)? else {
@@ -1175,7 +1034,7 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
         Cmd::Attach { target } => {
             let (p, s) = split_target(&target);
             let p = resolve_pocket(c, &p)?;
-            attach::attach(c, &p, s)
+            open(c, &p, s)
         }
         Cmd::Sh { pocket } => {
             let p = resolve_pocket(c, &pocket)?;
@@ -1190,11 +1049,12 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
                 terminfo: std::env::var("TERM")
                     .ok()
                     .and_then(|t| pocket_proto::rpc::find_terminfo(&t)),
+                at: vm::cwd().ok(),
             })?
             else {
                 return Err(CliError::new("internal", 70, "unexpected reply"));
             };
-            attach::attach(c, &p, Some(name))
+            open(c, &p, Some(name))
         }
         Cmd::Exec {
             pocket,
@@ -1212,6 +1072,7 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
                 pocket: p,
                 argv: command,
                 env,
+                at: workdir.is_none().then(vm::cwd).and_then(|r| r.ok()),
                 cwd: workdir,
                 tty: tty.then(term::size),
                 root,
@@ -1219,7 +1080,7 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
             else {
                 return Err(CliError::new("internal", 70, "unexpected reply"));
             };
-            exec::run(&vsock_uds, exec_id, tty)
+            exec::run(&vsock_uds, exec_id, tty, false)
         }
         Cmd::Sessions { pocket } => {
             let p = resolve_pocket(c, &pocket)?;
@@ -1292,6 +1153,7 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
                 terminfo: std::env::var("TERM")
                     .ok()
                     .and_then(|t| pocket_proto::rpc::find_terminfo(&t)),
+                at: vm::cwd().ok(),
             })?
             else {
                 return Err(CliError::new("internal", 70, "unexpected reply"));
@@ -1491,7 +1353,7 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
                 return Ok(0);
             }
             if list.is_empty() {
-                println!("no templates yet — the first `pocket new` of a preset builds one");
+                println!("no templates yet — the first VM builds one");
             } else {
                 let w = list
                     .iter()
@@ -1539,9 +1401,7 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
                 return Ok(0);
             }
             if list.is_empty() {
-                println!(
-                    "no images built yet — `pocket pull base` or the first `pocket new` builds one"
-                );
+                println!("no images built yet — `pocket pull base` or the first VM builds one");
                 return Ok(0);
             }
             let w = list
@@ -1683,14 +1543,10 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
         }
         Cmd::Logs {
             pocket,
-            net,
             follow,
             lines,
+            ..
         } => {
-            if !net {
-                return Err(CliError::usage("only the network log exists so far")
-                    .hint("use `pocket logs POCKET --net`"));
-            }
             let p = resolve_pocket(c, &pocket)?;
             let Response::NetLog(list) = c.request(Request::NetLog {
                 pocket: p.clone(),
@@ -1702,6 +1558,9 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
             if j && !follow {
                 json(&list);
                 return Ok(0);
+            }
+            if list.is_empty() && !j {
+                eprintln!("{p} has made no connections yet");
             }
             for e in &list {
                 if j {
@@ -2025,8 +1884,17 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
         } => config_pull(c, &pocket, yes, j),
         Cmd::Config { cmd: None, args } => setup::config(c, &args, j),
         Cmd::Setup(args) => setup::setup(c, &args, j).map(|_| 0),
-        Cmd::Doctor | Cmd::Daemon { .. } | Cmd::Init { .. } => unreachable!(),
+        Cmd::Doctor | Cmd::Daemon { .. } | Cmd::Init { .. } | Cmd::Help { .. } | Cmd::Ui => {
+            unreachable!()
+        }
     }
+}
+
+/// Attaches, and asks about the VM's changes when the session has ended.
+fn open(c: &mut Client, pocket: &str, session: Option<String>) -> Result<u8> {
+    let end = attach::attach_to(c, pocket, session, false)?;
+    enter::leave(c, pocket, &end)?;
+    Ok(end.code)
 }
 
 /// `GUEST[:HOST]`.

@@ -429,5 +429,5 @@ fn include_lists_changed_together_lose_nothing() {
     let o = env.pocket(&["new", &id("bare"), "--preset", "test", "--repo", d]);
     let said = String::from_utf8_lossy(&o.stderr);
     assert!(!o.status.success() && said.contains("this image has no git"));
-    assert!(said.contains("--no-repo"), "{said}");
+    assert!(said.contains("--no-files"), "{said}");
 }

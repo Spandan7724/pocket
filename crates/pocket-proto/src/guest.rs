@@ -15,7 +15,7 @@ use crate::frame::Validate;
 use crate::{ProtoError, invalid};
 
 /// Bump on every change to the types in this module.
-pub const PROTO_VERSION: u32 = 10;
+pub const PROTO_VERSION: u32 = 11;
 
 pub const CONTROL_PORT: u32 = 1024;
 pub const STREAM_PORT: u32 = 1025;
@@ -237,6 +237,9 @@ pub enum HostReq {
     HostPort {
         port: Option<u16>,
     },
+    /// Which programs of the user are at work: those in the foreground of a session, and
+    /// commands started from the host.
+    Running,
 }
 
 // ---- control connection, guest → host -------------------------------------------------
@@ -277,7 +280,13 @@ pub enum Reply {
         data: Vec<u8>,
         truncated: bool,
     },
+    /// Names of programs, at most [`MAX_RUNNING`] of at most [`MAX_PROGRAM`] bytes.
+    Running(Vec<String>),
 }
+
+pub const MAX_RUNNING: usize = 64;
+/// A process name in Linux has 15 bytes; characters it cannot show are replaced by longer ones.
+pub const MAX_PROGRAM: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
@@ -294,6 +303,8 @@ pub struct SessionInfo {
     pub last_bell_unix_ms: u64,
     /// Last line of output, escape sequences stripped (≤ [`MAX_TAIL`] bytes): prompt check.
     pub tail: String,
+    /// The program in the foreground, if it is not the one the session began with.
+    pub program: Option<String>,
 }
 
 pub const MAX_TAIL: usize = 256;
@@ -674,9 +685,14 @@ impl Validate for HostMsg {
                 "invalid account",
             ),
             HostReq::HostPort { port } => check(*port != Some(0), "invalid port"),
+            HostReq::Running => Ok(()),
             HostReq::Shutdown { .. } => Ok(()),
         }
     }
+}
+
+fn valid_program(n: &str) -> bool {
+    !n.is_empty() && n.len() <= MAX_PROGRAM && !n.chars().any(char::is_control)
 }
 
 impl Validate for GuestMsg {
@@ -712,11 +728,19 @@ impl Validate for GuestMsg {
                         )?;
                         argv(&s.argv)?;
                         size(&s.size)?;
+                        check(
+                            s.program.as_deref().is_none_or(valid_program),
+                            "invalid program name",
+                        )?;
                         s.exited.as_ref().map_or(Ok(()), status)?;
                     }
                     Ok(())
                 }
                 Reply::File { data, .. } => check(data.len() <= MAX_FILE, "file too large"),
+                Reply::Running(l) => check(
+                    l.len() <= MAX_RUNNING && l.iter().all(|n| valid_program(n)),
+                    "invalid program names",
+                ),
             },
             GuestMsg::Event(e) => e.validate(),
         }
@@ -1037,6 +1061,7 @@ mod tests {
             HostReq::Seal { account: None },
             HostReq::HostPort { port: Some(8000) },
             HostReq::HostPort { port: None },
+            HostReq::Running,
             HostReq::Exec {
                 argv: vec!["sh".into(), "-c".into(), "true".into()],
                 env: env.clone(),
@@ -1122,6 +1147,10 @@ mod tests {
                 result: Ok(Reply::ExecStarted { pid: 42 }),
             },
             GuestMsg::Reply {
+                id: 2,
+                result: Ok(Reply::Running(vec!["claude".into(), "a b".into()])),
+            },
+            GuestMsg::Reply {
                 id: 3,
                 result: Ok(Reply::Sessions(vec![SessionInfo {
                     name: "shell".into(),
@@ -1134,6 +1163,7 @@ mod tests {
                     last_output_unix_ms: 2,
                     last_bell_unix_ms: 1,
                     tail: "$ ".into(),
+                    program: Some("vim".into()),
                 }])),
             },
             GuestMsg::Reply {

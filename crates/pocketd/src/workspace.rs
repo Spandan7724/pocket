@@ -46,7 +46,7 @@ async fn run(live: &Live, argv: &[&str], stdin: Option<Vec<u8>>, what: &str) -> 
         if out.status == pocket_proto::guest::ExitStatus::Code(127)
             || out.stderr_text().contains("not found")
         {
-            e = e.hint("the pocket image has no git; use a preset with git (`--preset base`) or `--no-repo`");
+            e = e.hint("the pocket image has no git; use an image with git, or `--no-files`");
         }
         return Err(e);
     }
@@ -87,7 +87,7 @@ fn protected_by(p: &Path, homes: &[PathBuf]) -> Option<&'static str> {
 pub fn resolve(p: &Path) -> R<Folder> {
     let fail = |e: std::io::Error| {
         err(ErrorCode::Workspace, format!("{}: {e}", p.display()))
-            .hint("give an existing folder with --repo, or use --no-repo")
+            .hint("give an existing folder with --folder, or use --no-files")
     };
     let path = p.canonicalize().map_err(fail)?;
     if !path.is_dir() {
@@ -101,7 +101,7 @@ pub fn resolve(p: &Path) -> R<Folder> {
                 path.display()
             ),
         )
-        .hint("run it in a project's folder, or use --no-repo for a VM without files"));
+        .hint("run it in a project's folder; `--no-files` makes a VM without one"));
     }
     // Inside a repository that covers the whole home, such as one for dotfiles, the folder
     // itself is the project.
@@ -118,7 +118,7 @@ pub fn resolve(p: &Path) -> R<Folder> {
                     ErrorCode::Workspace,
                     format!("git cannot use the repository in {}: {e}", at.display()),
                 )
-                .hint("see what `git status` says there, or use --no-repo"));
+                .hint("see what `git status` says there, or use --no-files"));
             }
         },
     };
@@ -148,6 +148,20 @@ const NO_LFS: [&str; 6] = [
     "-c",
     "filter.lfs.required=false",
 ];
+
+pub async fn has_git(live: &Live) -> R<bool> {
+    let look = live.guest.exec(
+        ExecReq {
+            argv: &["/bin/sh", "-c", "command -v git"],
+            env: vec![],
+            cwd: "/",
+            user: live.user.as_deref(),
+            stdin: None,
+        },
+        4096,
+    );
+    look.await.map(|o| o.ok()).map_err(crate::daemon::guest_err)
+}
 
 /// Returns the branch created in the guest.
 pub async fn clone_in(live: &Live, info: &RepoInfo) -> R<String> {

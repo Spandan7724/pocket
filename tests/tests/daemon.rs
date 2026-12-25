@@ -412,7 +412,7 @@ fn errors_say_what_happened_and_how_to_fix_it() {
             &["new", "x", "--repo", "/", "--preset", "test"],
             2,
             "/ is the whole system",
-            "--no-repo",
+            "--no-files",
         ),
         (&["kill", "x"], 2, "name the session", ""),
         (

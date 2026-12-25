@@ -214,6 +214,13 @@ pub fn set_winsize(fd: RawFd, size: PtySize) -> io::Result<()> {
     cvt(unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &ws) }).map(drop)
 }
 
+/// The process group in the foreground of the terminal behind this pty master.
+pub fn foreground(master: RawFd) -> Option<i32> {
+    // SAFETY: the ioctl writes one pid_t.
+    let g = unsafe { libc::tcgetpgrp(master) };
+    (g > 0).then_some(g)
+}
+
 /// Returns (master, slave); both close-on-exec.
 pub fn openpty(size: PtySize) -> io::Result<(File, File)> {
     // SAFETY: standard posix_openpt sequence; every fd ends up owned by a File.

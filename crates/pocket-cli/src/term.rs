@@ -89,7 +89,8 @@ impl RawGuard {
         let mut raw = t;
         unsafe {
             libc::cfmakeraw(&mut raw);
-            if libc::tcsetattr(0, libc::TCSAFLUSH, &raw) != 0 {
+            // Not FLUSH: what was typed while the VM opened belongs to its shell.
+            if libc::tcsetattr(0, libc::TCSANOW, &raw) != 0 {
                 let e = std::io::Error::last_os_error();
                 HAVE_SAVED.store(false, Ordering::SeqCst);
                 return Err(e);

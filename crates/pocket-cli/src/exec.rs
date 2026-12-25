@@ -13,7 +13,8 @@ use crate::error::{CliError, Result};
 use crate::term::{self, RawGuard};
 use crate::vsock;
 
-pub fn run(uds: &Path, exec_id: u64, tty: bool) -> Result<u8> {
+/// `own`: the VM is there for this command only, so it ends when the terminal closes.
+pub fn run(uds: &Path, exec_id: u64, tty: bool, own: bool) -> Result<u8> {
     let stream = vsock::open(uds, &StreamOpen::ExecIo { exec_id })?;
     let w = Arc::new(Mutex::new(
         stream.try_clone().map_err(|e| CliError::io("exec", e))?,
@@ -56,6 +57,9 @@ pub fn run(uds: &Path, exec_id: u64, tty: bool) -> Result<u8> {
             if send(&mut *w2.lock().unwrap(), &msg).is_err() {
                 return;
             }
+            if own && sig == libc::SIGHUP {
+                std::process::exit(128 + libc::SIGHUP);
+            }
         }
     });
     let forward_stdin = tty || !term::is_tty(0);
@@ -83,11 +87,16 @@ pub fn run(uds: &Path, exec_id: u64, tty: bool) -> Result<u8> {
     } else {
         let _ = send(&mut *w.lock().unwrap(), &ExecIn::CloseStdin);
     }
+    let mut alt = term::AltTracker::default();
     let mut r: UnixStream = stream;
-    let (mut out, mut err) = (std::io::stdout().lock(), std::io::stderr().lock());
+    // Standard error is not locked: port notices go there meanwhile.
+    let (mut out, mut err) = (std::io::stdout().lock(), std::io::stderr());
     loop {
         match recv::<_, ExecOut>(&mut r) {
             Ok(Some(ExecOut::Stdout(d))) => {
+                if tty {
+                    alt.feed(&d);
+                }
                 let _ = out.write_all(&d);
                 let _ = out.flush();
             }

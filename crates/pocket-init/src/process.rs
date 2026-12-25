@@ -23,6 +23,22 @@ pub enum Stdio3 {
     Pty(File),
 }
 
+/// The name of a process, as `ps` shows it.
+pub fn program(pid: i32) -> String {
+    use pocket_proto::guest::MAX_PROGRAM;
+    let raw = std::fs::read(format!("/proc/{pid}/comm")).unwrap_or_default();
+    let name: String = String::from_utf8_lossy(&raw)
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    if name.is_empty() || name.len() > MAX_PROGRAM {
+        "a program".into()
+    } else {
+        name
+    }
+}
+
 pub fn spawn(
     argv: &[String],
     env: &[(String, String)],

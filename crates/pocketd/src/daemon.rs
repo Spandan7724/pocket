@@ -9,7 +9,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pocket_net::policy::DEFAULT_PROFILE;
 use pocket_proto::guest::{GuestEvent, HostReq, PtySize, RNG_SEED_LEN, Reply, SessionInfo};
-use pocket_proto::rpc::{ErrorCode, Event, NewPocket, PocketInfo, PocketState, RpcError};
+use pocket_proto::rpc::{
+    ErrorCode, Event, NewPocket, PocketInfo, PocketKind, PocketState, RpcError,
+};
 use pocket_store::{PocketRecord, Store};
 use pocket_vmm::{CgroupSpec, StopMode, VmHandle, VmSpec, VmmBackend};
 use tokio::sync::broadcast;
@@ -138,6 +140,8 @@ pub struct Daemon {
     pub logins: Arc<crate::logins::Logins>,
     pub approvals: Mutex<Vec<crate::host::Pending>>,
     approval_seq: AtomicU64,
+    /// Sessions (VM id, name) given to a terminal, for as long as its connection lasts.
+    pub handed: Mutex<Vec<(String, String)>>,
     ca: Mutex<Option<Arc<pocket_net::ca::Ca>>>,
     tls: std::sync::OnceLock<Arc<rustls::ClientConfig>>,
 }
@@ -227,6 +231,12 @@ pub struct Meta {
     /// The repository inside has no copy of the host's identity (any more).
     #[serde(default)]
     pub repo_identity: bool,
+    /// The process a throw-away VM belongs to; it goes when that ends.
+    #[serde(default)]
+    pub owner: Option<crate::lease::Process>,
+    /// What a first session runs instead of a shell.
+    #[serde(default)]
+    pub command: Option<Vec<String>>,
 }
 
 pub type EventRx = tokio::sync::mpsc::UnboundedReceiver<GuestEvent>;
@@ -330,6 +340,7 @@ impl Daemon {
             logins: Arc::new(crate::logins::Logins::new()),
             approvals: Mutex::new(vec![]),
             approval_seq: AtomicU64::new(1),
+            handed: Mutex::new(vec![]),
             ca: Mutex::new(None),
             tls: std::sync::OnceLock::new(),
             activity: Mutex::new(HashMap::new()),
@@ -556,8 +567,19 @@ impl Daemon {
             }
             return Ok(n.clone());
         }
+        if req.kind.is_leased() {
+            loop {
+                let n = format!("{}-{}", req.kind.label(), hex(&random_bytes(3)));
+                if !taken(&n)? {
+                    return Ok(n);
+                }
+            }
+        }
         if let Some(repo) = repo {
             let base = sanitize(&repo.file_name().unwrap_or_default().to_string_lossy());
+            if req.kind == PocketKind::Folder && !taken(&base)? {
+                return Ok(base);
+            }
             for i in 1.. {
                 let n = format!("{base}-{i}");
                 if !taken(&n)? {
@@ -581,6 +603,7 @@ impl Daemon {
     pub async fn new_pocket(
         self: &Arc<Self>,
         req: NewPocket,
+        owner: Option<crate::lease::Process>,
         progress: &(dyn Fn(&str) + Send + Sync),
     ) -> R<PocketInfo> {
         let folder = match &req.repo {
@@ -752,7 +775,9 @@ impl Daemon {
                 project_path: project_path.clone(),
                 allow: req.allow.clone(),
                 secrets: injected,
-                agent_logins: req.secrets.is_none() && req.kind.is_kept(),
+                agent_logins: req
+                    .logins
+                    .unwrap_or(req.secrets.is_none() && req.kind.is_kept()),
                 sync_config: req.sync_config,
                 ssh_agent: req.ssh_agent,
                 auto_forward: req.auto_forward,
@@ -775,6 +800,11 @@ impl Daemon {
                     .and_then(|r| r.origin.as_deref())
                     .and_then(pocket_git::github_repo)
                     .map(|(h, _, _)| h),
+                owner,
+                command: req
+                    .command
+                    .clone()
+                    .filter(|_| req.kind == PocketKind::Folder),
                 ..Default::default()
             })
             .unwrap(),
@@ -895,7 +925,15 @@ impl Daemon {
                 )
                 .await?;
             }
-            if let Some(info) = &repo {
+            // A throw-away VM needs the files only, so any image will do.
+            let bare = req.kind == PocketKind::Run
+                && folder.is_some()
+                && preset.starts_with(presets::REGISTRY)
+                && !workspace::has_git(&live).await?;
+            if bare && repo.is_some() {
+                progress("note: this image has no git: the files come without their history");
+            }
+            if let Some(info) = repo.as_ref().filter(|_| !bare) {
                 let branch = if from_template {
                     progress("updating the template's repository");
                     workspace::refresh(&live, info).await?
@@ -907,8 +945,12 @@ impl Daemon {
             }
             if let Some(f) = &folder {
                 progress("copying the project");
-                let notes = crate::project::send(self, &f.path, f.git.is_some(), &live).await?;
-                if repo.as_ref().is_some_and(|r| r.head.is_some()) {
+                let notes = if bare {
+                    crate::project::send_plain(self, &f.path, f.git.is_some(), &live).await?
+                } else {
+                    crate::project::send(self, &f.path, f.git.is_some(), &live).await?
+                };
+                if !bare && repo.as_ref().is_some_and(|r| r.head.is_some()) {
                     workspace::refresh_index(&live).await?;
                 }
                 for n in notes {
@@ -932,6 +974,9 @@ impl Daemon {
                     self.build_template(&live, tpl, key, snapshot).await?;
                 }
             }
+            if req.kind.is_leased() {
+                return Ok(());
+            }
             progress("starting session");
             self.create_session_with(
                 &live,
@@ -941,6 +986,7 @@ impl Daemon {
                 80,
                 req.term.clone(),
                 req.terminfo.clone(),
+                req.start_in.as_deref(),
             )
             .await?;
             Ok::<_, RpcError>(())
@@ -962,6 +1008,19 @@ impl Daemon {
                 if let Some(l) = removed {
                     l.stopping.store(true, Ordering::SeqCst);
                     let _ = self.backend.stop(&l.vm, StopMode::Kill).await;
+                }
+                // The next `pocket` in the folder, or `run`, makes a new one.
+                if req.kind != PocketKind::Named {
+                    let log = self.paths.pocket_dir(&id).join("vmm.log");
+                    if let Ok(text) = std::fs::read_to_string(&log) {
+                        let from = text.len().saturating_sub(4000);
+                        let end = text.get(from..).unwrap_or_default();
+                        tracing::warn!("{name}: the end of its VM's log:\n{end}");
+                    }
+                    if let Err(e) = self.remove_locked(&self.find(&name)?).await {
+                        tracing::warn!("{name}: remove what is left of it: {}", e.message);
+                    }
+                    return Err(e);
                 }
                 self.set_state(
                     &rec,
@@ -1373,6 +1432,14 @@ impl Daemon {
             }
         };
         for rec in recs {
+            let unfinished = rec.info.state == PocketState::Creating
+                && matches!(rec.info.kind, PocketKind::Folder);
+            if unfinished || crate::lease::is_over(&rec) {
+                if let Err(e) = self.remove(&rec.info.name).await {
+                    tracing::warn!("{}: remove: {}", rec.info.name, e.message);
+                }
+                continue;
+            }
             match rec.info.state {
                 PocketState::Running | PocketState::Paused => {}
                 // Its process was still there when an earlier try failed.
@@ -1429,6 +1496,7 @@ impl Daemon {
                     if rec.info.state != PocketState::Running {
                         let _ = self.set_state(&rec, PocketState::Running);
                     }
+                    crate::lease::watch(self, &rec);
                     tracing::info!("{}: re-adopted running VM", rec.info.name)
                 }
                 Err(e) => {
@@ -1520,7 +1588,9 @@ impl Daemon {
     fn select_secrets(&self, req: &NewPocket) -> R<Vec<InjectedSecret>> {
         let all = self.db(|s| s.secrets())?;
         let names: Vec<String> = match &req.secrets {
-            None if req.kind.is_kept() => all.iter().map(|r| r.name.clone()).collect(),
+            None if req.logins.unwrap_or(req.kind.is_kept()) => {
+                all.iter().map(|r| r.name.clone()).collect()
+            }
             None => vec![],
             Some(v) => v.clone(),
         };
@@ -1656,6 +1726,11 @@ impl Daemon {
     }
 
     pub async fn start(self: &Arc<Self>, name: &str) -> R<PocketInfo> {
+        self.start_in(name, None).await
+    }
+
+    /// `at`: host folder in the project where the first session starts.
+    pub async fn start_in(self: &Arc<Self>, name: &str, at: Option<&Path>) -> R<PocketInfo> {
         let rec = self.find(name)?;
         let lock = self.op_lock(&rec.info.id);
         let _g = lock.lock().await;
@@ -1670,7 +1745,8 @@ impl Daemon {
         let rec = self.with_wanted(rec)?;
         let live = self.boot(&rec, &layers, Launch::Cold).await?;
         self.db(|s| s.set_image_digest(&rec.info.id, &layers.base.digest))?;
-        self.create_session(&live, Some("shell"), None, 24, 80, None)
+        let command = Self::meta(&rec).command;
+        self.create_session_with(&live, Some("shell"), command, 24, 80, None, None, at)
             .await?;
         self.set_state(&rec, PocketState::Running)?;
         Ok(self.info(self.find(&rec.info.name)?))
@@ -1811,14 +1887,24 @@ impl Daemon {
         let rec = self.find(name)?;
         let lock = self.op_lock(&rec.info.id);
         let _g = lock.lock().await;
+        self.remove_locked(&rec).await
+    }
+
+    async fn remove_locked(self: &Arc<Self>, rec: &PocketRecord) -> R<()> {
         if let Some(live) = self.live(&rec.info.id) {
-            if self.shutdown_live(&live).await.is_err() {
-                let _ = self.backend.stop(&live.vm, StopMode::Kill).await;
+            // Its disk goes, so only files in shared folders are worth saving.
+            let shares = !Self::meta(rec).shares.is_empty();
+            if !shares || self.shutdown_live(&live).await.is_err() {
+                live.stopping.store(true, Ordering::SeqCst);
+                self.backend
+                    .stop(&live.vm, StopMode::Kill)
+                    .await
+                    .map_err(|e| err(ErrorCode::Vmm, format!("end the VM process: {e}")))?;
             }
             self.live.lock().unwrap().remove(&rec.info.id);
         } else {
             // Before its files go: what still runs could not be found any more.
-            self.end_leftover(&rec).await?;
+            self.end_leftover(rec).await?;
         }
         let _ = std::fs::remove_dir_all(self.paths.pocket_runtime(&rec.info.id));
         let dir = self.paths.pocket_dir(&rec.info.id);
@@ -1837,7 +1923,7 @@ impl Daemon {
                 )
             })?;
         self.db(|s| s.delete_pocket(&rec.info.id))?;
-        crate::project::forget(self, &rec);
+        crate::project::forget(self, rec);
         self.emit(Event::PocketState {
             name: rec.info.name.clone(),
             from: rec.info.state.clone(),
@@ -1849,17 +1935,23 @@ impl Daemon {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn exec(
         &self,
         name: &str,
         argv: Vec<String>,
         env: Vec<(String, String)>,
         cwd: Option<String>,
+        at: Option<&Path>,
         tty: Option<(u16, u16)>,
         root: bool,
     ) -> R<(u64, PathBuf)> {
         let rec = self.find(name)?;
         let live = self.running(&rec)?;
+        let cwd = match (cwd, at) {
+            (Some(c), _) => c,
+            (None, at) => self.dir_inside(&live, at).await?,
+        };
         let _ = self.db(|s| s.touch(&rec.info.id, now_ms()));
         let (id, reply) = live
             .guest
@@ -1867,7 +1959,7 @@ impl Daemon {
                 HostReq::Exec {
                     argv,
                     env,
-                    cwd: cwd.unwrap_or_else(|| live.dir.clone()),
+                    cwd,
                     pty: tty.map(|(rows, cols)| PtySize { rows, cols }),
                     user: if root { None } else { live.user.clone() },
                 },
@@ -1879,6 +1971,31 @@ impl Daemon {
             Reply::ExecStarted { .. } => Ok((id, live.vm.vsock_uds.clone())),
             other => Err(err(ErrorCode::Guest, format!("unexpected reply {other:?}"))),
         }
+    }
+
+    /// Where a folder of the host is inside; the project's top for one outside of it. An empty
+    /// folder is not part of the project's files, so it may have to be made.
+    pub async fn dir_inside(&self, live: &Live, at: Option<&Path>) -> R<String> {
+        let rec = self.find(&live.name)?;
+        let below = match (&rec.info.repo_path, at) {
+            (Some(top), Some(at)) => at
+                .canonicalize()
+                .ok()
+                .and_then(|p| Some(p.strip_prefix(top).ok()?.to_str()?.to_string())),
+            _ => None,
+        };
+        let Some(below) = below.filter(|b| !b.is_empty()) else {
+            return Ok(live.dir.clone());
+        };
+        let dir = format!("{}/{below}", live.dir);
+        let user = live.user.as_deref();
+        let args = &[dir.as_str()];
+        let made =
+            crate::provision::sh_args(&live.guest, user, "mkdir -p \"$1\"", args, vec![], "folder");
+        Ok(match made.await {
+            Ok(_) => dir,
+            Err(_) => live.dir.clone(),
+        })
     }
 
     pub async fn sessions(&self, name: &str) -> R<Vec<SessionInfo>> {
@@ -1896,7 +2013,7 @@ impl Daemon {
         cols: u16,
         term: Option<String>,
     ) -> R<String> {
-        self.create_session_with(live, name, argv, rows, cols, term, None)
+        self.create_session_with(live, name, argv, rows, cols, term, None, None)
             .await
     }
 
@@ -1911,8 +2028,10 @@ impl Daemon {
         cols: u16,
         term: Option<String>,
         terminfo: Option<Vec<u8>>,
+        at: Option<&Path>,
     ) -> R<String> {
         let existing = list_sessions(live).await?;
+        let cwd = self.dir_inside(live, at).await?;
         let name = match name {
             Some(n) => n.to_string(),
             None => (1..)
@@ -1939,7 +2058,7 @@ impl Daemon {
                 name: name.clone(),
                 argv,
                 env,
-                cwd: live.dir.clone(),
+                cwd,
                 size: PtySize {
                     rows: rows.max(1),
                     cols: cols.max(1),
@@ -1961,6 +2080,7 @@ impl Daemon {
         cols: u16,
         term: Option<String>,
         terminfo: Option<Vec<u8>>,
+        at: Option<&Path>,
     ) -> R<String> {
         let rec = self.find(pocket)?;
         let live = self.running(&rec)?;
@@ -1972,7 +2092,8 @@ impl Daemon {
                 format!("invalid session name {n:?}"),
             ));
         }
-        self.create_session_with(&live, name.as_deref(), argv, rows, cols, term, terminfo)
+        let name = name.as_deref();
+        self.create_session_with(&live, name, argv, rows, cols, term, terminfo, at)
             .await
     }
 
@@ -2109,7 +2230,7 @@ pub fn guest_err(e: crate::guest::GuestConnError) -> RpcError {
     }
 }
 
-async fn list_sessions(live: &Live) -> R<Vec<SessionInfo>> {
+pub async fn list_sessions(live: &Live) -> R<Vec<SessionInfo>> {
     match live
         .guest
         .request(HostReq::SessionList)
