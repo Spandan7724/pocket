@@ -10,6 +10,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use crate::download::body;
 use crate::layers;
 
 const MAX_MANIFEST: u64 = 4 << 20;
@@ -294,6 +295,17 @@ pub(crate) fn http(url: &str, e: impl std::fmt::Display) -> ImageError {
     }
 }
 
+/// A manifest or a token.
+fn small(url: &str, resp: ureq::http::Response<ureq::Body>) -> Result<Vec<u8>, ImageError> {
+    let mut v = vec![];
+    let mut r = body(resp).take(MAX_MANIFEST + 1);
+    r.read_to_end(&mut v).map_err(|e| http(url, e))?;
+    if v.len() as u64 > MAX_MANIFEST {
+        return Err(http(url, format!("more than {MAX_MANIFEST} bytes")));
+    }
+    Ok(v)
+}
+
 impl Registry {
     fn new(repository: &str, sources: Vec<Source>) -> Registry {
         let agent = ureq::Agent::config_builder()
@@ -342,7 +354,7 @@ impl Registry {
         for (k, v) in &query {
             req = req.query(k, v);
         }
-        let mut resp = match self.classify(&realm, req.call()) {
+        let resp = match self.classify(&realm, req.call()) {
             Answer::Got(r) => r,
             other => return Some(other),
         };
@@ -351,16 +363,11 @@ impl Registry {
             token: Option<String>,
             access_token: Option<String>,
         }
-        let body = match resp
-            .body_mut()
-            .with_config()
-            .limit(MAX_MANIFEST)
-            .read_to_string()
-        {
+        let body = match small(&realm, resp) {
             Ok(b) => b,
-            Err(e) => return Some(Answer::Unreachable(http(&realm, e))),
+            Err(e) => return Some(Answer::Unreachable(e)),
         };
-        match serde_json::from_str::<Tok>(&body) {
+        match serde_json::from_slice::<Tok>(&body) {
             Ok(t) => self.sources[source].token = t.token.or(t.access_token),
             Err(e) => return Some(Answer::Refused(http(&realm, e))),
         }
@@ -474,14 +481,9 @@ impl Registry {
 
     fn manifest(&mut self, reference: &str) -> Result<(Vec<u8>, String), ImageError> {
         let rest = format!("manifests/{reference}");
-        let mut resp = self.get(&rest, Some(MANIFEST_TYPES))?;
+        let resp = self.get(&rest, Some(MANIFEST_TYPES))?;
         let url = self.sources[self.preferred].url(&self.repository, &rest);
-        let body = resp
-            .body_mut()
-            .with_config()
-            .limit(MAX_MANIFEST)
-            .read_to_vec()
-            .map_err(|e| http(&url, e))?;
+        let body = small(&url, resp)?;
         let digest = format!("sha256:{}", hex(&Sha256::digest(&body)));
         if reference.starts_with("sha256:") && reference != digest {
             return Err(ImageError::Digest {
@@ -499,7 +501,7 @@ impl Registry {
         let r = loop {
             attempt += 1;
             match self.blob_once(d, &tmp) {
-                // A connection that broke off; a full-length blob with the wrong content
+                // A connection that broke off or went silent; a full-length blob with the wrong content
                 // is not retried.
                 Err(ImageError::Http { .. }) if attempt < MAX_BLOB_ATTEMPTS => {}
                 r => break r,
@@ -514,12 +516,12 @@ impl Registry {
 
     fn blob_once(&mut self, d: &Descriptor, tmp: &Path) -> Result<(), ImageError> {
         let rest = format!("blobs/{}", d.digest);
-        let mut resp = self.get(&rest, None)?;
+        let resp = self.get(&rest, None)?;
         let url = self.sources[self.preferred].url(&self.repository, &rest);
         let what = || tmp.display().to_string();
         let mut f = BufWriter::new(File::create(tmp).map_err(io_err(what()))?);
         let mut hasher = Sha256::new();
-        let mut reader = resp.body_mut().with_config().limit(u64::MAX).reader();
+        let mut reader = body(resp);
         let mut buf = vec![0u8; 256 * 1024];
         let mut total = 0u64;
         loop {
@@ -778,6 +780,40 @@ pub fn pad_2m(p: &Path) -> Result<(), ImageError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Such a connection gives no error, and whoever wants another image waits behind it.
+    #[test]
+    fn a_connection_that_goes_silent_is_given_up() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let mut open = vec![];
+            for n in 0..100 {
+                let mut c = l.accept().unwrap().0;
+                let _ = c.read(&mut [0; 2048]);
+                let body: &[u8] = if n % 2 == 0 { b"wh" } else { b"whole" };
+                let head = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n";
+                let _ = c.write_all(&[head, body].concat());
+                open.push(c);
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("pocket-silent-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let to = dir.join("blob");
+        std::thread::spawn(move || {
+            let digest = format!("sha256:{}", hex(&Sha256::digest(b"whole")));
+            let d: Descriptor =
+                serde_json::from_value(serde_json::json!({"digest": digest, "size": 5})).unwrap();
+            let mut r = Registry::new("a/b", vec![Source::parse(&at)]);
+            let blob = r.blob(&d, &to).map(|()| fs::read(&to).unwrap());
+            // The next answer breaks off, too.
+            let _ = tx.send((blob.unwrap(), r.manifest("latest").is_err()));
+        });
+        let got = rx.recv_timeout(Duration::from_secs(15));
+        assert_eq!(got.expect("it waits for ever"), (b"whole".to_vec(), true));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn retry_backoff() {

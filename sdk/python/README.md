@@ -44,6 +44,7 @@ Node, git, compilers and the usual command-line tools.
 | `net="offline"` | No network. `net="dev"` allows only common package sources, `allow=["example.com"]` adds sites. |
 | `env={"A": "b"}` | Environment of every command. |
 | `secrets=["OPENAI_API_KEY"]` | Secrets stored with `pocket secrets`. The VM sees a stand-in; the real value is added outside, on requests to its provider. |
+| `on_progress=print` | Called with a line about what is being done. The first use of an image downloads it, which can take minutes. |
 
 Without `keep=True` the VM ends with your program in every case: also after an exception,
 `kill -9` or a crash.

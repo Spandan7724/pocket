@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -14,7 +14,7 @@ use crate::oci::{ImageError, hex, http, io_err};
 
 /// In a row, without a single new byte in between.
 const TRIES: u32 = 5;
-const STALLED: Duration = Duration::from_secs(60);
+const STALLED: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 /// For all of a small file.
 const SMALL: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 
@@ -26,6 +26,57 @@ fn agent() -> ureq::Agent {
         .user_agent(concat!("pocket/", env!("CARGO_PKG_VERSION")))
         .build()
         .into()
+}
+
+/// The body of an answer. It is read in a thread of its own, for a connection can go silent
+/// without ever ending; that is an error here.
+pub(crate) struct Body {
+    rx: Receiver<io::Result<Vec<u8>>>,
+    left: io::Cursor<Vec<u8>>,
+    ended: bool,
+}
+
+pub(crate) fn body(resp: ureq::http::Response<ureq::Body>) -> Body {
+    let (tx, rx) = sync_channel(8);
+    std::thread::spawn(move || {
+        let mut r = resp.into_body().into_with_config().limit(u64::MAX).reader();
+        loop {
+            let mut buf = vec![0; 256 << 10];
+            let got = r.read(&mut buf).map(|n| {
+                buf.truncate(n);
+                buf
+            });
+            let last = !matches!(&got, Ok(b) if !b.is_empty());
+            if tx.send(got).is_err() || last {
+                return;
+            }
+        }
+    });
+    Body {
+        rx,
+        left: Default::default(),
+        ended: false,
+    }
+}
+
+impl Read for Body {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let n = self.left.read(buf)?;
+            if n > 0 || self.ended || buf.is_empty() {
+                return Ok(n);
+            }
+            let next = self.rx.recv_timeout(STALLED).map_err(|e| match e {
+                RecvTimeoutError::Timeout => {
+                    let s = STALLED.as_secs();
+                    io::Error::new(io::ErrorKind::TimedOut, format!("nothing came for {s} s"))
+                }
+                RecvTimeoutError::Disconnected => io::Error::other("broke off"),
+            })??;
+            self.ended = next.is_empty();
+            self.left = io::Cursor::new(next);
+        }
+    }
 }
 
 /// A small file, or `None` if the server has none of that name.
@@ -134,39 +185,20 @@ fn part(
         .map_err(io_err(what()))?;
     f.set_len(at).map_err(io_err(what()))?;
     f.seek(SeekFrom::Start(at)).map_err(io_err(what()))?;
-    // In a thread of its own, for a connection can go silent without ever ending.
-    let (tx, rx) = sync_channel::<io::Result<Vec<u8>>>(8);
-    std::thread::spawn(move || {
-        let mut r = resp.into_body().into_with_config().limit(u64::MAX).reader();
-        loop {
-            let mut buf = vec![0; 256 << 10];
-            let got = r.read(&mut buf).map(|n| {
-                buf.truncate(n);
-                buf
-            });
-            let last = !matches!(&got, Ok(b) if !b.is_empty());
-            if tx.send(got).is_err() || last {
-                return;
-            }
-        }
-    });
+    let mut r = body(resp);
+    let mut buf = vec![0; 256 << 10];
     loop {
-        let b = match rx.recv_timeout(STALLED) {
-            Ok(Ok(b)) => b,
-            Ok(Err(e)) => return Err(http(url, e)),
-            Err(RecvTimeoutError::Timeout) => return Err(http(url, "nothing came for 60 s")),
-            Err(RecvTimeoutError::Disconnected) => return Err(http(url, "broke off")),
-        };
-        if b.is_empty() {
+        let n = r.read(&mut buf).map_err(|e| http(url, e))?;
+        if n == 0 {
             break;
         }
-        at += b.len() as u64;
+        at += n as u64;
         if at > want.size {
             drop(f);
             let _ = fs::remove_file(to);
             return Err(changed(url, want, format!("more than {} bytes", want.size)));
         }
-        f.write_all(&b).map_err(io_err(what()))?;
+        f.write_all(&buf[..n]).map_err(io_err(what()))?;
         progress(at);
     }
     if at < want.size {
