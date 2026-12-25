@@ -390,6 +390,24 @@ fn a_saved_template_without_a_project_starts_in_its_files() {
     assert_eq!(left, "host\norigin\nnone\n");
 }
 
+/// Some tools write the token into the address of the remote.
+#[test]
+fn a_login_in_the_remotes_address_stays_outside() {
+    let Some(a) = kvm_or_skip() else { return };
+    let env = Env::new("remotelogin", a.system.parent().unwrap());
+    let dir = project(&env, "app", true);
+    let url = "https://me:ghp_MADEUPmadeup0123456789@github.com/me/app.git";
+    git(&dir, &["remote", "add", "origin", url]);
+    let vm = id("remotelogin");
+    new(&env, &vm, &dir, &[]);
+    let seen = sh(
+        &env,
+        &vm,
+        "git remote get-url origin; sudo grep -rlF ghp_MADEUP \"$PWD\" /etc /run /tmp || echo clean",
+    );
+    assert_eq!(seen, "https://github.com/me/app.git\nclean\n");
+}
+
 /// `pocket daemon stop` and a logout end pocketd, and an update replaces its file.
 #[test]
 fn an_apply_gets_to_its_end_and_an_update_does_not_break_it() {

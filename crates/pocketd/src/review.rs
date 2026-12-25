@@ -319,7 +319,10 @@ pub async fn pr(
     let (_host, owner, repo_name) = pocket_git::github_repo(&origin).ok_or_else(|| {
         err(
             ErrorCode::BadRequest,
-            format!("origin {origin} is not a GitHub repository"),
+            format!(
+                "origin {} is not a GitHub repository",
+                pocket_git::https_url(&origin).unwrap_or(origin)
+            ),
         )
         .hint(format!(
             "the branch {branch} was pushed; open the pull request on your forge"

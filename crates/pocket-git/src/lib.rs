@@ -381,17 +381,21 @@ pub fn github_repo(url: &str) -> Option<(String, String, String)> {
 }
 
 /// HTTPS form of a remote URL, so the guest's `origin` goes through the egress proxy:
-/// `git@host:o/r.git` and `ssh://git@host/o/r` become `https://host/o/r.git`.
+/// `git@host:o/r.git` and `ssh://git@host/o/r` become `https://host/o/r.git`. A login in the
+/// address is left out: the VM must not see it.
 pub fn https_url(url: &str) -> Option<String> {
+    let without_login = |rest: &str| {
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let start = rest[..end].rfind('@').map_or(0, |i| i + 1);
+        rest[start..].to_string()
+    };
     let url = url.trim();
-    if url.starts_with("https://") {
-        return Some(url.to_string());
-    }
-    if let Some(rest) = url.strip_prefix("http://") {
-        return Some(format!("https://{rest}"));
+    let web = url.strip_prefix("https://");
+    if let Some(rest) = web.or_else(|| url.strip_prefix("http://")) {
+        return Some(format!("https://{}", without_login(rest)));
     }
     let (host, path) = if let Some(rest) = url.strip_prefix("ssh://") {
-        let rest = rest.split_once('@').map_or(rest, |(_, r)| r);
+        let rest = without_login(rest);
         let (h, p) = rest.split_once('/')?;
         (h.split(':').next()?.to_string(), p.to_string())
     } else if !url.contains("://") && url.contains(':') {
@@ -467,6 +471,27 @@ mod tests {
         assert_eq!(https_url("/local/path"), None);
         assert_eq!(https_url("file:///x"), None);
         assert_eq!(https_url("git@evil host:a"), None);
+    }
+
+    /// The result goes into a VM.
+    #[test]
+    fn logins_in_a_remote_url_are_left_out() {
+        for url in [
+            "https://me:SECRET@github.com/o/r.git",
+            "https://SECRET@github.com/o/r.git",
+            "http://me:SEC@RET@github.com/o/r.git",
+            "ssh://me:SECRET@github.com/o/r.git",
+        ] {
+            assert_eq!(
+                https_url(url).as_deref(),
+                Some("https://github.com/o/r.git"),
+                "{url}"
+            );
+            let (host, owner, repo) = github_repo(url).unwrap();
+            assert_eq!([&*host, &*owner, &*repo], ["github.com", "o", "r"]);
+        }
+        let other = "https://example.com:8443/a@b/c";
+        assert_eq!(https_url(other).as_deref(), Some(other));
     }
 
     #[test]

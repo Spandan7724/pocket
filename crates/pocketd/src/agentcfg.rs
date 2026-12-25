@@ -823,6 +823,7 @@ pub async fn pull(
     let Some(accept) = accept else {
         return Ok(changes);
     };
+    let _held = crate::finish::first()?;
     let mut written = vec![];
     for (path, sha) in accept {
         let c = changes
