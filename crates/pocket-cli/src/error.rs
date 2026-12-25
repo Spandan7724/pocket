@@ -1,7 +1,7 @@
 //! User-facing errors: what happened, why, how to fix (rendered by miette); each maps to a
 //! documented exit code (CLI.md §Exit codes).
 
-use pocket_proto::rpc::{ErrorCode, RpcError};
+use pocket_proto::rpc::RpcError;
 
 #[derive(Debug)]
 pub struct CliError {
@@ -61,24 +61,10 @@ impl CliError {
 
 impl From<RpcError> for CliError {
     fn from(e: RpcError) -> CliError {
-        let code = match e.code {
-            ErrorCode::BadRequest => "bad_request",
-            ErrorCode::NotFound => "not_found",
-            ErrorCode::AlreadyExists => "already_exists",
-            ErrorCode::VersionMismatch => "version_mismatch",
-            ErrorCode::InvalidState => "invalid_state",
-            ErrorCode::HostSetup => "host_setup",
-            ErrorCode::Vmm => "vmm",
-            ErrorCode::Guest => "guest",
-            ErrorCode::Image => "image",
-            ErrorCode::Workspace => "workspace",
-            ErrorCode::NeedsYes => "needs_yes",
-            ErrorCode::Internal => "internal",
-        };
         CliError {
             message: e.message,
             hint: e.hint,
-            code: code.into(),
+            code: e.code.name().into(),
             exit: e.code.exit_code(),
         }
     }

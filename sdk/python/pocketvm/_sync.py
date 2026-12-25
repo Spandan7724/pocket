@@ -1,0 +1,415 @@
+from __future__ import annotations
+
+import os
+import socket
+import threading
+import time
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Union
+
+from . import _wire as wire
+from ._wire import Command, CommandFailed, CommandTimeout, Data, OnOutput, PocketError, Result, Url
+
+
+class _Conn:
+    """One connection to pocketd. Each operation has its own, so they never wait for each other."""
+
+    def __init__(self) -> None:
+        self.sock = self._connect()
+        self.file = self.sock.makefile("rb")
+        try:
+            self.sock.sendall(wire.hello())
+            self.answer(0)
+        except BaseException:
+            self.close()
+            raise
+
+    @staticmethod
+    def _connect() -> socket.socket:
+        for last in (False, True):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                s.connect(wire.socket_path())
+                return s
+            except (FileNotFoundError, ConnectionRefusedError) as e:
+                s.close()
+                if last:
+                    raise PocketError(f"cannot reach pocketd: {e}", "daemon") from e
+                wire.start_daemon()
+            except BaseException:
+                s.close()
+                raise
+        raise AssertionError("unreachable")
+
+    def send(self, data: bytes) -> None:
+        try:
+            self.sock.sendall(data)
+        except (BrokenPipeError, ConnectionResetError) as e:
+            raise wire.lost() from e
+
+    def message(self) -> Dict[str, Any]:
+        try:
+            return wire.parse(self.file.readline())
+        except ConnectionResetError as e:
+            raise wire.lost() from e
+
+    def answer(self, id: int, event: Optional[Callable[[str], None]] = None) -> Any:
+        while True:
+            m = self.message()
+            if m.get("id") != id and "error" not in m:
+                continue
+            if "error" in m:
+                raise wire.error(m["error"])
+            if "result" in m:
+                return m["result"]
+            if event and m.get("event") == "progress":
+                event(m["data"])
+
+    def exactly(self, n: int) -> bytes:
+        data = self.file.read(n)
+        if len(data) < n:
+            raise wire.lost()
+        return data
+
+    def close(self) -> None:
+        self.file.close()
+        self.sock.close()
+
+
+def _call(op: str, **fields: Any) -> Any:
+    c = _Conn()
+    try:
+        c.send(wire.line(1, op, **fields))
+        return c.answer(1)
+    finally:
+        c.close()
+
+
+class Process:
+    """A command that runs in the VM while the program does other things."""
+
+    def __init__(
+        self, command: Command, fields: Dict[str, Any], output: wire.Output, stdin: bool, stays: bool
+    ):
+        self.command = command
+        self._out = output
+        self._conn = _Conn()
+        self._sending = threading.Lock()
+        self._changed = threading.Condition()
+        self._waiting: Dict[int, Optional[PocketError]] = {}
+        self._next = 1
+        self._result: Optional[Result] = None
+        self._error: Optional[BaseException] = None
+        try:
+            self._conn.send(wire.line(1, "run", stdin=stdin, keep_running=stays, **fields))
+            m = self._conn.message()
+            if "error" in m:
+                raise wire.error(m["error"])
+        except BaseException:
+            self._conn.close()
+            raise
+        self._reader = threading.Thread(target=self._read, name="pocketvm", daemon=True)
+        self._reader.start()
+
+    def _read(self) -> None:
+        result, error = None, None
+        try:
+            while result is None:
+                m = self._conn.message()
+                if m["id"] != 1:
+                    e = wire.error(m["error"]) if "error" in m else None
+                    with self._changed:
+                        self._waiting[m["id"]] = e
+                        self._changed.notify_all()
+                elif "error" in m:
+                    raise wire.error(m["error"])
+                elif "result" in m:
+                    result = self._out.result(m["result"])
+                else:
+                    self._out.event(m)
+        except BaseException as e:
+            error = e
+        # Closing it here ends the command if it is not over, as after an error in a callback.
+        with self._sending:
+            self._conn.close()
+        with self._changed:
+            self._result, self._error = result, error
+            self._changed.notify_all()
+
+    def _over(self) -> bool:
+        return self._result is not None or self._error is not None
+
+    def _ask(self, op: str, **fields: Any) -> None:
+        with self._sending:
+            with self._changed:
+                if self._over():
+                    raise wire.NotFound("the command has ended", "not_found")
+                self._next += 1
+                id = self._next
+            self._conn.send(wire.line(id, op, to=1, **fields))
+        with self._changed:
+            self._changed.wait_for(lambda: id in self._waiting or self._over())
+            if id not in self._waiting:
+                raise wire.NotFound("the command has ended", "not_found")
+            e = self._waiting.pop(id)
+        if e:
+            raise e
+
+    @property
+    def stdout(self) -> str:
+        """What it wrote so far; the last 16 MiB or more."""
+        return self._out.streams["stdout"].text()
+
+    @property
+    def stderr(self) -> str:
+        return self._out.streams["stderr"].text()
+
+    @property
+    def running(self) -> bool:
+        with self._changed:
+            return not self._over()
+
+    def send(self, data: Data) -> None:
+        """Writes to its input. Returns when the VM has it."""
+        for part in wire.inputs(data):
+            self._ask("input", data=part)
+
+    def close_stdin(self) -> None:
+        self._ask("input", end=True)
+
+    def signal(self, number: int) -> None:
+        """Sends a signal to the command and what it started."""
+        try:
+            self._ask("signal", signal=int(number))
+        except wire.NotFound:
+            pass
+
+    def terminate(self) -> None:
+        self.signal(15)
+
+    def kill(self) -> None:
+        self.signal(9)
+
+    def wait(self, timeout: Optional[float] = None) -> Result:
+        """Its result. After ``timeout`` seconds a CommandTimeout, and it goes on."""
+        with self._changed:
+            if not self._changed.wait_for(self._over, timeout):
+                raise CommandTimeout(self.command, timeout or 0, self.stdout, self.stderr)
+            if self._error:
+                raise self._error
+            assert self._result
+            return self._result
+
+    def _abandon(self) -> None:
+        """Ends the connection, and with it a command that does not stay."""
+        with self._sending:
+            if not self._over():
+                try:
+                    self._conn.sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        self._reader.join(5)
+
+
+class Sandbox:
+    """A virtual machine that ends with this program, unless ``keep=True``.
+
+    ``image`` is a saved VM (``box.save(name)``) or an image from a registry such as
+    ``python:3.12``; without one it is pocket's own Ubuntu.
+    """
+
+    def __init__(
+        self,
+        image: Optional[str] = None,
+        *,
+        name: Optional[str] = None,
+        memory: Union[str, int, None] = None,
+        cpus: Optional[int] = None,
+        disk: Union[str, int, None] = None,
+        timeout: Optional[float] = None,
+        keep: bool = False,
+        net: Optional[str] = None,
+        allow: Sequence[str] = (),
+        deny: Sequence[str] = (),
+        env: Optional[Mapping[str, str]] = None,
+        secrets: Sequence[str] = (),
+        logins: bool = False,
+        on_progress: Optional[Callable[[str], None]] = None,
+    ):
+        options = wire.Options(
+            image, name, memory, cpus, disk, timeout, keep, net, allow, deny, env, secrets, logins
+        )
+        self._open("create", on_progress, options=options.fields)
+
+    @classmethod
+    def connect(cls, name: str) -> "Sandbox":
+        """A VM that exists, such as one made with ``keep=True``. It stays afterwards."""
+        box = cls.__new__(cls)
+        box._open("connect", None, vm=name)
+        return box
+
+    def _open(self, op: str, progress: Optional[Callable[[str], None]], **fields: Any) -> None:
+        self._pid = os.getpid()
+        self._lease: Optional[_Conn] = None
+        # The VM belongs to this connection: it stays open as long as the sandbox.
+        lease = _Conn()
+        try:
+            lease.send(wire.line(1, op, **fields))
+            made = lease.answer(1, progress)
+        except BaseException:
+            lease.close()
+            raise
+        self._lease = lease
+        self.name: str = made["vm"]
+        self.dir: str = made["dir"]
+        self.user: str = made["user"]
+        self._stays: bool = made["keep"] or op == "connect"
+
+    def __repr__(self) -> str:
+        return f"<Sandbox {self.name}{'' if self._lease else ' (closed)'}>"
+
+    def __enter__(self) -> "Sandbox":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        lease = getattr(self, "_lease", None)
+        if lease:
+            lease.close()
+
+    def _vm(self) -> str:
+        if not self._lease:
+            raise wire.closed()
+        return self.name
+
+    def run(
+        self,
+        command: Command,
+        *,
+        input: Optional[Data] = None,
+        cwd: Union[str, "os.PathLike[str]", None] = None,
+        env: Optional[Mapping[str, str]] = None,
+        timeout: Optional[float] = None,
+        check: bool = False,
+        root: bool = False,
+        on_stdout: OnOutput = None,
+        on_stderr: OnOutput = None,
+    ) -> Result:
+        """Runs a command and waits for it. A text is a line for a shell, a list is passed as it is."""
+        wire.millis("timeout", timeout)
+        until = None if timeout is None else time.monotonic() + timeout
+        fields = wire.run_fields(self._vm(), command, cwd, env, root)
+        output = wire.Output(on_stdout, on_stderr, None)
+        p = Process(command, fields, output, input is not None, False)
+        try:
+            if input is not None:
+                feeder = threading.Thread(target=_feed, args=(p, input), daemon=True)
+                feeder.start()
+            left = None if until is None else max(0.0, until - time.monotonic())
+            result = p.wait(left)
+        except CommandTimeout as e:
+            raise CommandTimeout(command, timeout or 0, e.stdout, e.stderr) from None
+        finally:
+            p._abandon()
+        if check and not result.ok:
+            raise CommandFailed(command, result)
+        return result
+
+    def start(
+        self,
+        command: Command,
+        *,
+        cwd: Union[str, "os.PathLike[str]", None] = None,
+        env: Optional[Mapping[str, str]] = None,
+        root: bool = False,
+        on_stdout: OnOutput = None,
+        on_stderr: OnOutput = None,
+    ) -> Process:
+        """Starts a command and does not wait, for servers. In a kept VM it goes on after the program."""
+        fields = wire.run_fields(self._vm(), command, cwd, env, root)
+        output = wire.Output(on_stdout, on_stderr, wire.KEPT_OUTPUT)
+        return Process(command, fields, output, True, True)
+
+    def write(self, path: Union[str, "os.PathLike[str]"], data: Data) -> None:
+        """Writes a file, and the folders it is in. Paths count from ``box.dir``."""
+        c = _Conn()
+        try:
+            c.send(wire.line(1, "write", vm=self._vm(), path=os.fspath(path)))
+            for piece in wire.pieces(data):
+                c.send(piece)
+            c.answer(1)
+        finally:
+            c.close()
+
+    def read(self, path: Union[str, "os.PathLike[str]"]) -> bytes:
+        c = _Conn()
+        try:
+            c.send(wire.line(1, "read", vm=self._vm(), path=os.fspath(path)))
+            data = bytearray()
+            while True:
+                n = int.from_bytes(c.exactly(4), "big")
+                if n == 0:
+                    break
+                data += c.exactly(n)
+            c.answer(1)
+            return bytes(data)
+        finally:
+            c.close()
+
+    def read_text(self, path: Union[str, "os.PathLike[str]"]) -> str:
+        return self.read(path).decode()
+
+    def upload(self, local: Union[str, "os.PathLike[str]"], path: str = ".") -> None:
+        """Copies a file or folder of this computer into the VM."""
+        _call("upload", vm=self._vm(), **{"from": os.path.abspath(local), "to": path})
+
+    def download(self, path: str, local: Union[str, "os.PathLike[str]"] = ".") -> None:
+        """Copies a file or folder out of the VM. Links and ``.git`` stay inside."""
+        _call("download", vm=self._vm(), **{"from": path, "to": os.path.abspath(local)})
+
+    def port(self, port: int, *, host: Optional[int] = None, wait: float = 30) -> Url:
+        """Where a server in the VM can be reached from here. Waits until it listens."""
+        ms = round(wait * 1000)
+        r = _call("port", vm=self._vm(), port=port, host=host, wait_ms=ms)
+        return Url(r["host"], r["port"])
+
+    def save(self, name: str) -> None:
+        """Saves the VM as it is now; ``Sandbox(name)`` starts copies. Replaces an older one."""
+        _call("save", vm=self._vm(), name=name)
+
+    def close(self) -> None:
+        """Deletes the VM, or leaves it if it is to be kept."""
+        lease, self._lease = self._lease, None
+        if not lease:
+            return
+        try:
+            # A forked child has a copy of the sandbox, but the VM is its parent's.
+            if not self._stays and os.getpid() == self._pid:
+                self._remove()
+        finally:
+            lease.close()
+
+    def delete(self) -> None:
+        """Deletes the VM, also a kept one."""
+        self._vm()
+        lease, self._lease = self._lease, None
+        try:
+            self._remove()
+        finally:
+            if lease:
+                lease.close()
+
+    def _remove(self) -> None:
+        try:
+            _call("remove", vm=self.name)
+        except wire.NotFound:
+            pass  # Its time was up, or someone else deleted it.
+
+
+def _feed(p: Process, data: Data) -> None:
+    try:
+        p.send(data)
+        p.close_stdin()
+    except (PocketError, OSError, ValueError):
+        pass  # It ended without reading everything.

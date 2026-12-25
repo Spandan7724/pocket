@@ -1,0 +1,23 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pocketvm"
+description = "Virtual machines for programs, on your own computer"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+dependencies = []
+dynamic = ["version"]
+classifiers = [
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Typing :: Typed",
+]
+
+[tool.hatch.version]
+path = "pocketvm/_wire.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["pocketvm"]

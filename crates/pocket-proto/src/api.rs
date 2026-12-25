@@ -54,8 +54,7 @@ pub enum Op {
         #[serde(default)]
         options: Box<Create>,
     },
-    /// A VM that exists. One that ends with its program is taken over by this connection, if it
-    /// is the same program.
+    /// A VM that exists. One that ends with its program is only for that program.
     Connect {
         vm: String,
     },
@@ -220,7 +219,7 @@ pub fn answer(id: u64, result: Value) -> Vec<u8> {
 pub fn failure(id: u64, e: &RpcError) -> Vec<u8> {
     line(json!({
         "id": id,
-        "error": { "code": e.code, "message": e.message, "hint": e.hint },
+        "error": { "code": e.code.name(), "message": e.message, "hint": e.hint },
     }))
 }
 

@@ -109,14 +109,8 @@ pub fn checks(d: &Daemon) -> Vec<Check> {
         )),
     }
 
-    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    let path = std::ffi::CString::new(d.paths.data.as_os_str().as_encoded_bytes()).unwrap();
-    let free = if unsafe { libc::statvfs(path.as_ptr(), &mut st) } == 0 {
-        st.f_bavail as u64 * st.f_frsize as u64
-    } else {
-        0
-    };
-    let gib = free as f64 / (1u64 << 30) as f64;
+    let free = crate::memory::free_disk_mib(&d.paths.data).unwrap_or(0);
+    let gib = free as f64 / 1024.0;
     if gib < 2.0 {
         v.push(check(
             "disk space",

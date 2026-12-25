@@ -450,6 +450,31 @@ fn a_pocketd_that_ends_while_a_vm_falls_asleep_costs_nothing() {
     env.ok(&["exec", "web", "--", "sh", "-c", same]);
 }
 
+/// The memory goes to the disk whole before the empty part is taken out.
+#[test]
+fn without_disk_space_a_vm_stays_awake_and_is_not_tried_all_the_time() {
+    let Some(env) = env("full", "") else { return };
+    let env = env
+        .set("POCKETD_TEST_FREE_DISK", "600M")
+        .set("POCKET_IDLE_PAUSE", "1s")
+        .set("POCKET_IDLE_HIBERNATE", "2s");
+    assert!(new(&env, "web").status.success());
+    let o = env.pocket(&["hibernate", "web"]);
+    let said = String::from_utf8_lossy(&o.stderr).replace("\n  │ ", " ");
+    assert_eq!(o.status.code(), Some(7), "{said}");
+    assert!(
+        said.contains("not enough disk space to save the memory of web"),
+        "{said}"
+    );
+    assert!(said.contains("pocket stop web"), "{said}");
+    wait("the first try", 30, || {
+        env.log().contains("web: idle hibernate")
+    });
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(env.log().matches("web: idle hibernate").count(), 1);
+    assert_eq!(env.ok(&["exec", "web", "--", "echo", "here"]), "here\n");
+}
+
 /// What a VM read once is not part of what sleep writes to the disk.
 #[test]
 fn sleep_saves_what_programs_need_and_not_the_cache() {

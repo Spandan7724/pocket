@@ -21,6 +21,8 @@ pub struct Room {
     turn: tokio::sync::Mutex<()>,
     /// VMs that were let in a short time ago.
     recent: std::sync::Mutex<HashMap<String, Recent>>,
+    /// Held while the memory of a VM is written to the disk.
+    saving: tokio::sync::Mutex<()>,
 }
 
 struct Recent {
@@ -83,6 +85,11 @@ fn in_use(d: &Daemon) -> Vec<Use> {
     all
 }
 
+/// What they count with against `total_memory`.
+fn counted(all: &[Use]) -> u64 {
+    all.iter().map(|u| u.mib.max(START_MIB)).sum()
+}
+
 /// Memory another VM may still take, in MiB, and what limits it.
 fn free(all: &[Use]) -> (u64, &'static str) {
     let owed: u64 = all
@@ -97,7 +104,7 @@ fn free(all: &[Use]) -> (u64, &'static str) {
     let Some(limit) = crate::config::total_memory_mib() else {
         return (host, "this computer");
     };
-    let used: u64 = all.iter().map(|u| u.mib.max(START_MIB)).sum();
+    let used = counted(all);
     let left = limit.saturating_sub(used);
     if left < host {
         (left, "`total_memory` in the settings")
@@ -109,6 +116,46 @@ fn free(all: &[Use]) -> (u64, &'static str) {
 /// Whether a VM can be kept ready without being in the way.
 pub fn plenty(d: &Daemon) -> bool {
     free(&in_use(d)).0 > 3 * START_MIB
+}
+
+pub fn free_disk_mib(dir: &std::path::Path) -> Option<u64> {
+    if let Ok(v) = std::env::var("POCKETD_TEST_FREE_DISK") {
+        return pocket_proto::rpc::parse_size_mib(&v);
+    }
+    let path = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
+    // SAFETY: an all-zero statvfs is valid, the path is NUL-terminated, and the call fills it.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    let r = unsafe { libc::statvfs(path.as_ptr(), &mut st) };
+    (r == 0).then(|| (st.f_bavail as u64).saturating_mul(st.f_frsize as u64) >> 20)
+}
+
+/// Before the memory of a VM is written to the disk. The VMM writes all of it, also what is
+/// empty, which is taken out afterwards; so one VM at a time, and only if there is room.
+pub async fn saving<'a>(
+    d: &'a Daemon,
+    name: &str,
+    memory_mib: u32,
+) -> R<tokio::sync::MutexGuard<'a, ()>> {
+    let turn = d.room.saving.lock().await;
+    let need = u64::from(memory_mib) + 512;
+    let dir = &d.paths.data;
+    if let Some(free) = free_disk_mib(dir).filter(|free| *free < need) {
+        return Err(err(
+            ErrorCode::HostSetup,
+            format!(
+                "not enough disk space to save the memory of {name}: it takes {} for a moment, \
+                 and {} has {} left",
+                gb(need),
+                dir.display(),
+                gb(free)
+            ),
+        )
+        .hint(format!(
+            "free some space, or `pocket stop {name}`, which keeps its files but ends its programs"
+        )));
+    }
+    Ok(turn)
 }
 
 fn gb(mib: u64) -> String {
@@ -170,7 +217,8 @@ pub async fn make_room(
             "{n} busy VM{} use{} {}: {}",
             if n == 1 { "" } else { "s" },
             if n == 1 { "s" } else { "" },
-            gb(all.iter().map(|u| u.mib).sum()),
+            // The same count as in what is left, or the two do not add up.
+            gb(counted(&all)),
             names.join(", ")
         ),
     };

@@ -223,6 +223,7 @@ impl Daemon {
                 "pockets with --share-dir or --net full can be paused or stopped, not hibernated",
             ));
         }
+        let _turn = crate::memory::saving(self, &rec.info.name, rec.info.memory_mib).await?;
         let started = Instant::now();
         if live.paused.load(Ordering::SeqCst) {
             self.backend.resume(&live.vm).await.map_err(vmm_err)?;
@@ -256,6 +257,7 @@ impl Daemon {
                     )
                     .await;
                 }
+                let _ = self.set_state(&rec, PocketState::Running);
                 return Err(e);
             }
         };
@@ -475,6 +477,10 @@ pub fn spawn_idle_manager(d: &Arc<Daemon>) {
                             tracing::info!("{}: idle for {idle:.0?}; hibernating", rec.info.name);
                             if let Err(e) = d.hibernate(&rec.info.name).await {
                                 tracing::warn!("{}: idle hibernate: {}", rec.info.name, e.message);
+                                // Not at every tick: it may have written gigabytes.
+                                if let Some(t) = d.tracks.lock().await.get_mut(&rec.info.id) {
+                                    t.last_active = Instant::now();
+                                }
                             }
                         }
                     }

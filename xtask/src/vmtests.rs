@@ -158,6 +158,16 @@ const LARGE: &[(&str, Need)] = &[
         "lifecycle::many_starts_at_once_do_not_get_the_same_memory",
         need(750, 1300),
     ),
+    (
+        "sdk::twenty_vms_at_once_do_not_mix_and_leave_nothing",
+        need(750, 5000),
+    ),
+    ("sdk::copies_of_a_saved_vm", need(1200, 1500)),
+    (
+        "sdk::images_from_a_registry_and_the_examples",
+        need(750, 1600),
+    ),
+    ("sdk::commands_and_processes", need(750, 1300)),
 ];
 /// Enough for any other test.
 const USUAL: Need = need(750, 750);

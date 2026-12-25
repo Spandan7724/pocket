@@ -67,6 +67,18 @@ impl Env {
         }
     }
 
+    /// pocket's data on a real disk, as users have it, for tests with VMs of full size. The
+    /// temporary folder is often a tmpfs, where a snapshot grows when a VM only reads it.
+    pub fn data_on_disk(self) -> Env {
+        let name = self.root.file_name().unwrap();
+        let disk = self.assets.join("test-data").join(name);
+        let _ = std::fs::remove_dir_all(&disk);
+        std::fs::create_dir_all(&disk).unwrap();
+        std::fs::remove_dir(self.root.join("data")).unwrap();
+        std::os::unix::fs::symlink(&disk, self.root.join("data")).unwrap();
+        self
+    }
+
     /// Enables snapshot templates and a warm pool of `pool` VMs.
     pub fn with_templates(mut self, pool: u32) -> Env {
         self.extra
@@ -345,6 +357,9 @@ impl Drop for Env {
         }
         if std::thread::panicking() {
             eprintln!("--- pocketd.log\n{}", self.log());
+        }
+        if let Ok(disk) = std::fs::read_link(self.root.join("data")) {
+            let _ = std::fs::remove_dir_all(disk);
         }
         let _ = std::fs::remove_dir_all(&self.root);
     }

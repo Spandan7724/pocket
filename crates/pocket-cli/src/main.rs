@@ -433,6 +433,8 @@ enum ConfigCmd {
 
 #[derive(Subcommand)]
 enum DaemonCmd {
+    /// Start pocketd if it does not run. Every command does this on its own.
+    Start,
     /// Stop pocketd (pockets keep running and are re-adopted later).
     Stop,
     /// Show whether pocketd runs.
@@ -919,6 +921,11 @@ fn run(cli: Cli) -> Result<u8> {
             Ok(0)
         }
         Cmd::Daemon { cmd } => match cmd {
+            DaemonCmd::Start => {
+                let c = Client::connect()?;
+                println!("pocketd {} running", c.daemon_version);
+                Ok(0)
+            }
             DaemonCmd::Stop => {
                 let pid = Client::listener_pid();
                 if let Some(mut c) = Client::connect_existing() {

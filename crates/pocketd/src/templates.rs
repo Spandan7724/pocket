@@ -332,6 +332,7 @@ async fn build(
     ));
     let rt = d.paths.runtime.join("t").join(&key[..8]);
     let result = async {
+        let _turn = crate::memory::saving(d, "a new VM", shape.memory_mib).await?;
         std::fs::create_dir_all(&staging).map_err(|e| {
             err(
                 ErrorCode::HostSetup,
@@ -701,6 +702,7 @@ pub async fn snapshot_pocket(
     of: ProjectPart<'_>,
 ) -> R<()> {
     let started = std::time::Instant::now();
+    let _turn = crate::memory::saving(d, &rec.info.name, rec.info.memory_mib).await?;
     let staging = d.paths.templates().join(format!(
         "snap-{key}.tmp-{}",
         crate::daemon::hex(&random_bytes(4))

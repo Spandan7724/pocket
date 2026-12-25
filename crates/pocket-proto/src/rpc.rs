@@ -1150,6 +1150,24 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
+    /// As it appears in JSON output and in the API.
+    pub fn name(self) -> &'static str {
+        match self {
+            ErrorCode::BadRequest => "bad_request",
+            ErrorCode::NotFound => "not_found",
+            ErrorCode::AlreadyExists => "already_exists",
+            ErrorCode::VersionMismatch => "version_mismatch",
+            ErrorCode::InvalidState => "invalid_state",
+            ErrorCode::HostSetup => "host_setup",
+            ErrorCode::Vmm => "vmm",
+            ErrorCode::Guest => "guest",
+            ErrorCode::Image => "image",
+            ErrorCode::Workspace => "workspace",
+            ErrorCode::NeedsYes => "needs_yes",
+            ErrorCode::Internal => "internal",
+        }
+    }
+
     pub fn exit_code(self) -> u8 {
         match self {
             ErrorCode::BadRequest => 2,

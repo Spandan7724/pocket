@@ -10,7 +10,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-pocket-proto = { path = "../crates/pocket-proto" }
+pocket-proto = { path = "../crates/pocket-proto", features = ["rpc"] }
 pocket-net = { path = "../crates/pocket-net" }
 pocket-git = { path = "../crates/pocket-git" }
 
@@ -31,6 +31,13 @@ bench = false
 [[bin]]
 name = "proxy_parsers"
 path = "fuzz_targets/proxy_parsers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "api_parser"
+path = "fuzz_targets/api_parser.rs"
 test = false
 doc = false
 bench = false
