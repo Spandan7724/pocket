@@ -15,7 +15,7 @@ use crate::frame::Validate;
 use crate::{ProtoError, invalid};
 
 /// Bump on every change to the types in this module.
-pub const PROTO_VERSION: u32 = 11;
+pub const PROTO_VERSION: u32 = 12;
 
 pub const CONTROL_PORT: u32 = 1024;
 pub const STREAM_PORT: u32 = 1025;
@@ -242,6 +242,17 @@ pub enum HostReq {
     /// Which programs of the user are at work: those in the foreground of a session, and
     /// commands started from the host.
     Running,
+    /// To the whole group of a command, also while it does not read its input.
+    ExecSignal {
+        exec_id: u64,
+        signal: i32,
+    },
+    /// Whether a program accepts connections on this port.
+    Listens {
+        port: u16,
+    },
+    /// Whether someone on the host has a command or a connection open that sleep would cut.
+    Attended,
 }
 
 // ---- control connection, guest → host -------------------------------------------------
@@ -284,6 +295,7 @@ pub enum Reply {
     },
     /// Names of programs, at most [`MAX_RUNNING`] of at most [`MAX_PROGRAM`] bytes.
     Running(Vec<String>),
+    Yes(bool),
 }
 
 pub const MAX_RUNNING: usize = 64;
@@ -496,6 +508,8 @@ pub enum ExecIn {
     CloseStdin,
     Signal(i32),
     Resize(PtySize),
+    /// The command goes on when the host closes the stream; its output is dropped from then on.
+    KeepRunning,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -689,6 +703,9 @@ impl Validate for HostMsg {
             ),
             HostReq::HostPort { port } => check(*port != Some(0), "invalid port"),
             HostReq::Running => Ok(()),
+            HostReq::ExecSignal { signal: s, .. } => signal(*s),
+            HostReq::Listens { port } => check(*port != 0, "invalid port"),
+            HostReq::Attended => Ok(()),
             HostReq::Shutdown { .. } => Ok(()),
         }
     }
@@ -716,7 +733,10 @@ impl Validate for GuestMsg {
             ),
             GuestMsg::Reply { result: Err(e), .. } => error(e),
             GuestMsg::Reply { result: Ok(r), .. } => match r {
-                Reply::Done | Reply::ExecStarted { .. } | Reply::SessionCreated { .. } => Ok(()),
+                Reply::Done
+                | Reply::ExecStarted { .. }
+                | Reply::SessionCreated { .. }
+                | Reply::Yes(_) => Ok(()),
                 Reply::Configured { user } => check(
                     user.as_deref().is_none_or(valid_user_name),
                     "invalid user name",
@@ -894,7 +914,7 @@ impl Validate for ExecIn {
     fn validate(&self) -> Result<(), ProtoError> {
         match self {
             ExecIn::Stdin(d) => check(d.len() <= MAX_CHUNK, "chunk too large"),
-            ExecIn::CloseStdin => Ok(()),
+            ExecIn::CloseStdin | ExecIn::KeepRunning => Ok(()),
             ExecIn::Signal(s) => signal(*s),
             ExecIn::Resize(s) => size(s),
         }
@@ -1108,6 +1128,12 @@ mod tests {
                 clone: true,
             },
             HostReq::Shutdown { timeout_ms: 2000 },
+            HostReq::ExecSignal {
+                exec_id: 7,
+                signal: 9,
+            },
+            HostReq::Listens { port: 8000 },
+            HostReq::Attended,
         ];
         roundtrip(HostMsg::Hello {
             proto_version: PROTO_VERSION,

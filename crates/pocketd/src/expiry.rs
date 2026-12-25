@@ -14,15 +14,9 @@ const EVERY: Duration = Duration::from_secs(3600);
 /// A VM that could not be looked at is tried again after this long.
 const RETRY: Duration = Duration::from_secs(24 * 3600);
 
-/// Tests let time pass with this.
-fn later_ms() -> Option<u64> {
-    let v = std::env::var("POCKETD_TEST_LATER").ok()?;
-    pocket_proto::rpc::parse_duration_ms(&v)
-}
-
 pub fn spawn(d: &Arc<Daemon>) {
     let weak = Arc::downgrade(d);
-    let tested = later_ms().is_some();
+    let tested = crate::daemon::test_later_ms().is_some();
     tokio::spawn(async move {
         let mut failed: HashMap<String, Instant> = HashMap::new();
         loop {
@@ -44,7 +38,7 @@ async fn once(d: &Arc<Daemon>, failed: &mut HashMap<String, Instant>) {
     if limit == 0 {
         return;
     }
-    let now = now_ms() + later_ms().unwrap_or(0);
+    let now = now_ms();
     let old = |t: u64| now.saturating_sub(t) > limit;
     failed.retain(|_, t| t.elapsed() < RETRY);
     for rec in d.db(|s| s.pockets()).unwrap_or_default() {
@@ -61,6 +55,10 @@ async fn once(d: &Arc<Daemon>, failed: &mut HashMap<String, Instant>) {
         {
             continue;
         }
+        if !crate::memory::plenty(d) {
+            // It can wait; no other VM should have to sleep for this.
+            break;
+        }
         if let Err(e) = look(d, &rec).await {
             tracing::warn!(
                 "{}: unused for long; it could not be checked for unapplied changes: {}",
@@ -75,50 +73,49 @@ async fn once(d: &Arc<Daemon>, failed: &mut HashMap<String, Instant>) {
         tokio::task::spawn_blocking(move || crate::templates::drop_unused(&d, limit, now)).await;
 }
 
-/// Deletes the VM, or puts it back as it was if it holds unapplied work.
-async fn look(d: &Arc<Daemon>, rec: &PocketRecord) -> R<()> {
-    let name = &rec.info.name;
-    let used = rec.info.last_active_at;
-    match rec.info.state {
-        PocketState::Stopped => d.start(name).await.map(drop)?,
-        _ => d.wake(name).await.map(drop)?,
+/// Ends the look, also when it fails in the middle.
+struct Look<'a>(&'a Daemon, &'a str);
+
+impl Drop for Look<'_> {
+    fn drop(&mut self) {
+        self.0.looked_at.lock().unwrap().remove(self.1);
     }
-    let touched = d.find(name)?.info.last_active_at;
-    let work = crate::project::unapplied(d, name).await;
-    let lock = d.op_lock(&rec.info.id);
-    let guard = lock.lock().await;
-    let now = d.find(name)?;
-    if now.info.last_active_at != touched || attached(d, &now).await {
-        // Someone came back to it just now.
+}
+
+/// Deletes the VM, or puts it back as it was if it holds unapplied work. Its lock is held all
+/// the time, so nobody can come back to it in between; they wait and find it as they left it.
+async fn look(d: &Arc<Daemon>, old: &PocketRecord) -> R<()> {
+    let (id, name) = (&old.info.id, &old.info.name);
+    let lock = d.op_lock(id);
+    let _guard = lock.lock().await;
+    let rec = d.find(name)?;
+    if (&rec.info.state, rec.info.last_active_at) != (&old.info.state, old.info.last_active_at) {
         return Ok(());
     }
+    d.looked_at.lock().unwrap().insert(id.clone());
+    let _look = Look(d, id);
+    // Without a first session: what the project starts on its own is for its user.
+    let whole = match rec.info.state {
+        PocketState::Stopped => d.start_locked(name, None).await.map(|_| false)?,
+        _ => d.resume_locked(&rec, None).await?,
+    };
+    let work = crate::project::unapplied(d, name).await;
+    let now = d.find(name)?;
     if matches!(work, Ok(None)) {
         tracing::info!("{name}: unused for long and without unapplied changes; removed");
         return d.remove_locked(&now).await;
     }
-    drop(guard);
-    match rec.info.state {
-        PocketState::Stopped => d.stop(name).await.map(drop)?,
-        _ => d.hibernate(name).await.map(drop)?,
+    if whole {
+        d.hibernate_locked(&now).await?;
+    } else {
+        d.stop_locked(&now).await?;
     }
-    d.db(|s| s.touch(&rec.info.id, used))?;
+    d.db(|s| s.touch(id, rec.info.last_active_at))?;
     if let Some(why) = work? {
         tracing::info!("{name}: unused for long, but kept: {why}");
         let mut meta = Daemon::meta(&d.find(name)?);
-        meta.kept_since = Some(used);
-        d.save_meta(&rec.info.id, &meta)?;
+        meta.kept_since = Some(rec.info.last_active_at);
+        d.save_meta(id, &meta)?;
     }
     Ok(())
-}
-
-async fn attached(d: &Daemon, rec: &PocketRecord) -> bool {
-    use pocket_proto::guest::{HostReq, Reply};
-    let Some(live) = d.live(&rec.info.id) else {
-        return false;
-    };
-    let ask = live.guest.request(HostReq::SessionList);
-    match tokio::time::timeout(Duration::from_secs(5), ask).await {
-        Ok(Ok(Reply::Sessions(l))) => l.iter().any(|s| s.attached > 0),
-        _ => true,
-    }
 }

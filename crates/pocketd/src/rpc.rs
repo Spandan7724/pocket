@@ -14,31 +14,38 @@ use crate::daemon::{Daemon, err};
 use crate::lease::Lease;
 use crate::{doctor, presets, secrets};
 
+/// The next connection, if it is from a program of this user.
+pub async fn accept(l: &UnixListener) -> Option<UnixStream> {
+    let s = match l.accept().await {
+        Ok((s, _)) => s,
+        Err(e) => {
+            tracing::warn!("accept: {e}");
+            // Out of files, say: trying again at once would only keep the CPU busy.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            return None;
+        }
+    };
+    // POCKETD_TEST_PEER_UID exercises the rejection path in tests (no second user).
+    let uid = std::env::var("POCKETD_TEST_PEER_UID")
+        .ok()
+        .and_then(|u| u.parse().ok())
+        .unwrap_or_else(|| unsafe { libc::getuid() });
+    match s.peer_cred() {
+        Ok(c) if c.uid() == uid => Some(s),
+        Ok(c) => {
+            tracing::warn!("rejected connection from uid {}", c.uid());
+            None
+        }
+        Err(e) => {
+            tracing::warn!("peer credentials: {e}");
+            None
+        }
+    }
+}
+
 pub async fn serve(d: Arc<Daemon>, l: UnixListener, stop: Arc<tokio::sync::Notify>) {
     loop {
-        let s = match l.accept().await {
-            Ok((s, _)) => s,
-            Err(e) => {
-                tracing::warn!("accept: {e}");
-                continue;
-            }
-        };
-        // POCKETD_TEST_PEER_UID exercises the rejection path in tests (no second user).
-        let uid = std::env::var("POCKETD_TEST_PEER_UID")
-            .ok()
-            .and_then(|u| u.parse().ok())
-            .unwrap_or_else(|| unsafe { libc::getuid() });
-        match s.peer_cred() {
-            Ok(c) if c.uid() == uid => {}
-            Ok(c) => {
-                tracing::warn!("rejected connection from uid {}", c.uid());
-                continue;
-            }
-            Err(e) => {
-                tracing::warn!("peer credentials: {e}");
-                continue;
-            }
-        }
+        let Some(s) = accept(&l).await else { continue };
         let (d, stop) = (d.clone(), stop.clone());
         tokio::spawn(async move {
             if let Err(e) = connection(d, s, stop).await {

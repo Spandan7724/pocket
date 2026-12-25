@@ -4,6 +4,8 @@
 //! Everything decoded on the host from a guest is hostile: use [`frame::decode`] (or
 //! [`frame::FrameReader`]), which size-limits, rejects trailing bytes and validates.
 
+#[cfg(feature = "rpc")]
+pub mod api;
 pub mod frame;
 pub mod guest;
 #[cfg(feature = "rpc")]

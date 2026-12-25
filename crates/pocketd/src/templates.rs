@@ -900,7 +900,13 @@ pub async fn save(d: &Arc<Daemon>, pocket: &str, name: &str) -> R<pocket_proto::
         .ok_or_else(|| err(ErrorCode::Internal, "saved template vanished"))
 }
 
-/// A saved template by name.
+pub fn is_saved(d: &Daemon, name: &str) -> R<bool> {
+    let all = d.db(|s| s.templates())?;
+    Ok(all
+        .iter()
+        .any(|t| t.kind == "saved" && t.name.as_deref() == Some(name)))
+}
+
 /// A saved template and whether its memory is still usable; its disk always is.
 pub fn saved(d: &Daemon, name: &str) -> R<(Template, bool)> {
     let rec = d

@@ -6,8 +6,9 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
 
 use pocket_proto::frame::{recv, send};
 use pocket_proto::guest::{ErrorKind, ExecIn, ExecOut, ExitStatus, GuestError, PtySize};
@@ -37,6 +38,21 @@ pub fn running() -> Vec<String> {
         .map(|(_, pid)| crate::process::program(pid))
         .filter(|n| n != "pocket-guest")
         .collect()
+}
+
+pub fn attended() -> bool {
+    !ATTACHED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty()
+}
+
+/// Only to its group: that id is not given to anyone else while a member is left.
+pub fn signal(id: u64, signal: i32) -> Result<(), GuestError> {
+    let l = ATTACHED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let gone = || GuestError::new(ErrorKind::NotFound, format!("command {id} has ended"));
+    let (_, pid) = l.into_iter().find(|(i, _)| *i == id).ok_or_else(gone)?;
+    sys::kill(-pid, signal).map_err(|_| gone())
 }
 
 pub fn start(
@@ -121,7 +137,9 @@ pub fn attach_io(id: u64, conn: File) {
     }
     let outputs = std::mem::take(&mut e.outputs);
     let status = e.status;
-    let pump = std::thread::spawn(move || pump_output(outputs, status, out_conn));
+    let keep = Arc::new(AtomicBool::new(false));
+    let kept = keep.clone();
+    let pump = std::thread::spawn(move || pump_output(outputs, status, out_conn, &kept));
 
     let mut stdin = e.stdin.take();
     let input = e.pty.as_ref().and_then(|p| p.try_clone().ok());
@@ -146,6 +164,7 @@ pub fn attach_io(id: u64, conn: File) {
                 }
             }
             ExecIn::CloseStdin => stdin = None,
+            ExecIn::KeepRunning => keep.store(true, Ordering::SeqCst),
             // To the whole group, as a terminal does: the command may be a shell that waits.
             ExecIn::Signal(sig) => {
                 if sys::kill(-e.pid, sig).is_err() {
@@ -160,11 +179,16 @@ pub fn attach_io(id: u64, conn: File) {
         }
     }
     drop(stdin);
+    let forget = || {
+        let mut l = ATTACHED.lock().unwrap_or_else(|e| e.into_inner());
+        l.retain(|(i, _)| *i != id);
+    };
+    if keep.load(Ordering::SeqCst) {
+        // Nobody waits for it any more, so it alone does not keep the VM awake.
+        forget();
+    }
     let _ = pump.join();
-    ATTACHED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|(i, _)| *i != id);
+    forget();
 }
 
 /// The most a pipe holds on Linux without privileges.
@@ -172,7 +196,13 @@ const MAX_PIPE: usize = 1 << 20;
 
 /// Ends with the command. What it left running may hold its output open for ever; from then on
 /// that is read and dropped, so that nothing there breaks on a closed pipe.
-fn pump_output(mut outputs: Vec<(File, bool)>, status: Receiver<ExitStatus>, conn: File) {
+fn pump_output(
+    mut outputs: Vec<(File, bool)>,
+    status: Receiver<ExitStatus>,
+    conn: File,
+    keep: &AtomicBool,
+) {
+    let mut left = false;
     let mut buf = vec![0u8; CHUNK];
     let mut ended: Option<ExitStatus> = None;
     // Of what is still in the pipes then, at most this much: something may go on writing.
@@ -223,8 +253,11 @@ fn pump_output(mut outputs: Vec<(File, bool)>, status: Receiver<ExitStatus>, con
                     } else {
                         ExecOut::Stdout(data)
                     };
-                    if send(&mut &conn, &msg).is_err() {
-                        return;
+                    if !left && send(&mut &conn, &msg).is_err() {
+                        if !keep.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        left = true;
                     }
                 }
             }

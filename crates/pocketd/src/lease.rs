@@ -3,13 +3,14 @@
 //! the connection open, and a restart of pocketd closes it without anything being over.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use pocket_proto::rpc::PocketInfo;
 use pocket_store::PocketRecord;
 use pocket_vmm::process;
 use tokio::net::UnixStream;
 
-use crate::daemon::Daemon;
+use crate::daemon::{Daemon, R, now_ms};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Process {
@@ -138,6 +139,51 @@ pub fn watch(d: &Arc<Daemon>, rec: &PocketRecord) {
         let _ = process::wait_exit(p.pid, p.started).await;
         if let Some(d) = weak.upgrade() {
             remove(&d, id, "its program ended");
+        }
+    });
+}
+
+/// Deletes the VM `ms` from now, whoever uses it then.
+pub fn end_after(d: &Arc<Daemon>, id: &str, ms: u64) -> R<()> {
+    let at = now_ms().saturating_add(ms);
+    let list = d.db(|s| s.pockets())?;
+    if let Some(rec) = list.iter().find(|r| r.info.id == id) {
+        let mut meta = Daemon::meta(rec);
+        meta.ends_at_ms = Some(at);
+        d.save_meta(id, &meta)?;
+        end_at(d, id.to_string(), at);
+    }
+    Ok(())
+}
+
+/// Takes up the time limits given before pocketd was started.
+pub fn watch_ends(d: &Arc<Daemon>) {
+    for rec in d.db(|s| s.pockets()).unwrap_or_default() {
+        if let Some(at) = Daemon::meta(&rec).ends_at_ms {
+            end_at(d, rec.info.id, at);
+        }
+    }
+}
+
+fn end_at(d: &Arc<Daemon>, id: String, at: u64) {
+    let weak = Arc::downgrade(d);
+    tokio::spawn(async move {
+        loop {
+            // By the clock on the wall: the computer may sleep.
+            let left = at.saturating_sub(now_ms());
+            if left == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(left.min(30_000))).await;
+        }
+        let Some(d) = weak.upgrade() else { return };
+        let list = d.db(|s| s.pockets()).unwrap_or_default();
+        let Some(rec) = list.into_iter().find(|r| r.info.id == id) else {
+            return;
+        };
+        tracing::info!("{}: its time is up", rec.info.name);
+        if let Err(e) = d.remove(&rec.info.name).await {
+            tracing::warn!("{}: remove: {}", rec.info.name, e.message);
         }
     });
 }

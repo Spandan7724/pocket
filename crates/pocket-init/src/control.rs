@@ -313,6 +313,11 @@ fn handle(id: u64, req: HostReq) -> Result<Reply, GuestError> {
         HostReq::HostPort { port } => crate::hostport::set(port)
             .map(|()| Reply::Done)
             .map_err(io_err("host port")),
+        HostReq::ExecSignal { exec_id, signal } => {
+            exec::signal(exec_id, signal).map(|()| Reply::Done)
+        }
+        HostReq::Listens { port } => Ok(Reply::Yes(crate::ports::listens(port))),
+        HostReq::Attended => Ok(Reply::Yes(exec::attended() || crate::ports::in_use())),
         HostReq::Running => {
             let mut l = session::foreground();
             l.extend(exec::running());

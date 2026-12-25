@@ -41,11 +41,20 @@ pub fn err(code: ErrorCode, msg: impl Into<String>) -> RpcError {
     RpcError::new(code, msg)
 }
 
+/// Tests let days pass with this.
+pub fn test_later_ms() -> Option<u64> {
+    static LATER: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *LATER.get_or_init(|| {
+        let v = std::env::var("POCKETD_TEST_LATER").ok()?;
+        pocket_proto::rpc::parse_duration_ms(&v)
+    })
+}
+
 pub fn now_ms() -> u64 {
-    SystemTime::now()
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_millis() as u64);
+    now + test_later_ms().unwrap_or(0)
 }
 
 pub fn random_bytes(n: usize) -> Vec<u8> {
@@ -145,6 +154,9 @@ pub struct Daemon {
     approval_seq: AtomicU64,
     /// Sessions (VM id, name) given to a terminal, for as long as its connection lasts.
     pub handed: Mutex<Vec<(String, String)>>,
+    /// Old VMs that run only to be looked at (`expiry.rs`), by id. Their lock is held meanwhile,
+    /// and whoever wants one waits for it.
+    pub looked_at: Mutex<std::collections::HashSet<String>>,
     ca: Mutex<Option<Arc<pocket_net::ca::Ca>>>,
     tls: std::sync::OnceLock<Arc<rustls::ClientConfig>>,
 }
@@ -242,6 +254,9 @@ pub struct Meta {
     /// The process a throw-away VM belongs to; it goes when that ends.
     #[serde(default)]
     pub owner: Option<crate::lease::Process>,
+    /// When it is deleted, whatever it holds (`timeout` of the API).
+    #[serde(default)]
+    pub ends_at_ms: Option<u64>,
     /// What a first session runs instead of a shell.
     #[serde(default)]
     pub command: Option<Vec<String>>,
@@ -349,6 +364,7 @@ impl Daemon {
             approvals: Mutex::new(vec![]),
             approval_seq: AtomicU64::new(1),
             handed: Mutex::new(vec![]),
+            looked_at: Default::default(),
             ca: Mutex::new(None),
             tls: std::sync::OnceLock::new(),
             activity: Mutex::new(HashMap::new()),
@@ -699,7 +715,11 @@ impl Daemon {
                 .memory_mib
                 .unwrap_or(size.memory_mib)
                 .clamp(256, 1 << 20),
-            disk_bytes: req.disk_mib.unwrap_or(size.disk_mib).clamp(1024, 1 << 24) << 20,
+            disk_bytes: req
+                .disk_mib
+                .unwrap_or(size.disk_mib)
+                .clamp(1024, crate::config::MAX_DISK_MIB)
+                << 20,
         };
         let shape = match &saved {
             Some(t) => t.meta.shape,
@@ -1128,14 +1148,19 @@ impl Daemon {
         layers: &Layers,
         launch: Launch<'_>,
     ) -> R<Arc<Live>> {
-        let (id, name, mib) = (&rec.info.id, &rec.info.name, rec.info.memory_mib);
-        crate::memory::make_room(self, id, name, mib, &|_| ()).await?;
+        self.make_room(rec).await?;
         let live = self.boot_now(rec, layers, launch).await;
-        crate::memory::booted(self, id);
+        crate::memory::booted(self, &rec.info.id);
         live
     }
 
-    async fn boot_now(
+    pub(crate) async fn make_room(self: &Arc<Self>, rec: &PocketRecord) -> R<()> {
+        let (id, name, mib) = (&rec.info.id, &rec.info.name, rec.info.memory_mib);
+        crate::memory::make_room(self, id, name, mib, &|_| ()).await
+    }
+
+    /// Without asking whether there is memory for it.
+    pub(crate) async fn boot_now(
         self: &Arc<Self>,
         rec: &PocketRecord,
         layers: &Layers,
@@ -1807,15 +1832,25 @@ impl Daemon {
             drop(_g);
             return self.resume(&rec.info.name).await;
         }
+        self.start_locked(name, Some(t)).await
+    }
+
+    /// `first`: the terminal of its first session, if there is to be one at all.
+    pub(crate) async fn start_locked(
+        self: &Arc<Self>,
+        name: &str,
+        first: Option<Option<&Terminal>>,
+    ) -> R<PocketInfo> {
+        let rec = self.find(name)?;
         let layers = presets::layers_of(self, &rec.info)?;
-        // The state may have changed while this waited for the lock.
-        let rec = self.find(&rec.info.name)?;
         self.end_leftover(&rec).await?;
         let rec = self.with_wanted(rec)?;
         let live = self.boot(&rec, &layers, Launch::Cold).await?;
         self.db(|s| s.set_image_digest(&rec.info.id, &layers.base.digest))?;
-        crate::provision::settings(self, &live).await?;
-        self.first_session(&rec, &live, t).await?;
+        if let Some(t) = first {
+            crate::provision::settings(self, &live).await?;
+            self.first_session(&rec, &live, t).await?;
+        }
         self.set_state(&rec, PocketState::Running)?;
         Ok(self.info(self.find(&rec.info.name)?))
     }
@@ -1901,8 +1936,11 @@ impl Daemon {
                      `pocket config --disk SIZE`",
                 ));
             }
-            if mib > 1 << 24 {
-                return Err(err(ErrorCode::BadRequest, "a disk can have at most 16 TB"));
+            if mib > crate::config::MAX_DISK_MIB {
+                return Err(err(
+                    ErrorCode::BadRequest,
+                    "a disk has to be smaller than 16 TB",
+                ));
             }
             meta.own_disk_mib = Some(mib);
         }
@@ -1984,20 +2022,23 @@ impl Daemon {
         let rec = self.find(name)?;
         let lock = self.op_lock(&rec.info.id);
         let _g = lock.lock().await;
-        let rec = self.find(&rec.info.name)?;
+        self.stop_locked(&self.find(&rec.info.name)?).await
+    }
+
+    pub(crate) async fn stop_locked(self: &Arc<Self>, rec: &PocketRecord) -> R<PocketInfo> {
         if matches!(rec.info.state, PocketState::Broken { .. }) {
-            self.end_leftover(&rec).await?;
+            self.end_leftover(rec).await?;
         } else if rec.info.state != PocketState::Hibernated {
-            let live = self.running(&rec)?;
+            let live = self.running(rec)?;
             self.shutdown_live(&live).await?;
             self.live.lock().unwrap().remove(&rec.info.id);
         }
         self.db(|s| s.set_vm(&rec.info.id, None))?;
         crate::lifecycle::remove_hibernations(self, &rec.info.id, None);
-        let mut m = Self::meta(&rec);
+        let mut m = Self::meta(rec);
         m.hibernation = None;
         self.save_meta(&rec.info.id, &m)?;
-        self.set_state(&rec, PocketState::Stopped)?;
+        self.set_state(rec, PocketState::Stopped)?;
         crate::images::spawn_auto(self);
         Ok(self.info(self.find(&rec.info.name)?))
     }

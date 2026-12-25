@@ -65,6 +65,11 @@ impl Paths {
         self.runtime.join("pocketd.sock")
     }
 
+    /// For programs (`api.rs`).
+    pub fn api_socket(&self) -> PathBuf {
+        self.runtime.join("api.sock")
+    }
+
     pub fn db(&self) -> PathBuf {
         self.data.join("state.db")
     }

@@ -25,24 +25,12 @@ pub struct RunArgs {
     command: Vec<String>,
 }
 
-/// `PATH` as in a login shell; what an image's profile prints is not the command's output.
-const PROFILE: &str = "[ -r /etc/profile ] && . /etc/profile >/dev/null 2>&1 </dev/null; ";
-
-fn argv(command: Vec<String>) -> Vec<String> {
-    let script = match command.as_slice() {
-        [_] => {
-            "if command -v bash >/dev/null 2>&1; then exec bash -c \"$1\"; else exec sh -c \"$1\"; fi"
-        }
-        _ => "exec \"$@\"",
-    };
-    let mut v = vec![
-        "/bin/sh".into(),
-        "-c".into(),
-        format!("{PROFILE}{script}"),
-        "sh".into(),
-    ];
-    v.extend(command);
-    v
+fn argv(mut command: Vec<String>) -> Vec<String> {
+    use pocket_proto::api::{Command, argv};
+    argv(match command.len() {
+        1 => Command::Line(command.remove(0)),
+        _ => Command::Args(command),
+    })
 }
 
 pub fn run(c: &mut Client, a: RunArgs, json: bool) -> Result<u8> {
@@ -126,7 +114,7 @@ mod tests {
     #[test]
     fn one_argument_is_a_line_for_a_shell_and_several_are_passed_as_they_are() {
         let one = super::argv(vec!["a && b".into()]);
-        assert!(one[2].ends_with("fi") && one[2].contains("bash -c \"$1\""));
+        assert!(one[2].contains("bash -c \"$1\""));
         assert_eq!(one[4..], ["a && b"]);
         let two = super::argv(vec!["echo".into(), "$x;".into()]);
         assert!(two[2].ends_with("exec \"$@\""));

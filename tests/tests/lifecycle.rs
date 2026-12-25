@@ -1,5 +1,6 @@
 //! S7: limited memory, VMs nobody uses, disks that grow, and a pocketd that ends in the middle.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -79,6 +80,7 @@ fn idle_vms_sleep_for_others_and_busy_ones_never() {
     ] {
         let said = String::from_utf8_lossy(&refused.stderr).replace("\n  │ ", " ");
         assert_eq!(refused.status.code(), Some(7), "{said}");
+        assert_eq!(state(&env, "first").as_deref(), Some("Hibernated"));
         for part in [
             "not enough memory for",
             "`total_memory` in the settings leaves",
@@ -95,12 +97,52 @@ fn idle_vms_sleep_for_others_and_busy_ones_never() {
         assert_eq!(state(&env, vm).as_deref(), Some("Running"), "{vm}");
     }
 
-    // The fix it names works, and what slept goes on.
+    // The fixes it names work, without a new pocketd, and what slept goes on.
+    let text = std::fs::read_to_string(env.config()).unwrap();
+    std::fs::write(env.config(), text.replace("1150M", "1540M")).unwrap();
+    assert!(new(&env, "fourth").status.success());
+    env.ok(&["stop", "fourth"]);
+    std::fs::write(env.config(), text).unwrap();
     env.ok(&["stop", "third"]);
     assert_eq!(
         env.ok(&["exec", "first", "--", "cat", "/dev/shm/a"]).trim(),
         "kept"
     );
+}
+
+/// Quiet, but sleep would cut them off or was ruled out.
+#[test]
+fn waiting_commands_and_vms_told_never_to_sleep_stay_awake() {
+    let Some(env) = env("awake", "total_memory = \"1530M\"\n") else {
+        return;
+    };
+    assert!(new(&env, "waits").status.success());
+    let mut c = env.cmd("pocket");
+    c.args(["exec", "waits", "--", "sh", "-c", "sleep 25; echo waited"]);
+    let waits = c
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let never = project(&env, "never");
+    let toml = "version = 1\n[idle]\nhibernate_after = \"never\"\n";
+    std::fs::write(never.join("pocket.toml"), toml).unwrap();
+    env.ok(&[
+        "new",
+        "never",
+        "--folder",
+        never.to_str().unwrap(),
+        "--detach",
+    ]);
+    assert!(new(&env, "idle").status.success());
+    std::thread::sleep(Duration::from_secs(4));
+
+    assert!(new(&env, "next").status.success());
+    let states = |vms: [&str; 3]| vms.map(|vm| state(&env, vm).unwrap());
+    let awake = states(["waits", "never", "idle"]);
+    assert_eq!(awake, ["Running", "Running", "Hibernated"]);
+    let o = waits.wait_with_output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "waited\n");
 }
 
 #[test]
@@ -174,8 +216,29 @@ fn unused_folder_vms_go_after_thirty_days_unless_they_hold_work() {
     let gone = project(&env, "gone");
     shell(&mut enter(&env, &gone), "true");
     std::fs::remove_dir_all(&gone).unwrap();
+    // Gone, too, but the only copy of a stash is in the VM.
+    let lost = project(&env, "lost");
+    git(&lost, &["init", "-q", "-b", "main"]);
+    git(&lost, &["add", "."]);
+    git(&lost, &["commit", "-qm", "first"]);
+    shell(&mut enter(&env, &lost), "echo two > a.txt && git stash");
+    std::fs::remove_dir_all(&lost).unwrap();
+    // A repository without a commit has no HEAD.
+    let empty = project(&env, "empty");
+    git(&empty, &["init", "-q", "-b", "main"]);
+    shell(&mut enter(&env, &empty), "true");
+    // What a project starts on its own does not run for the look, or this would have a new file.
+    let starts = project(&env, "starts");
+    let toml = "version = 1\n[sandbox]\ndefault_session = \"./dev.sh\"\n";
+    let script = starts.join("dev.sh");
+    std::fs::write(&script, "#!/bin/sh\ndate > ran\nexec bash\n").unwrap();
+    std::fs::set_permissions(&script, PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::write(starts.join("pocket.toml"), toml).unwrap();
+    shell(&mut enter(&env, &starts), "rm ran");
     assert!(new(&env, "named").status.success());
-    let all = ["clean", "build", "edited", "stash", "same", "gone", "named"];
+    let all = [
+        "clean", "build", "edited", "stash", "same", "gone", "lost", "starts", "empty", "named",
+    ];
     for (i, vm) in all.iter().enumerate() {
         // Asleep or stopped makes no difference.
         env.ok(&[if i % 2 == 0 { "hibernate" } else { "stop" }, vm]);
@@ -186,6 +249,7 @@ fn unused_folder_vms_go_after_thirty_days_unless_they_hold_work() {
         l.iter().find(|p| p["name"] == vm).unwrap()["last_active_at"].clone()
     };
     let before = used(&env, "edited");
+    let slept = ["edited", "stash", "lost", "named"].map(|vm| (vm, state(&env, vm)));
     env.ok(&["daemon", "stop"]);
 
     let env = env.set("POCKETD_TEST_LATER", "29d");
@@ -199,19 +263,19 @@ fn unused_folder_vms_go_after_thirty_days_unless_they_hold_work() {
     let env = env.set("POCKETD_TEST_LATER", "31d");
     let left = |vm: &str| state(&env, vm);
     wait("old VMs removed", 60, || {
-        ["clean", "build", "same", "gone"]
+        ["clean", "build", "same", "gone", "starts", "empty"]
             .iter()
             .all(|v| left(v).is_none())
     });
     wait("the others looked at", 60, || {
-        ["edited", "stash"].iter().all(|v| {
+        ["edited", "stash", "lost"].iter().all(|v| {
             env.log()
                 .contains(&format!("{v}: unused for long, but kept"))
         })
     });
-    assert_eq!(left("edited").as_deref(), Some("Hibernated"));
-    assert_eq!(left("stash").as_deref(), Some("Stopped"));
-    assert_eq!(left("named").as_deref(), Some("Hibernated"));
+    for (vm, was) in &slept {
+        assert_eq!(&left(vm), was, "{vm} is put back as it was");
+    }
     assert_eq!(used(&env, "edited"), before, "being looked at is not use");
     // They are looked at once, not every hour.
     std::thread::sleep(Duration::from_secs(3));
@@ -233,7 +297,41 @@ fn unused_folder_vms_go_after_thirty_days_unless_they_hold_work() {
         "two\n"
     );
     env.ok(&["stop", "edited"]);
-    wait("the applied one removed", 60, || left("edited").is_none());
+    env.ok(&["daemon", "stop"]);
+    let env = env.set("POCKETD_TEST_LATER", "62d");
+    wait("the applied one removed", 60, || {
+        state(&env, "edited").is_none()
+    });
+    assert!(state(&env, "stash").is_some());
+}
+
+/// Someone comes back after a month, just when pocket looks at the VM.
+#[test]
+fn coming_back_during_the_look_waits_and_finds_everything() {
+    let Some(env) = env("back", "") else { return };
+    let dirs = ["one", "two"].map(|n| project(&env, n));
+    for dir in &dirs {
+        shell(
+            &mut enter(&env, dir),
+            "head -c 60M /dev/urandom > big && echo mine > ~/note",
+        );
+    }
+    env.ok(&["stop", "one"]);
+    env.ok(&["hibernate", "two"]);
+    env.ok(&["daemon", "stop"]);
+    let env = env.set("POCKETD_TEST_LATER", "31d");
+    for (vm, dir) in ["one", "two"].iter().zip(&dirs) {
+        wait("the look", 60, || {
+            state(&env, vm).as_deref() == Some("Running")
+        });
+        let said = shell(&mut enter(&env, dir), "cat ~/note && ls -s big");
+        assert!(said.contains("mine"), "{said}");
+        assert_eq!(
+            state(&env, vm).as_deref(),
+            Some("Running"),
+            "it is in use again"
+        );
+    }
 }
 
 #[test]
@@ -265,6 +363,9 @@ fn a_disk_grows_with_everything_on_it_and_never_shrinks() {
         said.contains("web has a disk of 2 GB, and a disk can only grow"),
         "{said}"
     );
+
+    // More than a file on ext4 can hold; it would not start again.
+    assert_eq!(set("16384G").status.code(), Some(2));
 
     let o = set("30G");
     let said = String::from_utf8_lossy(&o.stdout).into_owned();

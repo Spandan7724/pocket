@@ -13,8 +13,6 @@ pub struct DaemonConfig {
     pub idle_pause_ms: u64,
     pub idle_hibernate_ms: u64,
     pub idle_tick_ms: u64,
-    /// The most memory all VMs together may use; without it, what the host has to spare.
-    pub total_memory_mib: Option<u64>,
     /// Folder VMs unused for this long are deleted; 0 = never.
     pub delete_after_ms: u64,
 }
@@ -28,7 +26,6 @@ impl Default for DaemonConfig {
             idle_pause_ms: 30 * 60_000,
             idle_hibernate_ms: 2 * 3_600_000,
             idle_tick_ms: 2_000,
-            total_memory_mib: None,
             delete_after_ms: 30 * 24 * 3_600_000,
         }
     }
@@ -98,6 +95,19 @@ pub const VM: VmSize = VmSize {
     disk_mib: crate::daemon::DEFAULT_DISK_MIB,
 };
 
+/// The most memory all VMs together may use; without it, what the host has to spare. Read each
+/// time: a refusal says to raise it.
+pub fn total_memory_mib() -> Option<u64> {
+    let doc = settled().ok()??;
+    doc.get("vm")?
+        .get("total_memory")?
+        .as_str()
+        .and_then(parse_mib)
+}
+
+/// The largest file ext4 can hold, 16 TiB, is one block less than that.
+pub const MAX_DISK_MIB: u64 = (1 << 24) - 1;
+
 /// `[vm]`. `None`: the file cannot be read and never could.
 pub fn vm_size() -> Option<VmSize> {
     let doc = settled().ok()?;
@@ -118,7 +128,7 @@ fn vm_size_from(doc: &toml_edit::DocumentMut, other: VmSize) -> VmSize {
             .filter(|n| (256..=1 << 20).contains(n))
             .unwrap_or(other.memory_mib),
         disk_mib: mib("disk")
-            .filter(|n| (1024..=1 << 24).contains(n))
+            .filter(|n| (1024..=MAX_DISK_MIB).contains(n))
             .unwrap_or(other.disk_mib),
     }
 }
@@ -416,9 +426,6 @@ impl DaemonConfig {
             get("idle", "delete_after").and_then(|v| v.as_str().and_then(parse_duration_ms))
         {
             self.delete_after_ms = v;
-        }
-        if let Some(v) = get("vm", "total_memory").and_then(|v| v.as_str().and_then(parse_mib)) {
-            self.total_memory_mib = Some(v);
         }
     }
 

@@ -140,7 +140,19 @@ const LARGE: &[(&str, Need)] = &[
     ),
     (
         "lifecycle::idle_vms_sleep_for_others_and_busy_ones_never",
-        need(750, 1300),
+        need(1000, 1500),
+    ),
+    (
+        "lifecycle::waiting_commands_and_vms_told_never_to_sleep_stay_awake",
+        need(1000, 1500),
+    ),
+    (
+        "lifecycle::unused_folder_vms_go_after_thirty_days_unless_they_hold_work",
+        need(2000, 2800),
+    ),
+    (
+        "lifecycle::coming_back_during_the_look_waits_and_finds_everything",
+        need(1200, 1000),
     ),
     (
         "lifecycle::many_starts_at_once_do_not_get_the_same_memory",

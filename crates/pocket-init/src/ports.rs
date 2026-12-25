@@ -7,6 +7,7 @@ use std::fs::File;
 use std::io::Read;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use pocket_proto::frame::send;
@@ -42,6 +43,10 @@ fn listening(skip: &[u16]) -> BTreeSet<(u16, u64)> {
         }
     }
     out
+}
+
+pub fn listens(port: u16) -> bool {
+    listening(&[]).iter().any(|(p, _)| *p == port)
 }
 
 /// Command name of the process holding socket `inode`.
@@ -110,7 +115,20 @@ pub fn start_watcher(skip: Vec<u16>) {
     });
 }
 
+/// Connections from the host into the VM. pocketd does not see those of `pocket ssh`.
+static OPEN: AtomicUsize = AtomicUsize::new(0);
+
+pub fn in_use() -> bool {
+    OPEN.load(Ordering::SeqCst) > 0
+}
+
 pub fn forward(port: u16, conn: File) {
+    OPEN.fetch_add(1, Ordering::SeqCst);
+    connect(port, conn);
+    OPEN.fetch_sub(1, Ordering::SeqCst);
+}
+
+fn connect(port: u16, conn: File) {
     let addrs = [
         SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
         SocketAddr::from((Ipv6Addr::LOCALHOST, port)),

@@ -2,6 +2,7 @@
 
 mod account;
 mod agentcfg;
+mod api;
 mod bench;
 mod config;
 mod daemon;
@@ -175,16 +176,17 @@ async fn run(paths: paths::Paths) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let sock = paths.socket();
-    let _ = std::fs::remove_file(&sock);
-    let listener = match tokio::net::UnixListener::bind(&sock) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("pocketd: listen on {}: {e}", sock.display());
-            return ExitCode::FAILURE;
-        }
+    let (sock, api_sock) = (paths.socket(), paths.api_socket());
+    let listen = |sock: &std::path::Path| {
+        let _ = std::fs::remove_file(sock);
+        let l = tokio::net::UnixListener::bind(sock)
+            .inspect_err(|e| eprintln!("pocketd: listen on {}: {e}", sock.display()))?;
+        std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o600))?;
+        std::io::Result::Ok(l)
     };
-    let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
+    let (Ok(api_listener), Ok(listener)) = (listen(&api_sock), listen(&sock)) else {
+        return ExitCode::FAILURE;
+    };
     let d = daemon::Daemon::new(paths, store, backend);
     tracing::info!(
         "pocketd {} listening on {} ({} {})",
@@ -199,8 +201,10 @@ async fn run(paths: paths::Paths) -> ExitCode {
     pool::spawn(&d);
     lifecycle::spawn_idle_manager(&d);
     expiry::spawn(&d);
+    lease::watch_ends(&d);
     let stop = Arc::new(tokio::sync::Notify::new());
     let server = tokio::spawn(rpc::serve(d.clone(), listener, stop.clone()));
+    let api = tokio::spawn(api::serve(d.clone(), api_listener));
     let mut term =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
     tokio::select! {
@@ -211,9 +215,11 @@ async fn run(paths: paths::Paths) -> ExitCode {
     // VMs keep running in their own scopes; the next pocketd re-adopts them.
     tracing::info!("pocketd stopping; VMs keep running");
     server.abort();
+    api.abort();
     pool::drain(&d).await;
     d.detach_all();
     let _ = std::fs::remove_file(&sock);
+    let _ = std::fs::remove_file(&api_sock);
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     ExitCode::SUCCESS
 }

@@ -293,12 +293,24 @@ impl GuestConn {
         self.exec_stream_inner(req, true).await
     }
 
+    /// The input and output of a command that was started.
+    pub async fn exec_io(&self, exec_id: u64) -> Result<UnixStream, GuestConnError> {
+        use pocket_proto::guest::{STREAM_PORT, StreamAck, StreamOpen};
+        let mut s = vsock::connect_async(&self.vsock_uds, STREAM_PORT).await?;
+        s.write_all(&encode(&StreamOpen::ExecIo { exec_id })?)
+            .await?;
+        match read_frame::<StreamAck>(&mut s).await? {
+            Some(StreamAck(Ok(()))) => Ok(s),
+            Some(StreamAck(Err(e))) => Err(GuestConnError::Guest(e)),
+            None => Err(GuestConnError::Closed),
+        }
+    }
+
     async fn exec_stream_inner(
         &self,
         req: ExecReq<'_>,
         close_stdin: bool,
     ) -> Result<UnixStream, GuestConnError> {
-        use pocket_proto::guest::{STREAM_PORT, StreamAck, StreamOpen};
         let (id, reply) = self
             .request_id(
                 HostReq::Exec {
@@ -315,14 +327,7 @@ impl GuestConn {
         if !matches!(reply, Reply::ExecStarted { .. }) {
             return Err(GuestConnError::Handshake(format!("{reply:?}")));
         }
-        let mut s = vsock::connect_async(&self.vsock_uds, STREAM_PORT).await?;
-        s.write_all(&encode(&StreamOpen::ExecIo { exec_id: id })?)
-            .await?;
-        match read_frame::<StreamAck>(&mut s).await? {
-            Some(StreamAck(Ok(()))) => {}
-            Some(StreamAck(Err(e))) => return Err(GuestConnError::Guest(e)),
-            None => return Err(GuestConnError::Closed),
-        }
+        let mut s = self.exec_io(id).await?;
         if !close_stdin {
             return Ok(s);
         }

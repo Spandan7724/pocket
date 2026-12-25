@@ -42,7 +42,14 @@ pub async fn enter(
             lock.lock_owned().await
         }
     };
-    let found = of_folder(d, &folder)?;
+    let mut found = of_folder(d, &folder)?;
+    if let Some(r) = &found
+        && d.looked_at.lock().unwrap().contains(&r.info.id)
+    {
+        progress("pocket is looking at this old VM; one moment");
+        drop(d.op_lock(&r.info.id).lock_owned().await);
+        found = of_folder(d, &folder)?;
+    }
     let created = found.is_none();
     let mut fresh = created;
     let name = match (found, new) {

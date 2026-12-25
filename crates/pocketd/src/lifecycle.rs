@@ -40,7 +40,7 @@ impl Daemon {
         let rec = self.find(name)?;
         let lock = self.op_lock(&rec.info.id);
         let _g = lock.lock().await;
-        self.resume_locked(&self.find(&rec.info.name)?, None)
+        self.resume_locked(&self.find(&rec.info.name)?, Some(None))
             .await?;
         Ok(self.info(self.find(&rec.info.name)?))
     }
@@ -63,29 +63,32 @@ impl Daemon {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = R<bool>> + Send + 'a>> {
         Box::pin(async move {
             let rec = self.find(name)?;
-            if !matches!(
+            let sleeps = matches!(
                 rec.info.state,
                 PocketState::Paused | PocketState::Hibernated
-            ) {
+            );
+            if !sleeps && !self.looked_at.lock().unwrap().contains(&rec.info.id) {
                 return Ok(true);
             }
             let lock = self.op_lock(&rec.info.id);
             let _g = lock.lock().await;
-            self.resume_locked(&self.find(&rec.info.name)?, t).await
+            self.resume_locked(&self.find(&rec.info.name)?, Some(t))
+                .await
         })
     }
 
-    async fn resume_locked(
+    /// `first`: see [`Daemon::start_locked`].
+    pub(crate) async fn resume_locked(
         self: &Arc<Self>,
         rec: &PocketRecord,
-        t: Option<&crate::enter::Terminal>,
+        first: Option<Option<&crate::enter::Terminal>>,
     ) -> R<bool> {
         match rec.info.state {
             PocketState::Paused => {
                 let live = self.running(rec)?;
                 self.resume_live(rec, &live).await.map(|()| true)
             }
-            PocketState::Hibernated => self.resume_hibernated(rec, t).await,
+            PocketState::Hibernated => self.resume_hibernated(rec, first).await,
             _ => Ok(true),
         }
     }
@@ -123,9 +126,22 @@ impl Daemon {
     async fn resume_hibernated(
         self: &Arc<Self>,
         rec: &PocketRecord,
-        t: Option<&crate::enter::Terminal>,
+        first: Option<Option<&crate::enter::Terminal>>,
     ) -> R<bool> {
         let started = Instant::now();
+        // Refused, it sleeps on: that says nothing about whether its memory can be used.
+        self.make_room(rec).await?;
+        let resumed = self.resume_now(rec, first, started).await;
+        crate::memory::booted(self, &rec.info.id);
+        resumed
+    }
+
+    async fn resume_now(
+        self: &Arc<Self>,
+        rec: &PocketRecord,
+        first: Option<Option<&crate::enter::Terminal>>,
+        started: Instant,
+    ) -> R<bool> {
         let meta = Self::meta(rec);
         let (dir, fp) = meta.hibernation.clone().ok_or_else(|| {
             err(
@@ -148,7 +164,7 @@ impl Daemon {
             rec.info.tools_digest.as_deref(),
         ) {
             Ok(layers) => self
-                .boot(rec, &layers, Launch::Hibernation(snap))
+                .boot_now(rec, &layers, Launch::Hibernation(snap))
                 .await
                 .map_err(|e| e.message),
             Err(e) => Err(e.message),
@@ -164,9 +180,11 @@ impl Daemon {
                     rec.info.name
                 );
                 let layers = crate::presets::layers_of(self, &rec.info)?;
-                let live = self.boot(rec, &layers, Launch::Cold).await?;
+                let live = self.boot_now(rec, &layers, Launch::Cold).await?;
                 self.db(|s| s.set_image_digest(&rec.info.id, &layers.base.digest))?;
-                self.first_session(rec, &live, t).await?;
+                if let Some(t) = first {
+                    self.first_session(rec, &live, t).await?;
+                }
             }
         }
         let _ = self.db(|s| s.touch(&rec.info.id, now_ms()));
@@ -347,11 +365,13 @@ pub struct Signals {
     pub cpu_busy: bool,
     pub net: bool,
     pub rpc: bool,
+    /// Someone waits for a command or has a connection open, however quiet.
+    pub attended: bool,
 }
 
 impl Signals {
     pub fn active(&self) -> bool {
-        self.attached || self.output || self.cpu_busy || self.net || self.rpc
+        self.attached || self.output || self.cpu_busy || self.net || self.rpc || self.attended
     }
 }
 
@@ -379,6 +399,8 @@ pub async fn longest_idle_first(d: &Daemon) -> R<Vec<PocketRecord>> {
         .into_iter()
         .filter(|r| matches!(r.info.state, PocketState::Running | PocketState::Paused))
         .filter(|r| !r.info.kind.is_leased() && hibernatable(r))
+        // `hibernate_after = "never"`
+        .filter(|r| thresholds(d, r).1 > 0)
         .collect();
     let tracks = d.tracks.lock().await;
     let active = |r: &PocketRecord| tracks.get(&r.info.id).map(|t| t.last_active);
@@ -420,6 +442,9 @@ pub fn spawn_idle_manager(d: &Arc<Daemon>) {
             let known = |id: &String| recs.iter().any(|r| &r.info.id == id);
             d.tracks.lock().await.retain(|id, _| known(id));
             for rec in &recs {
+                if d.looked_at.lock().unwrap().contains(&rec.info.id) {
+                    continue;
+                }
                 let (pause_ms, hib_ms) = thresholds(&d, rec);
                 match rec.info.state {
                     PocketState::Running => {
@@ -479,11 +504,10 @@ async fn signals(d: &Daemon, rec: &PocketRecord, live: &Live) -> (Signals, Durat
     let cpu = pocket_vmm::process::cpu_ticks(live.vm.pid, live.vm.start_time);
     let act = d.activity(&rec.info.id);
     let net_ms = act.last_ms.load(Ordering::SeqCst);
-    let sessions = tokio::time::timeout(
-        Duration::from_secs(2),
-        live.guest.request(HostReq::SessionList),
-    )
-    .await;
+    let ask = |req| tokio::time::timeout(Duration::from_secs(2), live.guest.request(req));
+    let (sessions, attended) = tokio::join!(ask(HostReq::SessionList), ask(HostReq::Attended));
+    let nobody = pocket_proto::guest::Reply::Yes(false);
+    let attended = !matches!(attended, Ok(Ok(r)) if r == nobody);
     let list = match sessions {
         Ok(Ok(pocket_proto::guest::Reply::Sessions(list))) => Some(list),
         _ => None,
@@ -538,6 +562,7 @@ async fn signals(d: &Daemon, rec: &PocketRecord, live: &Live) -> (Signals, Durat
         cpu_busy,
         net: act.open.load(Ordering::SeqCst) > 0 || net_ms != t.net_ms,
         rpc: rec.info.last_active_at != t.touched,
+        attended,
     };
     t.cpu_ticks = cpu;
     t.output_ms = output_ms;

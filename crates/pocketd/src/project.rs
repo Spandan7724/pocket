@@ -181,7 +181,7 @@ async fn guest(live: &Live, argv: &[&str]) -> R<ExecOutput> {
             user: live.user.as_deref(),
             stdin: None,
         },
-        1 << 20,
+        MAX_TOLD,
     );
     tokio::time::timeout(TIMEOUT, run)
         .await
@@ -335,7 +335,27 @@ pub fn left_out(left: &[LeftOut]) -> Option<String> {
 }
 
 const TOLD: usize = 200;
+/// The most one command in the VM may say.
+const MAX_TOLD: usize = 1 << 20;
 const BUILD: &str = "looks like build output; `!NAME/` in .gitignore takes it over";
+
+/// Enough of each kind: many of one must not hide the other.
+fn missing(told: &[u8]) -> Vec<(String, String)> {
+    let text = String::from_utf8_lossy(told);
+    let of = |what: &str, why: &str| -> Vec<(String, String)> {
+        let paths = text
+            .lines()
+            .filter_map(|l| l.strip_prefix(what)?.strip_prefix(' '));
+        let name = |p: &str| pocket_git::files::printable(p.as_bytes());
+        paths.take(TOLD).map(|p| (name(p), why.into())).collect()
+    };
+    let mut all = of("unreadable", "the VM's user cannot read it");
+    all.extend(of("build", BUILD));
+    if told.len() >= MAX_TOLD {
+        all.push(("more files".into(), "there are too many to list".into()));
+    }
+    all
+}
 
 /// Brings the VM's current files into the store. The returned tree is hostile input for
 /// [`Project::review`]; with it come files the VM's side could not send, and why.
@@ -351,19 +371,7 @@ async fn fetch(p: Project, live: &Live) -> R<(Project, String, Vec<(String, Stri
             pocket_git::files::printable(o.stderr_text().as_bytes())
         )));
     }
-    let missing = String::from_utf8_lossy(&o.stdout)
-        .lines()
-        .take(TOLD)
-        .filter_map(|l| {
-            let (what, path) = l.split_once(' ')?;
-            let why = match what {
-                "unreadable" => "the VM's user cannot read it",
-                "build" => BUILD,
-                _ => return None,
-            };
-            Some((pocket_git::files::printable(path.as_bytes()), why.into()))
-        })
-        .collect();
+    let missing = missing(&o.stdout);
     let exe = std::env::current_exe().map_err(ws)?;
     let uds = live.vm.vsock_uds.clone();
     let to = format!("refs/vm/{}/in", live.id);
@@ -743,33 +751,38 @@ pub async fn unapplied(d: &Arc<Daemon>, pocket: &str) -> R<Option<String>> {
         return Ok(None);
     }
     // Other branches and stashes; what is checked out was compared above.
-    let argv = [
-        "git",
-        "-C",
-        &live.dir,
-        "rev-list",
-        "--max-count=1000",
-        "--branches",
-        "--glob=refs/stash*",
-        "--not",
-        "HEAD",
-        "--remotes",
-    ];
-    let o = guest(&live, &argv).await?;
-    if o.status != ExitStatus::Code(0) {
-        return Err(ws("its git branches cannot be listed"));
-    }
-    let list = String::from_utf8_lossy(&o.stdout).into_owned();
+    let list = commits_besides(&live, None).await?;
     let unknown = tokio::task::spawn_blocking(move || {
         let hex = |id: &str| id.len() >= 40 && id.bytes().all(|b| b.is_ascii_hexdigit());
         let known = |id: &str| hex(id) && pocket_git::commit(&folder, id).is_some();
-        list.lines().map(str::trim).any(|id| !known(id))
+        list.iter().any(|id| !known(id))
     });
     let unknown = unknown.await.map_err(ws)?;
-    Ok(unknown.then(|| "it has commits or stashes that are not in the project".into()))
+    Ok(unknown.then(|| COMMITS.into()))
 }
 
-/// For a project whose folder is gone: whether the VM still has what it was given.
+const COMMITS: &str = "it has commits or stashes that are not in the project";
+
+/// Commits and stashes in the VM that are not in `base`, or else not in what is checked out.
+async fn commits_besides(live: &Live, base: Option<&str>) -> R<Vec<String>> {
+    // There may be no commit yet.
+    let script = "cd \"$1\" || exit; b=${2:-HEAD}; \
+                  git rev-parse -q --verify \"$b^{commit}\" >/dev/null || b=; \
+                  h=; git rev-parse -q --verify HEAD >/dev/null && h=HEAD; \
+                  git rev-list --max-count=1000 --branches --glob='refs/stash*' $h --not $b --remotes";
+    let base = base.unwrap_or_default();
+    let o = guest(live, &["/bin/sh", "-c", script, "sh", &live.dir, base]).await?;
+    if o.status != ExitStatus::Code(0) {
+        return Err(ws(format!(
+            "its git branches cannot be listed: {}",
+            o.stderr_text()
+        )));
+    }
+    let text = String::from_utf8_lossy(&o.stdout);
+    Ok(text.lines().map(|l| l.trim().to_string()).collect())
+}
+
+/// For a project whose folder is gone: whether the VM still has just what it was given.
 async fn untouched(
     d: &Arc<Daemon>,
     rec: &PocketRecord,
@@ -778,9 +791,19 @@ async fn untouched(
 ) -> R<Option<String>> {
     let _lock = folder_lock(d, folder).await;
     let project = open(d, folder, rec.info.branch.is_some())?;
-    let (p, tree, _) = fetch(project, live).await?;
-    let same = p.is_base(&rec.info.id, &tree).map_err(ws)?;
-    Ok((!same).then(|| format!("{} is gone, and the VM has changes", folder.display())))
+    let (p, tree, missing) = fetch(project, live).await?;
+    let gone = |what: &str| Ok(Some(format!("{} is gone, and {what}", folder.display())));
+    if !p.is_base(&rec.info.id, &tree).map_err(ws)? {
+        return gone("the VM has changes");
+    }
+    if let Some((path, _)) = missing.iter().find(|(_, why)| why != BUILD) {
+        return gone(&format!("{path} in the VM cannot be read"));
+    }
+    let base = rec.info.base_ref.as_deref();
+    if rec.info.branch.is_some() && !commits_besides(live, base).await?.is_empty() {
+        return gone(COMMITS);
+    }
+    Ok(None)
 }
 
 /// Commits on the VM's branch that the host does not have.
@@ -1060,5 +1083,20 @@ mod tests {
         ] {
             assert_eq!(path_inside(Path::new(host)), inside);
         }
+    }
+}
+
+#[cfg(test)]
+mod missing_tests {
+    #[test]
+    fn many_build_folders_do_not_hide_a_file_that_cannot_be_read() {
+        let mut told: String = (0..5000).map(|i| format!("build out{i}\n")).collect();
+        told.push_str("unreadable results.db\nnonsense\n");
+        let l = super::missing(told.as_bytes());
+        assert_eq!(l[0].0, "results.db");
+        assert_eq!(l.len(), 1 + super::TOLD);
+        // What did not fit may have been anything.
+        let cut = vec![b'x'; super::MAX_TOLD];
+        assert_eq!(super::missing(&cut)[0].0, "more files");
     }
 }

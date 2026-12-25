@@ -440,23 +440,8 @@ enum DaemonCmd {
 }
 
 fn parse_size_mib(s: &str) -> Result<u64> {
-    let bad = || CliError::usage(format!("invalid size {s:?}")).hint("use e.g. 4G or 512M");
-    let t = s.trim().to_ascii_uppercase();
-    let t = t
-        .strip_suffix("IB")
-        .or_else(|| t.strip_suffix('B'))
-        .unwrap_or(&t);
-    let (num, mul) = match t.chars().last() {
-        Some('T') => (&t[..t.len() - 1], 1024.0 * 1024.0),
-        Some('G') => (&t[..t.len() - 1], 1024.0),
-        Some('M') => (&t[..t.len() - 1], 1.0),
-        _ => (t, 1.0),
-    };
-    let n: f64 = num.parse().map_err(|_| bad())?;
-    if n.is_nan() || n <= 0.0 {
-        return Err(bad());
-    }
-    Ok((n * mul) as u64)
+    pocket_proto::rpc::parse_size_mib(s)
+        .ok_or_else(|| CliError::usage(format!("invalid size {s:?}")).hint("use e.g. 4G or 512M"))
 }
 
 /// `POCKET[:SESSION]`.

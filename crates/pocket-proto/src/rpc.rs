@@ -737,6 +737,23 @@ pub fn session_state(s: &crate::guest::SessionInfo, now_ms: u64) -> SessionState
     SessionState::Idle
 }
 
+/// `4G`, `512M`, `1.5 TiB`; a bare number is MiB.
+pub fn parse_size_mib(s: &str) -> Option<u64> {
+    let t = s.trim().to_ascii_uppercase();
+    let t = t
+        .strip_suffix("IB")
+        .or_else(|| t.strip_suffix('B'))
+        .unwrap_or(&t);
+    let (num, mul) = match t.chars().last() {
+        Some('T') => (&t[..t.len() - 1], 1024.0 * 1024.0),
+        Some('G') => (&t[..t.len() - 1], 1024.0),
+        Some('M') => (&t[..t.len() - 1], 1.0),
+        _ => (t, 1.0),
+    };
+    let n: f64 = num.trim().parse().ok()?;
+    (n.is_finite() && n > 0.0).then_some((n * mul) as u64)
+}
+
 /// `500ms`, `30s`, `30m`, `2h`, `1d`; `0` or `never` = disabled (`Some(0)`).
 pub fn parse_duration_ms(s: &str) -> Option<u64> {
     let s = s.trim();

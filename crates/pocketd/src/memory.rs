@@ -29,6 +29,12 @@ struct Recent {
     booting: bool,
 }
 
+/// Whether this was a moment ago, before there was a VM to boot. An older one says nothing about
+/// the memory there is now.
+fn let_in(r: &Recent) -> bool {
+    r.booting && r.since.elapsed() < SETTLES
+}
+
 fn host_mib(field: &str) -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let line = text.lines().find_map(|l| l.strip_prefix(field))?;
@@ -78,7 +84,7 @@ fn in_use(d: &Daemon) -> Vec<Use> {
 }
 
 /// Memory another VM may still take, in MiB, and what limits it.
-fn free(d: &Daemon, all: &[Use]) -> (u64, &'static str) {
+fn free(all: &[Use]) -> (u64, &'static str) {
     let owed: u64 = all
         .iter()
         .filter(|u| u.recent)
@@ -88,7 +94,7 @@ fn free(d: &Daemon, all: &[Use]) -> (u64, &'static str) {
         (Some(free), Some(total)) => free.saturating_sub(owed + (total / 20).max(512)),
         _ => u64::MAX,
     };
-    let Some(limit) = d.config.total_memory_mib else {
+    let Some(limit) = crate::config::total_memory_mib() else {
         return (host, "this computer");
     };
     let used: u64 = all.iter().map(|u| u.mib.max(START_MIB)).sum();
@@ -102,7 +108,7 @@ fn free(d: &Daemon, all: &[Use]) -> (u64, &'static str) {
 
 /// Whether a VM can be kept ready without being in the way.
 pub fn plenty(d: &Daemon) -> bool {
-    free(d, &in_use(d)).0 > 3 * START_MIB
+    free(&in_use(d)).0 > 3 * START_MIB
 }
 
 fn gb(mib: u64) -> String {
@@ -119,10 +125,10 @@ pub async fn make_room(
 ) -> R<()> {
     let need = START_MIB.min(memory_mib.into());
     let _turn = d.room.turn.lock().await;
-    if d.room.recent.lock().unwrap().contains_key(id) {
+    if d.room.recent.lock().unwrap().get(id).is_some_and(let_in) {
         return Ok(());
     }
-    let fits = |d: &Daemon| free(d, &in_use(d)).0 >= need;
+    let fits = |d: &Daemon| free(&in_use(d)).0 >= need;
     if !fits(d) {
         crate::pool::drain(d).await;
     }
@@ -146,7 +152,7 @@ pub async fn make_room(
         }
     }
     let all = in_use(d);
-    let (left, limit) = free(d, &all);
+    let (left, limit) = free(&all);
     if left >= need {
         let mut recent = d.room.recent.lock().unwrap();
         let now = Recent {
@@ -218,4 +224,22 @@ async fn sleep(
         d.find(&rec.info.name)?.info.state,
         PocketState::Hibernated
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_vm_that_was_let_in_long_ago_is_asked_about_again() {
+        let ago = |secs| {
+            Instant::now()
+                .checked_sub(Duration::from_secs(secs))
+                .unwrap()
+        };
+        let r = |since, booting| let_in(&Recent { since, booting });
+        assert!(r(ago(1), true));
+        assert!(!r(ago(61), true), "hours ago is no answer for now");
+        assert!(!r(ago(1), false), "it ran, slept and wakes again");
+    }
 }
