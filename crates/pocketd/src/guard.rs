@@ -4,12 +4,13 @@
 //! protected refs (`main`, `master`, `release/*`, the default branch) can never be updated,
 //! force-pushed or deleted from a pocket.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use pocket_net::mitm::{LocalResponse, ReqHead};
 
-const ZERO: &str = "0000000000000000000000000000000000000000";
 const MAX_COMMANDS: usize = 64 * 1024;
+const SERVICE: &str = "git-receive-pack";
 
 #[derive(Debug, Clone)]
 pub struct PushGuard {
@@ -28,6 +29,23 @@ pub struct Command {
     pub refname: String,
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Push {
+    pub cmds: Vec<Command>,
+    pub caps: Vec<String>,
+}
+
+impl Push {
+    fn has(&self, caps: &[&str]) -> bool {
+        self.caps.iter().any(|c| caps.contains(&c.as_str()))
+    }
+}
+
+/// All zeros: "no such ref", in either hash format.
+fn none(id: &str) -> bool {
+    id.bytes().all(|b| b == b'0')
+}
+
 pub fn glob(pat: &str, s: &str) -> bool {
     match pat.split_once('*') {
         None => pat == s,
@@ -37,46 +55,91 @@ pub fn glob(pat: &str, s: &str) -> bool {
     }
 }
 
-/// Ref-update commands at the start of a receive-pack request body; `None` if the command
-/// list is malformed or not complete within `body`.
-pub fn parse_commands(body: &[u8]) -> Option<(Vec<Command>, Vec<String>)> {
-    let mut cmds = vec![];
-    let mut caps = vec![];
+/// Length of the packet at the start of `b`: `Some(0)` ends a list, `None` is not a length.
+fn pkt_len(b: &[u8; 4]) -> Option<usize> {
+    if !b.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let n = usize::from_str_radix(std::str::from_utf8(b).ok()?, 16).ok()?;
+    (n == 0 || n >= 4).then_some(n)
+}
+
+/// What git itself accepts as the name of a ref.
+fn valid_ref(r: &str) -> bool {
+    r.starts_with("refs/")
+        && !r.ends_with('.')
+        && !r.contains("..")
+        && !r.contains("@{")
+        && !r
+            .bytes()
+            .any(|b| b <= b' ' || b == 0x7f || b"~^:?*[\\".contains(&b))
+        && r.split('/')
+            .all(|p| !p.is_empty() && !p.starts_with('.') && !p.ends_with(".lock"))
+}
+
+/// The ref updates at the start of a receive-pack request. Every line must be understood: what
+/// is skipped here could still be a command to the server. The error comes with the
+/// capabilities, as far as they were read, so that it can be answered in git's own terms.
+pub fn parse_commands(body: &[u8], complete: bool) -> Result<Push, (&'static str, Push)> {
+    let mut p = Push::default();
+    match read_commands(body, complete, &mut p) {
+        Ok(()) => Ok(p),
+        Err(why) => Err((why, p)),
+    }
+}
+
+fn read_commands(body: &[u8], complete: bool, p: &mut Push) -> Result<(), &'static str> {
+    const BAD: &str = "malformed push request";
+    let short = if complete || body.len() < MAX_COMMANDS {
+        BAD
+    } else {
+        "push command list too large"
+    };
+    let id = |s: &str| (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let mut refs = HashSet::new();
     let mut i = 0;
     loop {
-        let len = usize::from_str_radix(std::str::from_utf8(body.get(i..i + 4)?).ok()?, 16).ok()?;
+        let len = pkt_len(body.get(i..i + 4).ok_or(short)?.try_into().unwrap()).ok_or(BAD)?;
         if len == 0 {
-            return Some((cmds, caps));
+            // git asks with an empty list whether a login is needed; it has nothing after it.
+            return if p.cmds.is_empty() && !(i == 0 && complete && body.len() == 4) {
+                Err(BAD)
+            } else {
+                Ok(())
+            };
         }
-        if len < 4 {
-            return None;
-        }
-        let line = body.get(i + 4..i + len)?;
+        let line = body.get(i + 4..i + len).ok_or(short)?;
         i += len;
-        let (text, c) = match line.iter().position(|b| *b == 0) {
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
+        let (text, caps) = match line.iter().position(|b| *b == 0) {
             Some(z) => (&line[..z], Some(&line[z + 1..])),
             None => (line, None),
         };
-        if let Some(c) = c {
-            caps = String::from_utf8_lossy(c)
-                .split_whitespace()
-                .map(String::from)
-                .collect();
+        if let Some(c) = caps {
+            if !p.caps.is_empty() || !p.cmds.is_empty() {
+                return Err(BAD);
+            }
+            let c = std::str::from_utf8(c).map_err(|_| BAD)?;
+            p.caps = c.split_ascii_whitespace().map(String::from).collect();
         }
-        let text = std::str::from_utf8(text).ok()?.trim_end_matches('\n');
-        if text.starts_with("shallow ") || text.starts_with("push-cert") {
+        let text = std::str::from_utf8(text).map_err(|_| BAD)?;
+        if text.starts_with("push-cert") {
+            return Err("signed pushes are not possible from a VM; push with --no-signed");
+        }
+        if let Some(s) = text.strip_prefix("shallow ") {
+            if caps.is_some() || !id(s) {
+                return Err(BAD);
+            }
             continue;
         }
-        let mut p = text.split(' ');
-        let (Some(old), Some(new), Some(r), None) = (p.next(), p.next(), p.next(), p.next()) else {
-            return None;
+        let mut f = text.split(' ');
+        let (Some(old), Some(new), Some(r), None) = (f.next(), f.next(), f.next(), f.next()) else {
+            return Err(BAD);
         };
-        let hex =
-            |s: &str| (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit());
-        if !hex(old) || !hex(new) || !r.starts_with("refs/") || r.contains("..") {
-            return None;
+        if !id(old) || !id(new) || old.len() != new.len() || !valid_ref(r) || !refs.insert(r) {
+            return Err(BAD);
         }
-        cmds.push(Command {
+        p.cmds.push(Command {
             old: old.into(),
             new: new.into(),
             refname: r.into(),
@@ -92,9 +155,9 @@ fn pkt(data: &[u8]) -> Vec<u8> {
 
 /// A receive-pack result rejecting every command, in the framing the client asked for, so
 /// git prints `! [remote rejected] main (…)` instead of a bare HTTP error.
-fn rejection(cmds: &[Command], caps: &[String], why: &[(String, String)]) -> Vec<u8> {
+fn rejection(p: &Push, why: &[(String, String)]) -> Vec<u8> {
     let mut report = pkt(b"unpack ok\n");
-    for c in cmds {
+    for c in &p.cmds {
         let reason = why
             .iter()
             .find(|(r, _)| r == &c.refname)
@@ -102,17 +165,22 @@ fn rejection(cmds: &[Command], caps: &[String], why: &[(String, String)]) -> Vec
             .unwrap_or("rejected with other refs by pocket");
         report.extend(pkt(format!("ng {} {reason}\n", c.refname).as_bytes()));
     }
-    report.extend_from_slice(b"0000");
-    let band = caps
+    let said = why
         .iter()
-        .any(|c| c == "side-band-64k" || c == "side-band");
-    if !band {
+        .map(|(r, w)| format!("pocket: push to {r} blocked: {w}\n"));
+    framed(p, report, said.collect())
+}
+
+/// `report` as the client asked for it, with lines for its user.
+fn framed(p: &Push, mut report: Vec<u8>, said: Vec<String>) -> Vec<u8> {
+    report.extend_from_slice(b"0000");
+    if !p.has(BANDS) {
         return report;
     }
     let mut out = vec![];
-    for (r, w) in why {
+    for line in said {
         let mut m = vec![2u8];
-        m.extend_from_slice(format!("pocket: push to {r} blocked: {w}\n").as_bytes());
+        m.extend_from_slice(line.as_bytes());
         out.extend(pkt(&m));
     }
     for chunk in report.chunks(65_000) {
@@ -123,6 +191,10 @@ fn rejection(cmds: &[Command], caps: &[String], why: &[(String, String)]) -> Vec
     out.extend_from_slice(b"0000");
     out
 }
+
+const BANDS: &[&str] = &["side-band-64k", "side-band"];
+const REPORTS: &[&str] = &["report-status", "report-status-v2"];
+const RESULT: &str = "application/x-git-receive-pack-result";
 
 pub const DEFAULT_PROTECTED: &[&str] = &["main", "master", "release/*", "trunk", "develop"];
 pub const DEFAULT_ALLOW: &[&str] = &["pocket/*"];
@@ -168,13 +240,42 @@ pub fn for_pocket(
     })
 }
 
-/// The decoded body prefix (receive-pack requests may be gzip-compressed).
-fn decoded(req: &ReqHead, body: &[u8]) -> Vec<u8> {
-    if !req
-        .header("content-encoding")
-        .is_some_and(|e| e.eq_ignore_ascii_case("gzip"))
-    {
-        return body.to_vec();
+/// What a request to a guarded host has to do with pushing.
+#[derive(Debug, PartialEq, Eq)]
+enum Kind {
+    Other,
+    /// Asks what may be pushed.
+    Offer,
+    Push,
+}
+
+fn kind(req: &ReqHead) -> Kind {
+    let (path, query) = req.path.split_once('?').unwrap_or((&req.path, ""));
+    if req.method == "POST" && repo(path).is_some() {
+        Kind::Push
+    } else if req.method == "GET" && query.contains(SERVICE) {
+        Kind::Offer
+    } else {
+        Kind::Other
+    }
+}
+
+/// The path of the repository a push goes to.
+fn repo(path: &str) -> Option<&str> {
+    path.strip_suffix(SERVICE)?.strip_suffix('/')
+}
+
+/// The decoded body prefix (receive-pack requests may be gzip-compressed); `None` for another
+/// encoding.
+fn decoded(req: &ReqHead, body: &[u8]) -> Option<Vec<u8>> {
+    let mut encodings = req
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("content-encoding"));
+    match (encodings.next(), encodings.next()) {
+        (None, _) => return Some(body.to_vec()),
+        (Some((_, e)), None) if e.eq_ignore_ascii_case("gzip") => {}
+        _ => return None,
     }
     let mut out = vec![];
     let mut d = flate2::read::GzDecoder::new(body);
@@ -185,7 +286,18 @@ fn decoded(req: &ReqHead, body: &[u8]) -> Vec<u8> {
         }
         out.extend_from_slice(&buf[..n]);
     }
-    out
+    Some(out)
+}
+
+fn refusal(reason: String, status: u16, content_type: &str, body: Vec<u8>) -> LocalResponse {
+    LocalResponse {
+        status,
+        content_type: content_type.into(),
+        extra_headers: vec![("Cache-Control".into(), "no-cache".into())],
+        body,
+        reason,
+        denied: true,
+    }
 }
 
 impl PushGuard {
@@ -195,18 +307,8 @@ impl PushGuard {
             .any(|h| crate::inject::host_matches(h, host))
     }
 
-    fn is_push(host: &str, req: &ReqHead, hosts: &[String]) -> bool {
-        req.method == "POST"
-            && req
-                .path
-                .split('?')
-                .next()
-                .is_some_and(|p| p.ends_with("/git-receive-pack"))
-            && hosts.iter().any(|h| crate::inject::host_matches(h, host))
-    }
-
     pub fn body_needed(&self, host: &str, req: &ReqHead) -> usize {
-        if Self::is_push(host, req, &self.hosts) {
+        if self.covers(host) && kind(req) == Kind::Push {
             MAX_COMMANDS
         } else {
             0
@@ -218,7 +320,7 @@ impl PushGuard {
             return Err("only branches can be pushed from a VM (no tags or other refs)".into());
         };
         if self.protected.iter().any(|p| glob(p, branch)) {
-            return Err(if c.new == ZERO {
+            return Err(if none(&c.new) {
                 "deleting a protected branch".into()
             } else {
                 "protected branch; push to a pocket/* branch and open a PR".into()
@@ -231,7 +333,7 @@ impl PushGuard {
         if created.iter().any(|b| b == branch) {
             return Ok(());
         }
-        if c.old == ZERO && c.new != ZERO {
+        if none(&c.old) && !none(&c.new) {
             return Ok(());
         }
         Err("branch not created in this VM and not in git.allow_push".into())
@@ -245,42 +347,51 @@ impl PushGuard {
         body: &[u8],
         complete: bool,
     ) -> Option<LocalResponse> {
-        if !Self::is_push(host, req, &self.hosts) {
+        if !self.covers(host) {
             return None;
         }
-        let reject = |reason: String, body: Vec<u8>, ct: &str| LocalResponse {
-            status: if ct.starts_with("application/x-git") {
-                200
-            } else {
-                403
-            },
-            content_type: ct.into(),
-            extra_headers: vec![("Cache-Control".into(), "no-cache".into())],
-            body,
-            reason,
-            denied: true,
-        };
-        let body = decoded(req, body);
-        let Some((cmds, caps)) = parse_commands(&body) else {
-            let why = if complete || body.len() < MAX_COMMANDS {
-                "malformed push request"
-            } else {
-                "push command list too large"
-            };
-            return Some(reject(
+        let plain = |why: &str| {
+            let body = format!("blocked by pocket: {why}\n").into_bytes();
+            Some(refusal(
                 format!("push blocked: {why}"),
-                format!("blocked by pocket: {why}\n").into_bytes(),
+                403,
                 "text/plain",
-            ));
+                body,
+            ))
         };
-        let why: Vec<(String, String)> = cmds
+        match kind(req) {
+            Kind::Other | Kind::Offer => return None,
+            Kind::Push => {}
+        }
+        // Nothing sent, nothing pushed: some ways to log in start like this.
+        if complete && body.is_empty() {
+            return None;
+        }
+        let Some(body) = decoded(req, body) else {
+            return plain("malformed push request");
+        };
+        let p = match parse_commands(&body, complete) {
+            Ok(p) => p,
+            Err((why, p)) if p.has(REPORTS) => {
+                let report = pkt(format!("unpack {why}\n").as_bytes());
+                return Some(refusal(
+                    format!("push blocked: {why}"),
+                    200,
+                    RESULT,
+                    framed(&p, report, vec![format!("pocket: push blocked: {why}\n")]),
+                ));
+            }
+            Err((why, _)) => return plain(why),
+        };
+        let why: Vec<(String, String)> = p
+            .cmds
             .iter()
             .filter_map(|c| self.verdict(c).err().map(|w| (c.refname.clone(), w)))
             .collect();
         if why.is_empty() {
             let mut created = self.created.lock().unwrap();
-            for c in &cmds {
-                if c.old == ZERO
+            for c in &p.cmds {
+                if none(&c.old)
                     && let Some(b) = c.refname.strip_prefix("refs/heads/")
                     && !created.iter().any(|x| x == b)
                 {
@@ -294,12 +405,32 @@ impl PushGuard {
             .map(|(r, w)| format!("{r}: {w}"))
             .collect::<Vec<_>>()
             .join("; ");
-        Some(reject(
+        Some(refusal(
             format!("push blocked: {summary}"),
-            rejection(&cmds, &caps, &why),
-            "application/x-git-receive-pack-result",
+            200,
+            RESULT,
+            rejection(&p, &why),
         ))
     }
+
+    /// Prepares a request that [`PushGuard::check`] let through, and says what to do with the
+    /// answer.
+    pub fn forward(&self, host: &str, req: &mut ReqHead) -> Forward {
+        let mut f = Forward::default();
+        if self.covers(host) && kind(req) == Kind::Offer {
+            // Then git does not try to sign, or says itself that it cannot be done. No ref has a
+            // space in its name, and the length stays the same.
+            f.replace = Some((b" push-cert=", b" push-none="));
+            req.set_header("Accept-Encoding", "identity".into());
+        }
+        f
+    }
+}
+
+#[derive(Default)]
+pub struct Forward {
+    /// Replaced in the answer.
+    pub replace: Option<(&'static [u8], &'static [u8])>,
 }
 
 #[cfg(test)]
@@ -337,6 +468,7 @@ mod tests {
         }
     }
 
+    const ZERO: &str = "0000000000000000000000000000000000000000";
     const A: &str = "1111111111111111111111111111111111111111";
     const B: &str = "2222222222222222222222222222222222222222";
 
@@ -416,5 +548,69 @@ mod tests {
         assert!(glob("release/*", "release/1.0"));
         assert!(!glob("release/*", "releases"));
         assert!(glob("main", "main") && !glob("main", "main2"));
+    }
+
+    fn lines(lines: &[&[u8]]) -> Vec<u8> {
+        let mut b: Vec<u8> = lines.iter().flat_map(|l| pkt(l)).collect();
+        b.extend_from_slice(b"0000");
+        b
+    }
+
+    #[test]
+    fn what_the_guard_does_not_understand_is_refused() {
+        let g = guard();
+        let main = format!("{A} {B} refs/heads/main\n");
+        let ok = format!("{A} {B} refs/heads/pocket/x");
+        let with = |s: &str| format!("{s}\0report-status side-band-64k\n").into_bytes();
+        let cert = format!("push-cert x\n\n{main}");
+        let shallow = format!("shallow {A}");
+        let refused = |b: &[u8]| g.check("github.com", &req(), b, true);
+        for b in [
+            lines(&[&with("push-cert"), cert.as_bytes(), b"push-cert-end\n"]),
+            lines(&[&with("push-cert\n"), cert.as_bytes(), b"push-cert-end\n"]),
+            lines(&[cert.as_bytes()]),
+            lines(&[&with(&format!("shallow {main}"))]),
+            lines(&[format!("shallow {A} {main}").as_bytes(), &with(&ok)]),
+            lines(&[shallow.as_bytes()]),
+            lines(&[&with(&ok), format!("{main}\0x").as_bytes()]),
+            lines(&[&with(&ok), b""]),
+            lines(&[&with(&ok), with(&ok).as_slice()]),
+            lines(&[
+                &with(&ok),
+                format!("{B} {A} refs/heads/pocket/x").as_bytes(),
+            ]),
+            lines(&[&with(&format!("{A} {B} refs/heads/pocket/../main"))]),
+            lines(&[&with(&format!("{A} {B} refs/heads/pocket//x"))]),
+            lines(&[&with(&format!("{A} {B} refs/heads/pocket/x\n"))]),
+            [b"0000", lines(&[main.as_bytes()]).as_slice()].concat(),
+            [b"0001", lines(&[main.as_bytes()]).as_slice()].concat(),
+            b"0000PACK".to_vec(),
+            b"+004".to_vec(),
+        ] {
+            let text = String::from_utf8_lossy(&b).into_owned();
+            assert!(refused(&b).is_some_and(|r| r.denied), "{text}");
+        }
+        // Said in a way git shows.
+        let r = refused(&lines(&[&with("push-cert"), cert.as_bytes()])).unwrap();
+        let text = String::from_utf8_lossy(&r.body).into_owned();
+        assert!(r.status == 200 && text.contains("unpack signed"), "{text}");
+
+        let passes = |b: &[u8]| refused(b).is_none();
+        assert!(
+            passes(b"0000"),
+            "git asks this way whether it needs a login"
+        );
+        assert!(passes(b""));
+        assert!(g.check("github.com", &req(), b"0000", false).is_some());
+        assert!(passes(&lines(&[shallow.as_bytes(), &with(&ok)])));
+        let mut options = lines(&[&with(&ok)]);
+        options.extend(lines(&[b"ci.skip"]));
+        options.extend_from_slice(b"PACK....");
+        assert!(passes(&options));
+        let long = "3".repeat(64);
+        assert!(passes(&lines(&[&with(&format!(
+            "{} {long} refs/heads/new",
+            "0".repeat(64)
+        ))])));
     }
 }

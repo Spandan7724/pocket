@@ -784,10 +784,12 @@ impl MitmHooks for PocketHooks {
         Box::pin(async move {
             let respond = |r| (Action::Respond(r), Answer::default());
             let guard = self.guard.read().unwrap().clone();
-            if let Some(g) = guard
-                && let Some(resp) = g.check(host, req, body, complete)
-            {
-                return respond(resp);
+            let mut push = crate::guard::Forward::default();
+            if let Some(g) = guard {
+                if let Some(resp) = g.check(host, req, body, complete) {
+                    return respond(resp);
+                }
+                push = g.forward(host, req);
             }
             if Self::is_refresh(host, req)
                 && let Some(r) = self.token_service(req, body).await
@@ -839,7 +841,8 @@ impl MitmHooks for PocketHooks {
                 // What is compressed cannot be searched.
                 req.set_header("Accept-Encoding", "identity".into());
             }
-            let replace = hide.0;
+            let mut replace = hide.0;
+            replace.extend(push.replace.map(|(a, b)| (a.to_vec(), b.to_vec())));
             (
                 Action::Forward { injected },
                 Answer {
