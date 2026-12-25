@@ -100,6 +100,11 @@ async fn look(d: &Arc<Daemon>, old: &PocketRecord) -> R<()> {
         _ => d.resume_locked(&rec, None).await?,
     };
     let work = crate::project::unapplied(d, name).await;
+    // Tests come back in the middle of a look, which may take less than a tenth of a second.
+    let hold = std::env::var("POCKETD_TEST_LOOK").ok();
+    if let Some(ms) = hold.and_then(|v| pocket_proto::rpc::parse_duration_ms(&v)) {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    }
     let now = d.find(name)?;
     if matches!(work, Ok(None)) {
         tracing::info!("{name}: unused for long and without unapplied changes; removed");

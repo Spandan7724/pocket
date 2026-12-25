@@ -354,6 +354,41 @@ fn only_programs_of_this_user_can_connect() {
     );
 }
 
+/// Without XDG_RUNTIME_DIR the socket is in /tmp, and another user can put one there first.
+#[test]
+fn nothing_is_sent_to_a_socket_of_another_user() {
+    let Some(env) = env("sdk-fake") else { return };
+    let folder = env.root.join("run/pocket");
+    std::fs::create_dir_all(&folder).unwrap();
+    let fake = std::os::unix::net::UnixListener::bind(folder.join("api.sock")).unwrap();
+    let heard = std::thread::spawn(move || {
+        (0..2)
+            .map(|_| {
+                let (mut s, _) = fake.accept().unwrap();
+                let mut all = vec![];
+                s.read_to_end(&mut all).unwrap();
+                all
+            })
+            .collect::<Vec<_>>()
+    });
+    let code = "import asyncio, os
+from pocketvm import *
+me = os.getuid()
+os.getuid = lambda: me + 1
+async def other():
+    await AsyncSandbox(env={'KEY': 'x'})
+for make in (lambda: Sandbox(env={'KEY': 'x'}), lambda: asyncio.run(other())):
+    try:
+        make()
+    except PocketError as e:
+        print(e)
+";
+    let o = python(&env).args(["-c", code]).output().unwrap();
+    let said = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(said.matches("belongs to another user").count(), 2, "{o:?}");
+    assert_eq!(heard.join().unwrap(), [b"".to_vec(), b"".to_vec()]);
+}
+
 #[test]
 fn a_program_that_says_nonsense_harms_only_itself() {
     let Some(env) = env("sdk-raw") else { return };

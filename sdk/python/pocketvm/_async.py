@@ -29,6 +29,7 @@ class _Conn:
                     raise PocketError(f"cannot reach pocketd: {e}", "daemon") from e
                 await asyncio.get_running_loop().run_in_executor(None, wire.start_daemon)
         try:
+            wire.check_peer(c.writer.get_extra_info("socket"))
             await c.send(wire.hello())
             await c.answer(0)
         except BaseException:

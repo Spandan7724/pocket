@@ -29,6 +29,7 @@ class _Conn:
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
                 s.connect(wire.socket_path())
+                wire.check_peer(s)
                 return s
             except (FileNotFoundError, ConnectionRefusedError) as e:
                 s.close()

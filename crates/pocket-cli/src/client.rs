@@ -41,6 +41,41 @@ pub struct Client {
     pub daemon_version: String,
 }
 
+fn uid() -> u32 {
+    // SAFETY: getuid has no preconditions.
+    unsafe { libc::getuid() }
+}
+
+/// Pid of the listener, if user `me` runs it. Without XDG_RUNTIME_DIR the socket is in /tmp,
+/// where another user can be first; nothing may be sent to theirs.
+fn check_peer(s: &UnixStream, me: u32) -> Result<i32> {
+    use std::os::fd::AsRawFd;
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: getsockopt writes at most `len` bytes into `cred`.
+    let rc = unsafe {
+        libc::getsockopt(
+            s.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &mut len,
+        )
+    };
+    if rc == 0 && cred.pid > 0 && cred.uid == me {
+        return Ok(cred.pid);
+    }
+    Err(CliError::daemon(format!(
+        "{} belongs to another user, so nothing was sent to it",
+        socket_path().display()
+    ))
+    .hint("set XDG_RUNTIME_DIR to a folder that only you can write to"))
+}
+
 fn send(s: &mut UnixStream, m: &ClientMsg) -> Result<()> {
     rpc::write(s, m).map_err(|e| CliError::daemon(format!("pocketd connection: {e}")))
 }
@@ -80,6 +115,7 @@ impl Client {
     pub fn connect() -> Result<Client> {
         let sock = socket_path();
         if let Ok(s) = UnixStream::connect(&sock) {
+            check_peer(&s, uid())?;
             return Client::handshake(s);
         }
         let bin = pocketd_binary();
@@ -91,6 +127,7 @@ impl Client {
                 if let Some(c) = child {
                     std::mem::forget(c);
                 }
+                check_peer(&s, uid())?;
                 return Client::handshake(s);
             }
             if child.is_none() {
@@ -157,31 +194,15 @@ impl Client {
     pub fn connect_existing() -> Option<Client> {
         UnixStream::connect(socket_path())
             .ok()
+            .filter(|s| check_peer(s, uid()).is_ok())
             .and_then(|s| Client::handshake(s).ok())
     }
 
     /// Pid of the process listening on the daemon socket, if it is ours. Used to stop a
     /// pocketd whose RPC version we can't speak.
     pub fn listener_pid() -> Option<i32> {
-        use std::os::fd::AsRawFd;
         let s = UnixStream::connect(socket_path()).ok()?;
-        let mut cred = libc::ucred {
-            pid: 0,
-            uid: 0,
-            gid: 0,
-        };
-        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        // SAFETY: getsockopt writes at most `len` bytes into `cred`.
-        let rc = unsafe {
-            libc::getsockopt(
-                s.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                (&raw mut cred).cast(),
-                &mut len,
-            )
-        };
-        (rc == 0 && cred.pid > 0 && cred.uid == unsafe { libc::getuid() }).then_some(cred.pid)
+        check_peer(&s, uid()).ok()
     }
 
     pub fn request_with(
@@ -226,5 +247,17 @@ impl Client {
                 return Ok(event);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_socket_of_another_user_is_refused() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        assert_eq!(check_peer(&a, uid()).unwrap(), std::process::id() as i32);
+        assert!(check_peer(&a, uid() + 1).is_err());
     }
 }

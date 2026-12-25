@@ -308,28 +308,31 @@ fn unused_folder_vms_go_after_thirty_days_unless_they_hold_work() {
 /// Someone comes back after a month, just when pocket looks at the VM.
 #[test]
 fn coming_back_during_the_look_waits_and_finds_everything() {
-    let Some(env) = env("back", "") else { return };
-    let dirs = ["one", "two"].map(|n| project(&env, n));
-    for dir in &dirs {
+    for how in ["stop", "hibernate"] {
+        let Some(env) = env("back", "") else { return };
+        let dir = project(&env, "one");
         shell(
-            &mut enter(&env, dir),
+            &mut enter(&env, &dir),
             "head -c 60M /dev/urandom > big && echo mine > ~/note",
         );
-    }
-    env.ok(&["stop", "one"]);
-    env.ok(&["hibernate", "two"]);
-    env.ok(&["daemon", "stop"]);
-    let env = env.set("POCKETD_TEST_LATER", "31d");
-    for (vm, dir) in ["one", "two"].iter().zip(&dirs) {
+        env.ok(&[how, "one"]);
+        env.ok(&["daemon", "stop"]);
+        let env = env
+            .set("POCKETD_TEST_LATER", "31d")
+            .set("POCKETD_TEST_LOOK", "3s");
         wait("the look", 60, || {
-            state(&env, vm).as_deref() == Some("Running")
+            state(&env, "one").as_deref() == Some("Running")
         });
-        let said = shell(&mut enter(&env, dir), "cat ~/note && ls -s big");
-        assert!(said.contains("mine"), "{said}");
+        let said = shell(&mut enter(&env, &dir), "cat ~/note && ls -s big");
+        assert!(said.contains("mine"), "{how}: {said}");
+        assert!(
+            env.log().contains("one: unused for long, but kept"),
+            "{how}"
+        );
         assert_eq!(
-            state(&env, vm).as_deref(),
+            state(&env, "one").as_deref(),
             Some("Running"),
-            "it is in use again"
+            "{how}: it is in use again"
         );
     }
 }

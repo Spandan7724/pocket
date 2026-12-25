@@ -7,6 +7,8 @@ import codecs
 import json
 import os
 import shutil
+import socket
+import struct
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -130,6 +132,18 @@ def socket_path() -> str:
     # As pocketd does it (paths.rs).
     tmp = os.environ.get("TMPDIR") or "/tmp"
     return os.path.join(tmp, f"pocket-{os.getuid()}", "api.sock")
+
+
+def check_peer(sock: Any) -> None:
+    """Without XDG_RUNTIME_DIR the path is in /tmp, where another user can be first."""
+    size = struct.calcsize("3i")
+    _, uid, _ = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, size))
+    if uid != os.getuid():
+        raise PocketError(
+            f"{socket_path()} belongs to another user (uid {uid}), so nothing was sent to it",
+            "daemon",
+            "set XDG_RUNTIME_DIR to a folder that only you can write to",
+        )
 
 
 def start_daemon() -> None:
