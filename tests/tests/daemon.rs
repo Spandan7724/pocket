@@ -256,6 +256,37 @@ fn a_vm_of_another_version_never_shares_its_disk_and_never_stays_behind() {
     }
 }
 
+/// The disk of the log is full. The command that started pocketd is gone, and with it the other
+/// end of its stderr.
+#[test]
+fn a_log_that_cannot_be_written_stops_nothing() {
+    let Some(assets) = assets() else { return };
+    let env = Env::new("nolog", &assets);
+    let log = env.root.join("state/pocket/pocketd.log");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("/dev/full", &log).unwrap();
+    env.ok(&["ls"]);
+    let pid = env.daemon_pid();
+    for name in ["one", "two", "three"] {
+        // Storing a secret is logged.
+        let o = std::process::Command::new("sh")
+            .args(["-c", "echo value | timeout 20 \"$@\"", "sh"])
+            .arg(env.cmd("pocket").get_program())
+            .args(["secrets", "add", name, "--host", "example.com"])
+            .envs(
+                env.cmd("pocket")
+                    .get_envs()
+                    .filter_map(|(k, v)| Some((k, v?))),
+            )
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        env.ok(&["ls"]);
+    }
+    assert_eq!(env.daemon_pid(), pid);
+    env.ok(&["daemon", "stop"]);
+}
+
 /// The new version speaks to the old pocketd, but its fixes are not at work yet.
 #[test]
 fn a_pocketd_from_before_an_update_is_named() {

@@ -10,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 
-use crate::daemon::{Daemon, err};
+use crate::daemon::{Daemon, answered, err};
 use crate::lease::Lease;
 use crate::{doctor, presets, secrets};
 
@@ -183,6 +183,7 @@ async fn connection(
                 let lease = lease.clone();
                 tokio::spawn(async move {
                     let ptx = tx.clone();
+                    let is_stop = matches!(req, Request::DaemonStop);
                     let progress = move |stage: &str| {
                         let _ = ptx.send(DaemonMsg::Progress {
                             id,
@@ -190,8 +191,8 @@ async fn connection(
                             pct: None,
                         });
                     };
-                    let is_stop = matches!(req, Request::DaemonStop);
-                    let result = handle(&d, req, &lease, &progress).await;
+                    let work = async move { handle(&d, req, &lease, &progress).await };
+                    let result = answered(work).await;
                     let _ = tx.send(DaemonMsg::Response { id, result });
                     if is_stop {
                         stop.notify_one();

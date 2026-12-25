@@ -21,7 +21,7 @@ use tokio::net::unix::OwnedReadHalf;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::daemon::{Daemon, Live, R, err, guest_err};
+use crate::daemon::{Daemon, Live, R, answered, err, guest_err};
 use crate::guest::ExecReq;
 use crate::lease::Lease;
 
@@ -144,7 +144,8 @@ async fn requests(c: &Arc<Conn>, mut r: BufReader<OwnedReadHalf>) -> std::io::Re
         };
         let c = c.clone();
         tokio::spawn(async move {
-            let result = handle(&c, id, op).await;
+            let c2 = c.clone();
+            let result = answered(async move { handle(&c2, id, op).await }).await;
             drop(permit);
             c.finish(id, result).await;
         });

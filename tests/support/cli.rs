@@ -283,7 +283,17 @@ impl Env {
     }
 
     pub fn log(&self) -> String {
-        std::fs::read_to_string(self.root.join("state/pocket/pocketd.log")).unwrap_or_default()
+        use std::io::Read;
+        let Ok(f) = std::fs::File::open(self.root.join("state/pocket/pocketd.log")) else {
+            return String::new();
+        };
+        // A test may put a device in its place, and `/dev/full` can be read without end.
+        if !f.metadata().is_ok_and(|m| m.is_file()) {
+            return "(not a file)".into();
+        }
+        let mut log = vec![];
+        let _ = f.take(64 << 20).read_to_end(&mut log);
+        String::from_utf8_lossy(&log).into_owned()
     }
 
     pub fn daemon_pid(&self) -> i32 {

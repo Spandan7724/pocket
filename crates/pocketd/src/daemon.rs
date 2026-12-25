@@ -41,6 +41,19 @@ pub fn err(code: ErrorCode, msg: impl Into<String>) -> RpcError {
     RpcError::new(code, msg)
 }
 
+/// A request that crashes gets an answer, too: its client would wait for ever.
+pub async fn answered<T: Send + 'static>(
+    work: impl Future<Output = R<T>> + Send + 'static,
+) -> R<T> {
+    tokio::spawn(work).await.unwrap_or_else(|_| {
+        Err(err(
+            ErrorCode::Internal,
+            "a mistake in pocketd ended this request",
+        )
+        .hint("details are in $XDG_STATE_HOME/pocket/pocketd.log"))
+    })
+}
+
 /// Tests let days pass with this.
 pub fn test_later_ms() -> Option<u64> {
     static LATER: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -2579,6 +2592,13 @@ fn guest_env(direct: bool) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_request_that_crashes_is_answered() {
+        let r = answered(async { if true { panic!("made up") } else { Ok(()) } }).await;
+        assert_eq!(r.unwrap_err().code, ErrorCode::Internal);
+        assert_eq!(answered(async { Ok(1) }).await.unwrap(), 1);
+    }
 
     #[test]
     fn names() {

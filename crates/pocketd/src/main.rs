@@ -49,6 +49,20 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+/// A full disk must cost log lines, not pocketd: the logger prints a failed write to stderr.
+struct Log(Arc<std::fs::File>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        let _ = (&*self.0).write_all(line);
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn lock(paths: &paths::Paths) -> std::io::Result<std::fs::File> {
     // What another pocketd says in it stays.
     let f = std::fs::OpenOptions::new()
@@ -166,13 +180,14 @@ fn main() -> ExitCode {
         .open(paths.state.join("pocketd.log"));
     let filter = tracing_subscriber::EnvFilter::try_from_env("POCKET_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    match (foreground, log) {
-        (false, Ok(f)) => tracing_subscriber::fmt()
+    let log = log.ok().filter(|_| !foreground).map(Arc::new);
+    match log.clone() {
+        Some(f) => tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_ansi(false)
-            .with_writer(std::sync::Mutex::new(f))
+            .with_writer(move || Log(f.clone()))
             .init(),
-        _ => tracing_subscriber::fmt()
+        None => tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_writer(std::io::stderr)
             .init(),
@@ -189,7 +204,7 @@ fn main() -> ExitCode {
         .build()
         .expect("tokio runtime");
     strays::end(&paths);
-    let code = rt.block_on(run(paths.clone(), &lock));
+    let code = rt.block_on(run(paths.clone(), &lock, log));
     // What writes files of the user has ended (`finish.rs`); a download would not for long.
     rt.shutdown_timeout(std::time::Duration::from_secs(4));
     strays::end(&paths);
@@ -202,7 +217,11 @@ async fn session_ends() -> bool {
     test || ends.await.unwrap_or(false)
 }
 
-async fn run(paths: paths::Paths, lock: &std::fs::File) -> ExitCode {
+async fn run(
+    paths: paths::Paths,
+    lock: &std::fs::File,
+    log: Option<Arc<std::fs::File>>,
+) -> ExitCode {
     let store = match pocket_store::Store::open(&paths.db()) {
         Ok(s) => s,
         Err(e) => {
@@ -230,6 +249,12 @@ async fn run(paths: paths::Paths, lock: &std::fs::File) -> ExitCode {
     let (Ok(api_listener), Ok(listener)) = (listen(&api_sock), listen(&sock)) else {
         return ExitCode::FAILURE;
     };
+    // Whoever started pocketd reads why it could not, and goes away now. Printing to a pipe that
+    // is closed is a panic.
+    if let Some(log) = log {
+        // SAFETY: both descriptors are open; the old stderr is closed by this.
+        unsafe { libc::dup2(log.as_raw_fd(), libc::STDERR_FILENO) };
+    }
     let d = daemon::Daemon::new(paths, store, backend);
     tracing::info!(
         "pocketd {} listening on {} ({} {})",
