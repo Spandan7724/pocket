@@ -247,16 +247,71 @@ enum Kind {
     /// Asks what may be pushed.
     Offer,
     Push,
+    /// Could be a push to the server, but not one written the way git does.
+    Odd,
+}
+
+/// Whether some server could read the service's name in `s`: as a word of its own, in any case
+/// and however often it is percent-encoded.
+fn names_service(s: &str) -> bool {
+    let mut s = s.to_string();
+    for _ in 0..8 {
+        let word = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+        if s.split(|c| !word(c))
+            .any(|w| w.trim_matches('.').eq_ignore_ascii_case(SERVICE))
+        {
+            return true;
+        }
+        let next = crate::inject::form_decoded(&s);
+        if next == s {
+            return false;
+        }
+        s = next;
+    }
+    true
 }
 
 fn kind(req: &ReqHead) -> Kind {
-    let (path, query) = req.path.split_once('?').unwrap_or((&req.path, ""));
-    if req.method == "POST" && repo(path).is_some() {
-        Kind::Push
-    } else if req.method == "GET" && query.contains(SERVICE) {
-        Kind::Offer
-    } else {
-        Kind::Other
+    if req.path.bytes().any(|b| b <= b' ' || b == 0x7f) || !clear_length(req) {
+        return Kind::Odd;
+    }
+    let (path, query) = match req.path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (req.path.as_str(), None),
+    };
+    if req.method == "POST" && query.is_none() && repo(path).is_some() {
+        return Kind::Push;
+    }
+    let mut types = req.headers.iter();
+    if names_service(path)
+        || types.any(|(k, v)| k.eq_ignore_ascii_case("content-type") && names_type(v))
+    {
+        return Kind::Odd;
+    }
+    match query.is_some_and(names_service) {
+        true if ["GET", "HEAD"].contains(&req.method.as_str()) => Kind::Offer,
+        true => Kind::Odd,
+        false => Kind::Other,
+    }
+}
+
+fn names_type(v: &str) -> bool {
+    v.to_ascii_lowercase().contains(SERVICE)
+}
+
+/// Whether every server sees the end of the body where pocket sees it.
+fn clear_length(req: &ReqHead) -> bool {
+    let all = |name: &str| -> Vec<&str> {
+        let of = req.headers.iter();
+        of.filter(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+            .collect()
+    };
+    match (&all("content-length")[..], &all("transfer-encoding")[..]) {
+        ([], []) => true,
+        ([n], []) => !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()),
+        ([], [t]) => t.eq_ignore_ascii_case("chunked"),
+        _ => false,
     }
 }
 
@@ -361,6 +416,9 @@ impl PushGuard {
         };
         match kind(req) {
             Kind::Other | Kind::Offer => return None,
+            Kind::Odd => {
+                return plain("this could be a push, but is not written the way git does it");
+            }
             Kind::Push => {}
         }
         // Nothing sent, nothing pushed: some ways to log in start like this.
@@ -550,6 +608,16 @@ mod tests {
         assert!(glob("main", "main") && !glob("main", "main2"));
     }
 
+    const RP: &str = "/o/r.git/git-receive-pack";
+
+    fn at(method: &str, path: &str) -> ReqHead {
+        ReqHead {
+            method: method.into(),
+            path: path.into(),
+            headers: vec![],
+        }
+    }
+
     fn lines(lines: &[&[u8]]) -> Vec<u8> {
         let mut b: Vec<u8> = lines.iter().flat_map(|l| pkt(l)).collect();
         b.extend_from_slice(b"0000");
@@ -612,5 +680,93 @@ mod tests {
             "{} {long} refs/heads/new",
             "0".repeat(64)
         ))])));
+    }
+
+    #[test]
+    fn no_other_way_to_write_the_address_gets_past_the_guard() {
+        let g = guard();
+        let push = body(&[(A, B, "refs/heads/main")]);
+        let refused = |r: &ReqHead| g.check("github.com", r, &push, true).is_some();
+        for p in [
+            "/o/r.git/git-receive-pac%6b",
+            "/o/r.git/git-receive-pac%6B",
+            "/o/r.git/%67it-receive-pack",
+            "/o/r.git/git-receive-pac%256b",
+            "/o/r.git/git-receive-pac%25256b",
+            "/o/r.git%2fgit-receive-pack",
+            "/o/r.git/git-receive-pack/",
+            "/o/r.git/git-receive-pack//",
+            "/o/r.git/git-receive-pack/.",
+            "/o/r.git/x/../git-receive-pack/",
+            "/o/r.git/git-receive-pack/x/..",
+            "/o/r.git/git-receive-pack%2f",
+            "/o/r.git/git-receive-pack#x",
+            "/o/r.git/git-receive-pack%23x",
+            "/o/r.git/git-receive-pack;a=b",
+            "/o/r.git/git-receive-pack%3bx",
+            "/o/r.git/git-receive-pack%00",
+            "/o/r.git/git-receive-pack%20",
+            "/o/r.git/git-receive-pack.",
+            "/o/r.git\\git-receive-pack",
+            "/o/r.git/Git-Receive-Pack",
+            "/o/r.git/git-receive-pack?",
+            "/o/r.git/git-receive-pack?a=b",
+            "/o/r.git/git-receive-pack%3fa",
+            "/o/r.git?service=git-receive-pack",
+            "/o/r.git?/git-receive-pac%6b",
+            "/x\tHTTP/1.1\nPOST\t/o/r.git/git-receive-pack",
+            "/o//r.git//git-receive-pack",
+            RP,
+        ] {
+            assert!(refused(&at("POST", p)), "{p}");
+        }
+        for m in ["GET", "PUT", "PATCH", "HEAD", "OPTIONS"] {
+            assert!(refused(&at(m, RP)), "{m}");
+        }
+        let with = |path: &str, h: &[(&str, &str)]| ReqHead {
+            headers: h
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            ..at("POST", path)
+        };
+        let kind = "application/x-git-receive-pack-request";
+        assert!(refused(&with("/strange", &[("content-type", kind)])));
+        let ok = body(&[(A, B, "refs/heads/pocket/x")]);
+        for h in [
+            &[("Content-Length", "9"), ("Transfer-Encoding", "chunked")][..],
+            &[("Content-Length", "9"), ("content-length", "8")],
+            &[("Content-Length", "+9")],
+            &[("Transfer-Encoding", "chunked, identity")],
+            &[("Content-Encoding", "br")],
+            &[("Content-Encoding", "x-gzip")],
+            &[
+                ("Content-Encoding", "identity"),
+                ("Content-Encoding", "gzip"),
+            ],
+        ] {
+            let r = with(RP, h);
+            assert!(g.check("github.com", &r, &ok, true).is_some(), "{h:?}");
+        }
+
+        let passes = |r: &ReqHead| g.check("github.com", r, b"", true).is_none();
+        for (m, p) in [
+            ("GET", "/o/r.git/info/refs?service=git-receive-pack"),
+            ("GET", "/o/r.git/info/refs?service=git-upload-pack"),
+            ("POST", "/o/r.git/git-upload-pack"),
+            ("POST", "/o/r.git/info/lfs/objects/batch"),
+            (
+                "GET",
+                "/git/git/blob/master/Documentation/git-receive-pack.adoc",
+            ),
+            ("GET", "/search?q=git-receive-pack&type=code"),
+            ("GET", "/o/r/compare/main...feat%2Fx?a=100%25"),
+        ] {
+            assert!(passes(&at(m, p)), "{m} {p}");
+        }
+        // A space in the name of a repository is ordinary.
+        let spaced = at("POST", "/My%20Project/_git/r/git-receive-pack");
+        assert!(g.check("github.com", &spaced, &ok, true).is_none());
+        assert_eq!(g.body_needed("github.com", &spaced), MAX_COMMANDS);
     }
 }
