@@ -5,6 +5,7 @@ repository sets one up and runs these by group.
 """
 
 import asyncio
+import gc
 import hashlib
 import os
 import re
@@ -128,6 +129,8 @@ class Commands:
                 await box.run("echo why >&2; exit 4", check=True)
             self.assertEqual(e.exception.result.exit_code, 4)
             self.assertIn("why", str(e.exception))
+            with self.assertRaisesRegex(CommandFailed, "/bin/false x"):
+                await box.run([Path("/bin/false"), "x"], check=True)
             # It has no input unless it is given some.
             self.assertEqual((await box.run("cat; echo end", timeout=20)).stdout, "end\n")
             with self.assertRaises(PocketError):
@@ -203,6 +206,15 @@ class Commands:
             self.assertEqual((await p.wait(20)).exit_code, -9)
             await asyncio.wait([sending], timeout=20)
             self.assertIsInstance(sending.exception(), NotFound)
+            # Right after its start, and while it ends by itself.
+            for _ in range(20):
+                p = await box.start("sleep 60")
+                await p.kill()
+                self.assertEqual((await p.wait(20)).exit_code, -9)
+                p = await box.start("true")
+                await p.kill()
+                await p.kill()
+                self.assertIn((await p.wait(20)).exit_code, (0, -9))
 
     async def test_an_error_in_a_callback_ends_the_command(self):
         async with self.small() as box:
@@ -256,6 +268,15 @@ class Files:
                 await box.read("deep")
             with self.assertRaises(PocketError):
                 await box.read("../../etc/passwd")
+            for call in (box.read("bad\udc80"), box.write("bad\udc80", b"x" * 100)):
+                with self.assertRaisesRegex(ValueError, "not valid Unicode"):
+                    await call
+            # The reason, although it is refused while its contents are still on the way.
+            with self.assertRaisesRegex(PocketError, "NUL|path") as e:
+                await box.write("nul\0", os.urandom(5 << 20))
+            self.assertEqual(e.exception.code, "bad_request")
+            with self.assertRaisesRegex(PocketError, "NUL|path"):
+                await box.read("nul\0")
             # Refused, but only after all of it was sent.
             with self.assertRaises(PocketError):
                 await box.write("/proc/nope/x", os.urandom(5 << 20))
@@ -286,6 +307,9 @@ class Files:
             got = await asyncio.to_thread(lambda: urllib.request.urlopen(url, timeout=20).read())
             self.assertEqual(got, b"from the VM")
             self.assertEqual(await box.port(8000), url)
+            self.assertEqual(await box.port(8000, host=url.port), url)
+            with self.assertRaisesRegex(PocketError, f"127.0.0.1:{url.port} already"):
+                await box.port(8000, host=url.port - 1)
             self.assertTrue(server.running)
 
 
@@ -423,6 +447,51 @@ class Cancelled(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.1)
             else:
                 self.fail(f"left after {wait}")
+
+    async def test_a_command_nobody_holds_goes_on(self):
+        heard = []
+        async with AsyncSandbox(**SMALL) as box:
+            await box.start("for i in 1 2 3; do sleep 0.3; echo $i; done", on_stdout=heard.append)
+            for _ in range(20):
+                gc.collect()
+                await asyncio.sleep(0.1)
+        self.assertEqual("".join(heard), "1\n2\n3\n")
+
+    def test_callbacks_can_use_the_process(self):
+        with Sandbox(**SMALL) as box:
+            heard = []
+            ready = threading.Event()
+
+            def answer(text):
+                ready.wait(10)
+                heard.append(text)
+                if "name?" in text:
+                    p.send("pocket\n")
+                if "bye" in text:
+                    with self.assertRaises(RuntimeError):
+                        p.wait()
+                    p.kill()
+
+            p = box.start(
+                "printf 'name? '; read n; echo hello $n; head -c 9000000 /dev/zero; echo bye; sleep 74",
+                on_stdout=answer,
+            )
+            ready.set()
+            self.assertEqual(p.wait(30).exit_code, -9)
+            self.assertTrue("".join(heard).startswith("name? hello pocket\n"))
+            self.assertTrue("".join(heard).endswith("\0bye\n"))
+            # It is over, but what it wrote before is still told, and late calls do not hang.
+            late = []
+
+            def slow(text):
+                late.append(text)
+                time.sleep(0.5)
+                q.kill()
+
+            ready.clear()
+            q = box.start("echo a; sleep 0.2; echo b", on_stdout=slow)
+            self.assertEqual(q.wait(30).exit_code, 0)
+            self.assertEqual("".join(late), "a\nb\n")
 
     async def test_not_started(self):
         box = AsyncSandbox()

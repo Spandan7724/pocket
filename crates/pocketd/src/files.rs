@@ -153,7 +153,7 @@ pub async fn stream_stdin(
     argv: &[&str],
     file: &Path,
 ) -> R<(Option<pocket_proto::guest::ExitStatus>, String)> {
-    let mut s = live
+    let (mut s, _) = live
         .guest
         .exec_stream_open(ExecReq {
             argv,

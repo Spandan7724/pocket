@@ -44,9 +44,9 @@ pub async fn enter(
     };
     let mut found = of_folder(d, &folder)?;
     if let Some(r) = &found
-        && d.looked_at.lock().unwrap().contains(&r.info.id)
+        && d.reserved.lock().unwrap().contains(&r.info.id)
     {
-        progress("pocket is looking at this old VM; one moment");
+        progress("pocket is busy with this VM; one moment");
         drop(d.op_lock(&r.info.id).lock_owned().await);
         found = of_folder(d, &folder)?;
     }

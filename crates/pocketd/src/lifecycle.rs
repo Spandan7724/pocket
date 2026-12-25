@@ -67,7 +67,7 @@ impl Daemon {
                 rec.info.state,
                 PocketState::Paused | PocketState::Hibernated
             );
-            if !sleeps && !self.looked_at.lock().unwrap().contains(&rec.info.id) {
+            if !sleeps && !self.reserved.lock().unwrap().contains(&rec.info.id) {
                 return Ok(true);
             }
             let lock = self.op_lock(&rec.info.id);
@@ -197,6 +197,20 @@ impl Daemon {
         Ok(goes_on)
     }
 
+    /// One that was paused for being idle, unless someone came back to it meanwhile.
+    async fn hibernate_idle(self: &Arc<Self>, rec: &PocketRecord) -> R<()> {
+        let turn = crate::memory::saving(self, &rec.info.name, rec.info.memory_mib).await?;
+        let lock = self.op_lock(&rec.info.id);
+        let Ok(_g) = lock.try_lock() else {
+            return Ok(());
+        };
+        let rec = self.find_exact(&rec.info.id)?;
+        if rec.info.state == PocketState::Paused && can_sleep(self, &rec).await? {
+            self.hibernate_now(&rec, turn).await?;
+        }
+        Ok(())
+    }
+
     pub async fn hibernate(self: &Arc<Self>, name: &str) -> R<PocketInfo> {
         let rec = self.find(name)?;
         let lock = self.op_lock(&rec.info.id);
@@ -205,6 +219,20 @@ impl Daemon {
     }
 
     pub async fn hibernate_locked(self: &Arc<Self>, rec: &PocketRecord) -> R<PocketInfo> {
+        if rec.info.state == PocketState::Hibernated {
+            return Ok(self.info(rec.clone()));
+        }
+        let turn = crate::memory::saving(self, &rec.info.name, rec.info.memory_mib).await?;
+        self.hibernate_now(rec, turn).await
+    }
+
+    /// `_turn`: waiting for it can take long, so whoever hibernates a VM because it is idle has
+    /// it before looking whether it is.
+    pub async fn hibernate_now(
+        self: &Arc<Self>,
+        rec: &PocketRecord,
+        _turn: tokio::sync::MutexGuard<'_, ()>,
+    ) -> R<PocketInfo> {
         let rec = rec.clone();
         if rec.info.state == PocketState::Hibernated {
             return Ok(self.info(rec));
@@ -223,7 +251,6 @@ impl Daemon {
                 "pockets with --share-dir or --net full can be paused or stopped, not hibernated",
             ));
         }
-        let _turn = crate::memory::saving(self, &rec.info.name, rec.info.memory_mib).await?;
         let started = Instant::now();
         if live.paused.load(Ordering::SeqCst) {
             self.backend.resume(&live.vm).await.map_err(vmm_err)?;
@@ -411,6 +438,22 @@ pub async fn longest_idle_first(d: &Daemon) -> R<Vec<PocketRecord>> {
     Ok(all)
 }
 
+/// While this lives, whoever wants the VM waits for its lock, although it is running.
+pub struct Reserved<'a>(&'a Daemon, String);
+
+impl<'a> Reserved<'a> {
+    pub fn new(d: &'a Daemon, id: &str) -> Reserved<'a> {
+        d.reserved.lock().unwrap().insert(id.to_string());
+        Reserved(d, id.to_string())
+    }
+}
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        self.0.reserved.lock().unwrap().remove(&self.1);
+    }
+}
+
 /// How long nothing may have happened in a VM that is put to sleep for another one.
 const QUIET_TICKS: u32 = 5;
 
@@ -444,7 +487,7 @@ pub fn spawn_idle_manager(d: &Arc<Daemon>) {
             let known = |id: &String| recs.iter().any(|r| &r.info.id == id);
             d.tracks.lock().await.retain(|id, _| known(id));
             for rec in &recs {
-                if d.looked_at.lock().unwrap().contains(&rec.info.id) {
+                if d.reserved.lock().unwrap().contains(&rec.info.id) {
                     continue;
                 }
                 let (pause_ms, hib_ms) = thresholds(&d, rec);
@@ -475,7 +518,7 @@ pub fn spawn_idle_manager(d: &Arc<Daemon>) {
                             && idle >= Duration::from_millis(hib_ms)
                         {
                             tracing::info!("{}: idle for {idle:.0?}; hibernating", rec.info.name);
-                            if let Err(e) = d.hibernate(&rec.info.name).await {
+                            if let Err(e) = d.hibernate_idle(rec).await {
                                 tracing::warn!("{}: idle hibernate: {}", rec.info.name, e.message);
                                 // Not at every tick: it may have written gigabytes.
                                 if let Some(t) = d.tracks.lock().await.get_mut(&rec.info.id) {

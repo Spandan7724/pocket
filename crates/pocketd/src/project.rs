@@ -751,7 +751,7 @@ pub async fn unapplied(d: &Arc<Daemon>, pocket: &str) -> R<Option<String>> {
         return Ok(None);
     }
     // Other branches and stashes; what is checked out was compared above.
-    let list = commits_besides(&live, None).await?;
+    let list = commits_besides(&live, "HEAD").await?;
     let unknown = tokio::task::spawn_blocking(move || {
         let hex = |id: &str| id.len() >= 40 && id.bytes().all(|b| b.is_ascii_hexdigit());
         let known = |id: &str| hex(id) && pocket_git::commit(&folder, id).is_some();
@@ -763,14 +763,13 @@ pub async fn unapplied(d: &Arc<Daemon>, pocket: &str) -> R<Option<String>> {
 
 const COMMITS: &str = "it has commits or stashes that are not in the project";
 
-/// Commits and stashes in the VM that are not in `base`, or else not in what is checked out.
-async fn commits_besides(live: &Live, base: Option<&str>) -> R<Vec<String>> {
-    // There may be no commit yet.
-    let script = "cd \"$1\" || exit; b=${2:-HEAD}; \
+/// Commits and stashes in the VM that are not in `base`; all of them if that is empty or, for
+/// `HEAD`, there is no commit yet.
+async fn commits_besides(live: &Live, base: &str) -> R<Vec<String>> {
+    let script = "cd \"$1\" || exit; b=$2; \
                   git rev-parse -q --verify \"$b^{commit}\" >/dev/null || b=; \
                   h=; git rev-parse -q --verify HEAD >/dev/null && h=HEAD; \
                   git rev-list --max-count=1000 --branches --glob='refs/stash*' $h --not $b --remotes";
-    let base = base.unwrap_or_default();
     let o = guest(live, &["/bin/sh", "-c", script, "sh", &live.dir, base]).await?;
     if o.status != ExitStatus::Code(0) {
         return Err(ws(format!(
@@ -799,7 +798,8 @@ async fn untouched(
     if let Some((path, _)) = missing.iter().find(|(_, why)| why != BUILD) {
         return gone(&format!("{path} in the VM cannot be read"));
     }
-    let base = rec.info.base_ref.as_deref();
+    // Without one, the project had no commit when the VM was made: every one is the VM's own.
+    let base = rec.info.base_ref.as_deref().unwrap_or_default();
     if rec.info.branch.is_some() && !commits_besides(live, base).await?.is_empty() {
         return gone(COMMITS);
     }

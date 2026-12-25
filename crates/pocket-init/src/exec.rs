@@ -28,31 +28,42 @@ struct Entry {
 }
 
 static EXECS: Mutex<Option<HashMap<u64, Entry>>> = Mutex::new(None);
-/// Commands whose output somebody reads, by exec id.
-static ATTACHED: Mutex<Vec<(u64, i32)>> = Mutex::new(Vec::new());
+
+#[derive(Clone)]
+struct Command {
+    id: u64,
+    pid: i32,
+    /// The user's, and somebody on the host still waits for it.
+    awaited: bool,
+}
+
+/// Commands that were started and have not ended.
+static COMMANDS: Mutex<Vec<Command>> = Mutex::new(Vec::new());
+
+fn commands() -> std::sync::MutexGuard<'static, Vec<Command>> {
+    COMMANDS.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Commands of the user that run now. Those of pocketd itself are root's or `pocket-guest`.
 pub fn running() -> Vec<String> {
-    let l = ATTACHED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let l = commands().clone();
     l.into_iter()
-        .map(|(_, pid)| crate::process::program(pid))
+        .filter(|c| c.awaited)
+        .map(|c| crate::process::program(c.pid))
         .filter(|n| n != "pocket-guest")
         .collect()
 }
 
 pub fn attended() -> bool {
-    !ATTACHED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_empty()
+    commands().iter().any(|c| c.awaited)
 }
 
 /// Only to its group: that id is not given to anyone else while a member is left.
 pub fn signal(id: u64, signal: i32) -> Result<(), GuestError> {
-    let l = ATTACHED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let found = commands().iter().find(|c| c.id == id).cloned();
     let gone = || GuestError::new(ErrorKind::NotFound, format!("command {id} has ended"));
-    let (_, pid) = l.into_iter().find(|(i, _)| *i == id).ok_or_else(gone)?;
-    sys::kill(-pid, signal).map_err(|_| gone())
+    let c = found.ok_or_else(gone)?;
+    sys::kill(-c.pid, signal).map_err(|_| gone())
 }
 
 pub fn start(
@@ -125,16 +136,19 @@ pub fn attach_io(id: u64, conn: File) {
         let _ = send(&mut &conn, &pocket_proto::guest::StreamAck(Err(err)));
         return;
     };
+    // Before the host hears of it: it may send a signal at once.
+    commands().push(Command {
+        id,
+        pid: e.pid,
+        awaited: e.by_user,
+    });
+    let _entry = Entered(id);
     if send(&mut &conn, &pocket_proto::guest::StreamAck(Ok(()))).is_err() {
         return;
     }
     let Ok(out_conn) = conn.try_clone() else {
         return;
     };
-    if e.by_user {
-        let mut l = ATTACHED.lock().unwrap_or_else(|e| e.into_inner());
-        l.push((id, e.pid));
-    }
     let outputs = std::mem::take(&mut e.outputs);
     let status = e.status;
     let keep = Arc::new(AtomicBool::new(false));
@@ -179,16 +193,19 @@ pub fn attach_io(id: u64, conn: File) {
         }
     }
     drop(stdin);
-    let forget = || {
-        let mut l = ATTACHED.lock().unwrap_or_else(|e| e.into_inner());
-        l.retain(|(i, _)| *i != id);
-    };
-    if keep.load(Ordering::SeqCst) {
-        // Nobody waits for it any more, so it alone does not keep the VM awake.
-        forget();
+    // Nobody waits for it any more, so it alone does not keep the VM awake.
+    for c in commands().iter_mut().filter(|c| c.id == id) {
+        c.awaited = false;
     }
     let _ = pump.join();
-    forget();
+}
+
+struct Entered(u64);
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        commands().retain(|c| c.id != self.0);
+    }
 }
 
 /// The most a pipe holds on Linux without privileges.

@@ -145,6 +145,66 @@ fn waiting_commands_and_vms_told_never_to_sleep_stay_awake() {
     assert_eq!(String::from_utf8_lossy(&o.stdout), "waited\n");
 }
 
+/// While another VM is saved, one that waits for its turn is used again.
+#[test]
+fn a_vm_used_again_before_its_turn_stays_awake() {
+    let Some(env) = env("turn", "total_memory = \"1150M\"\n") else {
+        return;
+    };
+    let env = env.set("POCKETD_TEST_SAVING", "3s");
+    assert!(new(&env, "first").status.success());
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(new(&env, "second").status.success());
+    std::thread::sleep(Duration::from_secs(3));
+    std::thread::scope(|s| {
+        let third = s.spawn(|| new(&env, "third"));
+        std::thread::sleep(Duration::from_millis(1500));
+        let used = env.ok(&["exec", "first", "--", "sh", "-c", "sleep 12; echo whole"]);
+        assert_eq!(used, "whole\n");
+        assert!(third.join().unwrap().status.success());
+    });
+    assert_eq!(state(&env, "first").as_deref(), Some("Running"));
+    assert_eq!(state(&env, "second").as_deref(), Some("Hibernated"));
+}
+
+/// Started just while it falls asleep, it wakes with its programs instead of booting its disk.
+#[test]
+fn a_start_during_sleep_loses_nothing() {
+    let Some(env) = env("start", "") else { return };
+    let env = env.set("POCKETD_TEST_SAVING", "2s");
+    assert!(new(&env, "web").status.success());
+    env.ok(&["exec", "web", "--", "sh", "-c", "echo kept > /dev/shm/a"]);
+    std::thread::scope(|s| {
+        s.spawn(|| env.ok(&["hibernate", "web"]));
+        std::thread::sleep(Duration::from_millis(700));
+        env.ok(&["start", "web"]);
+    });
+    assert_eq!(
+        env.ok(&["exec", "web", "--", "cat", "/dev/shm/a"]),
+        "kept\n"
+    );
+}
+
+/// Its terminal is gone, so a command that says nothing does not keep the VM awake.
+#[test]
+fn a_command_nobody_waits_for_any_more_lets_the_vm_sleep() {
+    let Some(env) = env("left", "") else { return };
+    let env = env
+        .set("POCKET_IDLE_PAUSE", "2s")
+        .set("POCKET_IDLE_HIBERNATE", "never");
+    assert!(new(&env, "web").status.success());
+    let mut c = env.cmd("pocket");
+    c.args(["exec", "web", "--", "sleep", "500"]);
+    let mut c = c.stdin(Stdio::null()).spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(state(&env, "web").as_deref(), Some("Running"));
+    c.kill().unwrap();
+    c.wait().unwrap();
+    wait("the pause", 20, || {
+        state(&env, "web").as_deref() == Some("Paused")
+    });
+}
+
 #[test]
 fn many_starts_at_once_do_not_get_the_same_memory() {
     let Some(env) = env("memory-race", "total_memory = \"1150M\"\n") else {
@@ -227,6 +287,12 @@ fn unused_folder_vms_go_after_thirty_days_unless_they_hold_work() {
     let empty = project(&env, "empty");
     git(&empty, &["init", "-q", "-b", "main"]);
     shell(&mut enter(&env, &empty), "true");
+    // The project had no commit, so the only ones there are were made in the VM.
+    let first = project(&env, "first");
+    git(&first, &["init", "-q", "-b", "main"]);
+    let commit = "git add . && git -c user.name=T -c user.email=t@example.com commit -qm one";
+    shell(&mut enter(&env, &first), commit);
+    std::fs::remove_dir_all(&first).unwrap();
     // What a project starts on its own does not run for the look, or this would have a new file.
     let starts = project(&env, "starts");
     let toml = "version = 1\n[sandbox]\ndefault_session = \"./dev.sh\"\n";
@@ -238,6 +304,7 @@ fn unused_folder_vms_go_after_thirty_days_unless_they_hold_work() {
     assert!(new(&env, "named").status.success());
     let all = [
         "clean", "build", "edited", "stash", "same", "gone", "lost", "starts", "empty", "named",
+        "first",
     ];
     for (i, vm) in all.iter().enumerate() {
         // Asleep or stopped makes no difference.
@@ -249,7 +316,7 @@ fn unused_folder_vms_go_after_thirty_days_unless_they_hold_work() {
         l.iter().find(|p| p["name"] == vm).unwrap()["last_active_at"].clone()
     };
     let before = used(&env, "edited");
-    let slept = ["edited", "stash", "lost", "named"].map(|vm| (vm, state(&env, vm)));
+    let slept = ["edited", "stash", "lost", "named", "first"].map(|vm| (vm, state(&env, vm)));
     env.ok(&["daemon", "stop"]);
 
     let env = env.set("POCKETD_TEST_LATER", "29d");
@@ -268,7 +335,7 @@ fn unused_folder_vms_go_after_thirty_days_unless_they_hold_work() {
             .all(|v| left(v).is_none())
     });
     wait("the others looked at", 60, || {
-        ["edited", "stash", "lost"].iter().all(|v| {
+        ["edited", "stash", "lost", "first"].iter().all(|v| {
             env.log()
                 .contains(&format!("{v}: unused for long, but kept"))
         })
@@ -303,6 +370,27 @@ fn unused_folder_vms_go_after_thirty_days_unless_they_hold_work() {
         state(&env, "edited").is_none()
     });
     assert!(state(&env, "stash").is_some());
+}
+
+/// Woken for the look, it could not be put back to sleep.
+#[test]
+fn without_disk_space_an_old_vm_sleeps_on() {
+    let Some(env) = env("back-full", "") else {
+        return;
+    };
+    let dir = project(&env, "one");
+    shell(&mut enter(&env, &dir), "echo mine > /dev/shm/note");
+    env.ok(&["hibernate", "one"]);
+    env.ok(&["daemon", "stop"]);
+    let env = env
+        .set("POCKETD_TEST_LATER", "31d")
+        .set("POCKETD_TEST_FREE_DISK", "600M");
+    env.ok(&["ls"]);
+    let failed = "one: unused for long; it could not be checked";
+    wait("the look", 60, || env.log().contains(failed));
+    assert_eq!(state(&env, "one").as_deref(), Some("Hibernated"));
+    let note = env.ok(&["exec", "one", "--", "cat", "/dev/shm/note"]);
+    assert_eq!(note, "mine\n");
 }
 
 /// Someone comes back after a month, just when pocket looks at the VM.

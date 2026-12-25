@@ -68,8 +68,15 @@ class _Conn:
         except (asyncio.IncompleteReadError, ConnectionResetError) as e:
             raise wire.lost() from e
 
+    async def rest(self) -> bytes:
+        return await self.reader.readline()
+
     def close(self) -> None:
         self.writer.close()
+
+
+# The event loop itself holds tasks only weakly.
+_running: "set[asyncio.Task[Result]]" = set()
 
 
 async def _call(op: str, **fields: Any) -> Any:
@@ -108,6 +115,8 @@ class AsyncProcess:
             raise
         p = cls(command, output, conn)
         p._task = asyncio.ensure_future(p._read())
+        _running.add(p._task)
+        p._task.add_done_callback(_running.discard)
         # Whoever does not wait for it need not hear how it ended.
         p._task.add_done_callback(lambda t: t.cancelled() or t.exception())
         return p
@@ -248,6 +257,7 @@ class AsyncSandbox:
             lease.close()
             raise
         self._lease = lease
+        self._id: str = made["id"]
         self.name = made["vm"]
         self.dir: str = made["dir"]
         self.user: str = made["user"]
@@ -276,7 +286,7 @@ class AsyncSandbox:
             )
         if not self._lease:
             raise wire.closed()
-        return self.name
+        return self._id
 
     async def run(
         self,
@@ -333,8 +343,12 @@ class AsyncSandbox:
         c = await _Conn.open()
         try:
             await c.send(wire.line(1, "write", vm=self._vm(), path=os.fspath(path)))
-            for piece in wire.pieces(data):
-                await c.send(piece)
+            try:
+                for piece in wire.pieces(data):
+                    await c.send(piece)
+            except PocketError:
+                await c.answer(1)  # Says why it was refused, or that pocketd is gone.
+                raise
             await c.answer(1)
         finally:
             c.close()
@@ -345,7 +359,8 @@ class AsyncSandbox:
             await c.send(wire.line(1, "read", vm=self._vm(), path=os.fspath(path)))
             data = bytearray()
             while True:
-                n = int.from_bytes(await c.exactly(4), "big")
+                head = await c.exactly(4)
+                n = wire.piece_len(head, await c.rest() if head[:1] == b"{" else b"")
                 if n == 0:
                     break
                 data += await c.exactly(n)
@@ -399,7 +414,7 @@ class AsyncSandbox:
 
     async def _remove(self) -> None:
         try:
-            await _call("remove", vm=self.name)
+            await _call("remove", vm=self._id)
         except wire.NotFound:
             pass  # Its time was up, or someone else deleted it.
 

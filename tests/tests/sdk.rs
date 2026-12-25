@@ -247,6 +247,10 @@ print('fine', flush=True)";
     env.ok(&["hibernate", "web"]);
     env.ok(&["daemon", "stop"]);
     assert_eq!(program(&env, again).1, "fine");
+    env.ok(&["stop", "web"]);
+    let stopped =
+        "with Sandbox.connect('web') as box:\n print(box.read_text('index.html'), flush=True)";
+    assert_eq!(program(&env, stopped).1, "hello");
     let delete = "box = Sandbox.connect('web')\nbox.delete()\nprint('gone', flush=True)";
     assert_eq!(program(&env, delete).1, "gone");
     assert_eq!(left(&env), Vec::<String>::new());
@@ -254,6 +258,48 @@ print('fine', flush=True)";
     let kept = "with Sandbox(name='web', keep=True) as box:\n pass\nprint('left', flush=True)";
     assert_eq!(program(&env, kept).1, "left");
     assert_eq!(left(&env), ["web"]);
+}
+
+/// A program that got an error has nothing to delete, not even a VM that was to be kept.
+#[test]
+fn a_vm_that_cannot_be_made_leaves_nothing() {
+    let Some(a) = kvm_or_skip() else { return };
+    let mut env = Env::new("sdk-broken", a.system.parent().unwrap());
+    let real = a.system.parent().unwrap();
+    let assets = env.root.join("assets");
+    std::fs::create_dir_all(assets.join("bin")).unwrap();
+    for e in std::fs::read_dir(real).unwrap().flatten() {
+        if e.file_name() != "bin" {
+            std::os::unix::fs::symlink(e.path(), assets.join(e.file_name())).unwrap();
+        }
+    }
+    let vmm = assets.join("bin/cloud-hypervisor");
+    let real = real.join("bin/cloud-hypervisor");
+    let script = format!(
+        "#!/bin/sh\n[ \"$1\" = --version ] && exec '{}' --version\nexit 1\n",
+        real.display()
+    );
+    std::fs::write(&vmm, script).unwrap();
+    std::fs::set_permissions(&vmm, PermissionsExt::from_mode(0o755)).unwrap();
+    env = env.set("POCKET_ASSETS_DIR", assets.to_str().unwrap());
+    let code = "try:\n Sandbox(name='kept', keep=True)\nexcept PocketError as e:\n print(e.code, flush=True)";
+    assert_eq!(program(&env, code).1, "vmm");
+    assert_eq!(left(&env), Vec::<String>::new());
+}
+
+/// The new pocketd has no connection to the program, and the VM does not run.
+#[test]
+fn a_sleeping_vm_ends_with_its_program_after_a_restart_of_pocketd() {
+    let Some(env) = env("sdk-asleep") else { return };
+    let code = "box = Sandbox()\nprint(box.name, flush=True)\ntime.sleep(60)";
+    let (mut c, vm) = program(&env, code);
+    env.ok(&["hibernate", &vm]);
+    kill(env.daemon_pid());
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(left(&env), std::slice::from_ref(&vm));
+    kill(c.id() as i32);
+    c.wait().unwrap();
+    wait_gone(&env, &vm, "the end of its program");
 }
 
 #[test]
@@ -405,12 +451,36 @@ fn a_program_that_says_nonsense_harms_only_itself() {
     );
     // Mistakes have an answer, and the connection goes on.
     for line in [
-        "{",
-        "[]",
         r#"{"id":1,"op":"x"}"#,
         r#"{"id":1,"op":"signal","to":5,"signal":9}"#,
+        r#"{"id":1,"op":"signal","to":5,"signal":999}"#,
+        r#"{"id":1,"op":"signal","to":5,"signal":"x"}"#,
     ] {
         assert!(!code(&raw.ask(line)).is_empty(), "{line}");
+    }
+    // Unless what comes next may be the contents of a file: these are never run as requests.
+    let hidden = r#"{"id":9,"op":"create","options":{"name":"hidden","keep":true}}"#;
+    for line in [
+        "{",
+        "[]",
+        r#"{"op":"write"}"#,
+        r#"{"id":1,"op":"write","vm":"x","path":"\udc80"}"#,
+        r#"{"id":1,"op":"write","vm":"x","path":"a\u0000b"}"#,
+        r#"{"id":1,"op":"write","vm":"x"}"#,
+    ] {
+        let mut raw = Raw::new(&env);
+        raw.say(&format!("{line}\n{hidden}"));
+        assert_eq!(code(&raw.hear().unwrap()), "bad_request", "{line}");
+        assert_eq!(raw.hear(), None, "{line}");
+    }
+    assert_eq!(left(&env), std::slice::from_ref(&vm));
+    // The beginning of a name is no name here.
+    for op in ["remove", "connect"] {
+        let v = raw.ask(&format!(
+            r#"{{"id":2,"op":"{op}","vm":"{}"}}"#,
+            &vm[..vm.len() - 1]
+        ));
+        assert_eq!(code(&v), "not_found", "{op}");
     }
     // A VM that another program made is not to be taken over.
     let v = raw.ask(&format!(r#"{{"id":2,"op":"connect","vm":"{vm}"}}"#));
@@ -457,6 +527,43 @@ fn a_program_that_says_nonsense_harms_only_itself() {
     ));
     let _ = raw.s.write_all(&[0xff; 64]);
     assert_eq!(raw.hear(), None, "a piece of 4 GB");
+
+    // Contents that come or go for ever end with the client, too.
+    for (op, more) in [
+        ("read", None),
+        ("write", Some([0, 0, 0, 1, b'x', 0, 0, 0, 0])),
+    ] {
+        env.ok(&[
+            "exec",
+            &vm,
+            "--",
+            "sh",
+            "-c",
+            "rm -f /tmp/pipe; mkfifo /tmp/pipe",
+        ]);
+        let mut raw = Raw::new(&env);
+        raw.say(&format!(
+            r#"{{"id":1,"op":"{op}","vm":"{vm}","path":"/tmp/pipe"}}"#
+        ));
+        if let Some(b) = more {
+            raw.s.write_all(&b).unwrap();
+        }
+        let waits = |n: u32| {
+            let count = "pgrep -f '/tmp/pip[e]' | wc -l";
+            let end = Instant::now() + Duration::from_secs(10);
+            loop {
+                let now = env.ok(&["exec", &vm, "--", "sh", "-c", count]);
+                if now.trim() == n.to_string() {
+                    return;
+                }
+                assert!(Instant::now() < end, "{op}: {now} instead of {n}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+        waits(1);
+        drop(raw);
+        waits(0);
+    }
 
     // Everything else went on, and the command of the closed connection was ended.
     let o = env.pocket(&[

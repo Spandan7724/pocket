@@ -40,10 +40,10 @@ Node, git, compilers and the usual command-line tools.
 |---|---|
 | `memory="4G"`, `cpus=2`, `disk="20G"` | Its largest size; it uses only what it needs. |
 | `timeout=600` | It is deleted after this many seconds, whatever happens. |
-| `keep=True`, `name="web"` | It stays after the program; `Sandbox.connect("web")` finds it again, and so does `pocket attach web`. |
-| `net="none"` | No network. `net="dev"` allows only common package sources, `allow=["example.com"]` adds sites. |
+| `keep=True`, `name="web"` | It stays after the program; `Sandbox.connect("web")` finds it again, also when it was stopped, and so does `pocket attach web`. |
+| `net="offline"` | No network. `net="dev"` allows only common package sources, `allow=["example.com"]` adds sites. |
 | `env={"A": "b"}` | Environment of every command. |
-| `secrets=["OPENAI_API_KEY"]` | Secrets stored with `pocket secret`. The VM sees a stand-in; the real value is added outside, on requests to its provider. |
+| `secrets=["OPENAI_API_KEY"]` | Secrets stored with `pocket secrets`. The VM sees a stand-in; the real value is added outside, on requests to its provider. |
 
 Without `keep=True` the VM ends with your program in every case: also after an exception,
 `kill -9` or a crash.
@@ -59,7 +59,8 @@ r = box.run(["grep", "-c", pattern, "log.txt"], timeout=10, check=True)
 
 `input=`, `cwd=`, `env=` and `root=True` are there, too. With `check=True` a failing command raises
 `CommandFailed`; one that takes longer than `timeout` is killed and raises `CommandTimeout`.
-`on_stdout=` and `on_stderr=` are called with output as it comes.
+`on_stdout=` and `on_stderr=` are called with output as it comes, in a thread of their own; they can
+use the process, except to `wait()` for it.
 
 `box.start(command)` returns at once with a `Process`: `stdout` and `stderr` so far, `send(text)`,
 `close_stdin()`, `wait(timeout)`, `terminate()`, `kill()`.

@@ -154,9 +154,9 @@ pub struct Daemon {
     approval_seq: AtomicU64,
     /// Sessions (VM id, name) given to a terminal, for as long as its connection lasts.
     pub handed: Mutex<Vec<(String, String)>>,
-    /// Old VMs that run only to be looked at (`expiry.rs`), by id. Their lock is held meanwhile,
-    /// and whoever wants one waits for it.
-    pub looked_at: Mutex<std::collections::HashSet<String>>,
+    /// VMs that seem to run but are being looked at (`expiry.rs`) or put to sleep, by id. Their
+    /// lock is held meanwhile, and whoever wants one waits for it.
+    pub reserved: Mutex<std::collections::HashSet<String>>,
     ca: Mutex<Option<Arc<pocket_net::ca::Ca>>>,
     tls: std::sync::OnceLock<Arc<rustls::ClientConfig>>,
 }
@@ -364,7 +364,7 @@ impl Daemon {
             approvals: Mutex::new(vec![]),
             approval_seq: AtomicU64::new(1),
             handed: Mutex::new(vec![]),
-            looked_at: Default::default(),
+            reserved: Default::default(),
             ca: Mutex::new(None),
             tls: std::sync::OnceLock::new(),
             activity: Mutex::new(HashMap::new()),
@@ -517,8 +517,20 @@ impl Daemon {
     }
 
     /// Exact name, else a unique prefix.
-    pub fn find(&self, name: &str) -> R<PocketRecord> {
+    /// The VM with exactly this name or id. Programs must not reach another one by accident.
+    pub fn find_exact(&self, name: &str) -> R<PocketRecord> {
         if let Some(r) = self.db(|s| s.pocket(name))? {
+            return Ok(r);
+        }
+        let all = self.db(|s| s.pockets())?;
+        all.into_iter()
+            .find(|r| r.info.id == name)
+            .ok_or_else(|| err(ErrorCode::NotFound, format!("no pocket named {name:?}")))
+    }
+
+    /// As people type it: the beginning of a name is enough if no other one has it.
+    pub fn find(&self, name: &str) -> R<PocketRecord> {
+        if let Ok(r) = self.find_exact(name) {
             return Ok(r);
         }
         let all = self.db(|s| s.pockets())?;
@@ -630,6 +642,19 @@ impl Daemon {
         self: &Arc<Self>,
         req: NewPocket,
         owner: Option<crate::lease::Process>,
+        progress: &(dyn Fn(&str) + Send + Sync),
+    ) -> R<PocketInfo> {
+        // People can look at what is left of a VM they named, and start it again.
+        let keep_failed = req.kind == PocketKind::Named;
+        self.new_pocket_or(req, owner, keep_failed, progress).await
+    }
+
+    /// Without `keep_failed` nothing is left of a VM that could not be made.
+    pub async fn new_pocket_or(
+        self: &Arc<Self>,
+        req: NewPocket,
+        owner: Option<crate::lease::Process>,
+        keep_failed: bool,
         progress: &(dyn Fn(&str) + Send + Sync),
     ) -> R<PocketInfo> {
         let folder = match &req.repo {
@@ -1080,7 +1105,7 @@ impl Daemon {
                     let _ = self.backend.stop(&l.vm, StopMode::Kill).await;
                 }
                 // The next `pocket` in the folder, or `run`, makes a new one.
-                if req.kind != PocketKind::Named {
+                if !keep_failed {
                     let log = self.paths.pocket_dir(&id).join("vmm.log");
                     if let Ok(text) = std::fs::read_to_string(&log) {
                         let from = text.len().saturating_sub(4000);
@@ -1528,6 +1553,8 @@ impl Daemon {
                 }
                 continue;
             }
+            // Also while it sleeps.
+            crate::lease::watch(self, &rec);
             match rec.info.state {
                 PocketState::Running | PocketState::Paused => {}
                 // Its process was still there when an earlier try failed.
@@ -1589,7 +1616,6 @@ impl Daemon {
                     if rec.info.state != PocketState::Running {
                         let _ = self.set_state(&rec, PocketState::Running);
                     }
-                    crate::lease::watch(self, &rec);
                     tracing::info!("{}: re-adopted running VM", rec.info.name)
                 }
                 Err(e) => {
@@ -1825,14 +1851,16 @@ impl Daemon {
 
     /// `t`: the terminal the first session is for.
     pub async fn start_in(self: &Arc<Self>, name: &str, t: Option<&Terminal>) -> R<PocketInfo> {
-        let rec = self.find(name)?;
-        let lock = self.op_lock(&rec.info.id);
+        let id = self.find(name)?.info.id;
+        let lock = self.op_lock(&id);
         let _g = lock.lock().await;
-        if self.live(&rec.info.id).is_some() || rec.info.state == PocketState::Hibernated {
+        // While waiting it may have been put to sleep.
+        let rec = self.find_exact(&id)?;
+        if self.live(&id).is_some() || rec.info.state == PocketState::Hibernated {
             drop(_g);
             return self.resume(&rec.info.name).await;
         }
-        self.start_locked(name, Some(t)).await
+        self.start_locked(&rec.info.name, Some(t)).await
     }
 
     /// `first`: the terminal of its first session, if there is to be one at all.

@@ -284,13 +284,16 @@ pub async fn read_exec_out(
 impl GuestConn {
     /// Starts a process and opens its `ExecIo` stream with stdin left open: the caller
     /// sends `ExecIn` frames.
-    pub async fn exec_stream_open(&self, req: ExecReq<'_>) -> Result<UnixStream, GuestConnError> {
+    pub async fn exec_stream_open(
+        &self,
+        req: ExecReq<'_>,
+    ) -> Result<(UnixStream, u64), GuestConnError> {
         self.exec_stream_inner(req, false).await
     }
 
     /// Starts a process and opens its `ExecIo` stream.
     pub async fn exec_stream(&self, req: ExecReq<'_>) -> Result<UnixStream, GuestConnError> {
-        self.exec_stream_inner(req, true).await
+        self.exec_stream_inner(req, true).await.map(|(s, _)| s)
     }
 
     /// The input and output of a command that was started.
@@ -310,7 +313,7 @@ impl GuestConn {
         &self,
         req: ExecReq<'_>,
         close_stdin: bool,
-    ) -> Result<UnixStream, GuestConnError> {
+    ) -> Result<(UnixStream, u64), GuestConnError> {
         let (id, reply) = self
             .request_id(
                 HostReq::Exec {
@@ -329,7 +332,7 @@ impl GuestConn {
         }
         let mut s = self.exec_io(id).await?;
         if !close_stdin {
-            return Ok(s);
+            return Ok((s, id));
         }
         if let Some(data) = req.stdin {
             use pocket_proto::guest::{ExecIn, MAX_CHUNK};
@@ -341,7 +344,7 @@ impl GuestConn {
             s.write_all(&encode(&pocket_proto::guest::ExecIn::CloseStdin)?)
                 .await?;
         }
-        Ok(s)
+        Ok((s, id))
     }
 
     /// Runs a process to completion, collecting output (stdout capped at `max_out`).

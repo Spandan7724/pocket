@@ -73,15 +73,6 @@ async fn once(d: &Arc<Daemon>, failed: &mut HashMap<String, Instant>) {
         tokio::task::spawn_blocking(move || crate::templates::drop_unused(&d, limit, now)).await;
 }
 
-/// Ends the look, also when it fails in the middle.
-struct Look<'a>(&'a Daemon, &'a str);
-
-impl Drop for Look<'_> {
-    fn drop(&mut self) {
-        self.0.looked_at.lock().unwrap().remove(self.1);
-    }
-}
-
 /// Deletes the VM, or puts it back as it was if it holds unapplied work. Its lock is held all
 /// the time, so nobody can come back to it in between; they wait and find it as they left it.
 async fn look(d: &Arc<Daemon>, old: &PocketRecord) -> R<()> {
@@ -92,8 +83,11 @@ async fn look(d: &Arc<Daemon>, old: &PocketRecord) -> R<()> {
     if (&rec.info.state, rec.info.last_active_at) != (&old.info.state, old.info.last_active_at) {
         return Ok(());
     }
-    d.looked_at.lock().unwrap().insert(id.clone());
-    let _look = Look(d, id);
+    if rec.info.state == PocketState::Hibernated {
+        // Woken, it could not be put back to sleep.
+        drop(crate::memory::saving(d, name, rec.info.memory_mib).await?);
+    }
+    let _reserved = crate::lifecycle::Reserved::new(d, id);
     // Without a first session: what the project starts on its own is for its user.
     let whole = match rec.info.state {
         PocketState::Stopped => d.start_locked(name, None).await.map(|_| false)?,
@@ -110,12 +104,13 @@ async fn look(d: &Arc<Daemon>, old: &PocketRecord) -> R<()> {
         tracing::info!("{name}: unused for long and without unapplied changes; removed");
         return d.remove_locked(&now).await;
     }
-    if whole {
-        d.hibernate_locked(&now).await?;
+    let back = if whole {
+        d.hibernate_locked(&now).await
     } else {
-        d.stop_locked(&now).await?;
-    }
+        d.stop_locked(&now).await
+    };
     d.db(|s| s.touch(id, rec.info.last_active_at))?;
+    back?;
     if let Some(why) = work? {
         tracing::info!("{name}: unused for long, but kept: {why}");
         let mut meta = Daemon::meta(&d.find(name)?);

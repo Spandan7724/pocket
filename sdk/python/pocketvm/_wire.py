@@ -103,7 +103,7 @@ class Url(str):
 
 
 def show(command: Command) -> str:
-    text = command if isinstance(command, str) else " ".join(command)
+    text = command if isinstance(command, str) else " ".join(os.fspath(a) for a in command)
     return repr(text if len(text) <= 80 else text[:77] + "...")
 
 
@@ -171,7 +171,12 @@ def start_daemon() -> None:
 
 def line(id: int, op: str, **fields: Any) -> bytes:
     given = {k: v for k, v in fields.items() if v is not None}
-    return json.dumps({"id": id, "op": op, **given}).encode() + b"\n"
+    try:
+        text = json.dumps({"id": id, "op": op, **given}, ensure_ascii=False).encode()
+    except UnicodeEncodeError as e:
+        # As in the name of a file that os.listdir() could not decode.
+        raise ValueError(f"{e.object!r:.80} is not valid Unicode text") from None
+    return text + b"\n"
 
 
 def hello() -> bytes:
@@ -182,6 +187,13 @@ def parse(raw: bytes) -> Dict[str, Any]:
     if not raw.endswith(b"\n"):
         raise lost()
     return json.loads(raw)
+
+
+def piece_len(head: bytes, rest: bytes) -> int:
+    """A piece has at most 1 MiB, so its length never looks like the beginning of an answer."""
+    if head[:1] == b"{":
+        raise error(parse(head + rest).get("error", {}))
+    return int.from_bytes(head, "big")
 
 
 def data_bytes(data: Data) -> bytes:
@@ -294,6 +306,7 @@ class Output:
     def __init__(self, on_stdout: OnOutput, on_stderr: OnOutput, kept: Optional[int]):
         self.streams = {"stdout": Stream(on_stdout, kept), "stderr": Stream(on_stderr, kept)}
         self.kept = kept
+        self.tells = bool(on_stdout or on_stderr)
 
     def event(self, m: Mapping[str, Any]) -> None:
         stream = self.streams.get(m["event"])

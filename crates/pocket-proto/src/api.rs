@@ -137,10 +137,16 @@ pub struct Request {
 pub struct Bad {
     pub id: u64,
     pub why: String,
+    /// What follows may be the contents of a file, which must never be taken for requests.
+    pub lost: bool,
 }
 
 pub fn parse(line: &[u8]) -> Result<Request, Bad> {
-    let bad = |id, why: String| Bad { id, why };
+    let bad = |id, why: String| Bad {
+        id,
+        why,
+        lost: true,
+    };
     if line.len() > MAX_LINE {
         return Err(bad(0, format!("a request has at most {MAX_LINE} bytes")));
     }
@@ -150,8 +156,13 @@ pub fn parse(line: &[u8]) -> Result<Request, Bad> {
     };
     let id = m.remove("id").and_then(|v| v.as_u64());
     let id = id.ok_or_else(|| bad(0, "a request needs a number as `id`".into()))?;
-    let op: Op = serde_json::from_value(Value::Object(m)).map_err(|e| bad(id, e.to_string()))?;
-    op.check().map_err(|why| bad(id, why.into()))?;
+    let lost = m
+        .get("op")
+        .and_then(Value::as_str)
+        .is_none_or(|op| op == "write");
+    let bad = |why| Bad { id, why, lost };
+    let op: Op = serde_json::from_value(Value::Object(m)).map_err(|e| bad(e.to_string()))?;
+    op.check().map_err(|why| bad(why.into()))?;
     Ok(Request { id, op })
 }
 
@@ -193,6 +204,9 @@ impl Op {
                 if !no_nul(args) || !no_nul(cwd) {
                     return Err("the command has a NUL");
                 }
+            }
+            Op::Write { path, .. } | Op::Read { path, .. } if path.contains('\0') => {
+                return Err("the path has a NUL");
             }
             Op::Port { port, host, .. } if *port == 0 || *host == Some(0) => {
                 return Err("port 0");
@@ -319,6 +333,7 @@ mod tests {
                 r#"{"id":1,"op":"run","vm":"a","command":"a","env":{"A=B":"c"}}"#,
                 "env",
             ),
+            (r#"{"id":1,"op":"write","vm":"a","path":"a\u0000b"}"#, "NUL"),
             (r#"{"id":1,"op":"port","vm":"a","port":0}"#, "port 0"),
             (r#"{"id":1,"op":"port","vm":"a","port":70000}"#, "70000"),
             (r#"{"id":1,"op":"signal","to":1,"signal":0}"#, "signal"),

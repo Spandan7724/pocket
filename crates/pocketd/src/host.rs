@@ -90,8 +90,30 @@ impl Daemon {
         process: Option<String>,
         auto: bool,
     ) -> R<PortInfo> {
-        if let Some(f) = live.host.ports.lock().unwrap().get(&guest) {
-            return Ok(f.info.clone());
+        let open = live
+            .host
+            .ports
+            .lock()
+            .unwrap()
+            .get(&guest)
+            .map(|f| f.info.clone());
+        if let Some(open) = open {
+            if host.is_none_or(|h| h == open.host) {
+                return Ok(open);
+            }
+            if !open.auto {
+                return Err(err(
+                    ErrorCode::AlreadyExists,
+                    format!(
+                        "port {guest} of {} is open at 127.0.0.1:{} already",
+                        live.name, open.host
+                    ),
+                ));
+            }
+            // pocket had picked that one by itself. What is connected goes on.
+            if let Some(f) = live.host.ports.lock().unwrap().remove(&guest) {
+                f.task.abort();
+            }
         }
         let want = host.unwrap_or(guest);
         let l = match TcpListener::bind(("127.0.0.1", want)).await {

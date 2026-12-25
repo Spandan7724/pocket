@@ -138,6 +138,11 @@ pub async fn saving<'a>(
     memory_mib: u32,
 ) -> R<tokio::sync::MutexGuard<'a, ()>> {
     let turn = d.room.saving.lock().await;
+    // As if another VM had been saved meanwhile.
+    let hold = std::env::var("POCKETD_TEST_SAVING").ok();
+    if let Some(ms) = hold.and_then(|v| pocket_proto::rpc::parse_duration_ms(&v)) {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    }
     let need = u64::from(memory_mib) + 512;
     let dir = &d.paths.data;
     if let Some(free) = free_disk_mib(dir).filter(|free| *free < need) {
@@ -256,18 +261,22 @@ async fn sleep(
     rec: &PocketRecord,
     progress: &(dyn Fn(&str) + Send + Sync),
 ) -> R<bool> {
+    // Waited for without the VM's lock: whoever wants the VM meanwhile gets it.
+    let turn = saving(d, &rec.info.name, rec.info.memory_mib).await?;
     // Someone is starting, stopping or using it.
     let lock = d.op_lock(&rec.info.id);
     let Ok(_g) = lock.try_lock() else {
         return Ok(false);
     };
+    // From here on nobody begins anything in it.
+    let _reserved = crate::lifecycle::Reserved::new(d, &rec.info.id);
     if !crate::lifecycle::can_sleep(d, rec).await? {
         return Ok(false);
     }
     progress(&format!("note: {} sleeps to make room", rec.info.name));
     tracing::info!("{}: idle; sleeps to make room", rec.info.name);
     let rec = d.find(&rec.info.name)?;
-    d.hibernate_locked(&rec).await?;
+    d.hibernate_now(&rec, turn).await?;
     Ok(matches!(
         d.find(&rec.info.name)?.info.state,
         PocketState::Hibernated

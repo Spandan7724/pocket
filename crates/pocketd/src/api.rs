@@ -2,6 +2,7 @@
 //! connection that made it or with its program, whichever is first, unless it is to be kept.
 
 use std::collections::HashMap;
+use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -10,7 +11,10 @@ use base64::engine::general_purpose::STANDARD;
 use pocket_proto::api::{self, API_VERSION, Create, MAX_LINE, Op, Request};
 use pocket_proto::frame::encode;
 use pocket_proto::guest::{ExecIn, ExecOut, ExitStatus, HostReq, MAX_CHUNK, Reply};
-use pocket_proto::rpc::{self, ErrorCode, NewPocket, PocketInfo, PocketKind, RpcError};
+use pocket_proto::rpc::{
+    self, ErrorCode, NewPocket, PocketInfo, PocketKind, PocketState, RpcError,
+};
+use pocket_store::PocketRecord;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedReadHalf;
@@ -107,6 +111,10 @@ async fn requests(c: &Arc<Conn>, mut r: BufReader<OwnedReadHalf>) -> std::io::Re
             Ok(r) => r,
             Err(b) => {
                 c.finish(b.id, Err(err(ErrorCode::BadRequest, b.why))).await;
+                if b.lost {
+                    discard(&mut r).await;
+                    return Ok(());
+                }
                 continue;
             }
         };
@@ -118,11 +126,12 @@ async fn requests(c: &Arc<Conn>, mut r: BufReader<OwnedReadHalf>) -> std::io::Re
                     "file contents need a connection where nothing else runs",
                 );
                 c.finish(id, Err(e)).await;
+                discard(&mut r).await;
                 return Ok(());
             }
             let result = match op {
                 Op::Write { vm, path } => write(c, &vm, &path, &mut r).await?,
-                Op::Read { vm, path } => read(c, &vm, &path).await,
+                Op::Read { vm, path } => read(c, &vm, &path, &r).await,
                 _ => unreachable!(),
             };
             c.finish(id, result).await;
@@ -140,6 +149,12 @@ async fn requests(c: &Arc<Conn>, mut r: BufReader<OwnedReadHalf>) -> std::io::Re
             c.finish(id, result).await;
         });
     }
+}
+
+/// Until nothing more comes: a client whose writing fails may not read why.
+async fn discard(r: &mut BufReader<OwnedReadHalf>) {
+    let mut buf = vec![0; 64 << 10];
+    while let Ok(Ok(1..)) = tokio::time::timeout(Duration::from_secs(1), r.read(&mut buf)).await {}
 }
 
 /// Messages can quote a VM, and programs print them.
@@ -166,9 +181,21 @@ impl Conn {
         self.say(b).await;
     }
 
+    /// By its whole name or its id: the beginning of a name could mean another VM.
+    fn vm(&self, vm: &str) -> R<PocketRecord> {
+        self.d.find_exact(vm).map_err(|e| match e.code {
+            ErrorCode::NotFound => err(
+                ErrorCode::NotFound,
+                "there is no such VM; it was deleted, or its time was up",
+            ),
+            _ => e,
+        })
+    }
+
     async fn live(&self, vm: &str) -> R<Arc<Live>> {
-        self.d.wake(vm).await?;
-        self.d.running(&self.d.find(vm)?)
+        let id = self.vm(vm)?.info.id;
+        self.d.wake(&id).await?;
+        self.d.running(&self.vm(&id)?)
     }
 }
 
@@ -190,7 +217,7 @@ async fn handle(c: &Arc<Conn>, id: u64, op: Op) -> R<Value> {
         }
         Op::Create { options } => create(c, id, *options).await?,
         Op::Connect { vm } => {
-            let rec = d.find(&vm)?;
+            let rec = d.find_exact(&vm)?;
             let owner = Daemon::meta(&rec).owner;
             if rec.info.kind.is_leased() && owner != c.lease.owner() {
                 return Err(err(
@@ -199,8 +226,16 @@ async fn handle(c: &Arc<Conn>, id: u64, op: Op) -> R<Value> {
                 )
                 .hint("make it with keep=True to use it from several programs"));
             }
-            let live = c.live(&vm).await?;
-            describe(&d.info(d.find(&vm)?), &live)
+            let id = rec.info.id;
+            // Stopped, or not started again after the computer was.
+            if matches!(
+                rec.info.state,
+                PocketState::Stopped | PocketState::Broken { .. }
+            ) {
+                d.start_in(&id, None).await?;
+            }
+            let live = c.live(&id).await?;
+            describe(&d.info(c.vm(&id)?), &live)
         }
         Op::Run {
             vm,
@@ -216,7 +251,7 @@ async fn handle(c: &Arc<Conn>, id: u64, op: Op) -> R<Value> {
             let env = env.into_iter().collect();
             let argv = api::argv(command);
             let cwd = cwd.transpose()?;
-            let (exec_id, _) = d.exec(&vm, argv, env, cwd, None, None, root).await?;
+            let (exec_id, _) = d.exec(&live.id, argv, env, cwd, None, None, root).await?;
             run(c, id, live, exec_id, stdin, keep_running).await?
         }
         Op::Input { to, data, end } => {
@@ -244,13 +279,13 @@ async fn handle(c: &Arc<Conn>, id: u64, op: Op) -> R<Value> {
             json!({})
         }
         Op::Upload { vm, from, to } => {
-            c.live(&vm).await?;
-            crate::files::copy_in(d, &vm, from.as_ref(), &to).await?;
+            let id = &c.live(&vm).await?.id;
+            crate::files::copy_in(d, id, from.as_ref(), &to).await?;
             json!({})
         }
         Op::Download { vm, from, to } => {
-            c.live(&vm).await?;
-            let said = crate::files::copy_out(d, &vm, &from, to.as_ref()).await?;
+            let id = &c.live(&vm).await?.id;
+            let said = crate::files::copy_out(d, id, &from, to.as_ref()).await?;
             json!({ "message": pocket_git::files::printable_text(said.as_bytes()) })
         }
         Op::Port {
@@ -260,17 +295,21 @@ async fn handle(c: &Arc<Conn>, id: u64, op: Op) -> R<Value> {
             wait_ms,
         } => {
             let live = c.live(&vm).await?;
-            listens(&live, port, wait_ms).await?;
+            let mut gone = c.gone.clone();
+            tokio::select! {
+                r = listens(&live, port, wait_ms) => r?,
+                _ = gone.wait_for(|g| *g) => return Err(left()),
+            }
             let p = d.forward_port(&live, port, host, None, false).await?;
             json!({ "host": "127.0.0.1", "port": p.host })
         }
         Op::Save { vm, name } => {
-            c.live(&vm).await?;
-            crate::templates::save(d, &vm, &name).await?;
+            let id = &c.live(&vm).await?.id;
+            crate::templates::save(d, id, &name).await?;
             json!({})
         }
         Op::Remove { vm } => {
-            d.remove(&vm).await?;
+            d.remove(&c.vm(&vm)?.info.id).await?;
             json!({})
         }
         Op::Write { .. } | Op::Read { .. } => unreachable!("handled by the caller"),
@@ -280,6 +319,7 @@ async fn handle(c: &Arc<Conn>, id: u64, op: Op) -> R<Value> {
 fn describe(p: &PocketInfo, live: &Live) -> Value {
     json!({
         "vm": p.name,
+        "id": p.id,
         "keep": p.kind.is_kept(),
         "cpus": p.vcpus,
         "memory_mib": p.memory_mib,
@@ -360,7 +400,8 @@ async fn create(c: &Conn, id: u64, o: Create) -> R<Value> {
         let _ = out.try_send(api::event(id, "progress", &text));
     };
     let owner = (!o.keep).then(|| c.lease.owner()).flatten();
-    let p = d.new_pocket(req, owner, &progress).await.map_err(|e| {
+    let made = d.new_pocket_or(req, owner, false, &progress).await;
+    let p = made.map_err(|e| {
         let name = o.image.as_deref().unwrap_or_default();
         if e.hint.is_none() && crate::daemon::valid_pocket_name(name) && !saved {
             return e.hint(format!("there is no saved VM named {name} either"));
@@ -370,11 +411,44 @@ async fn create(c: &Conn, id: u64, o: Create) -> R<Value> {
     if !o.keep {
         c.lease.add(d, &p);
     }
-    if let Some(ms) = o.timeout_ms {
-        crate::lease::end_after(d, &p.id, ms)?;
+    let ready = async {
+        if let Some(ms) = o.timeout_ms {
+            crate::lease::end_after(d, &p.id, ms)?;
+        }
+        c.live(&p.id).await
+    };
+    match ready.await {
+        Ok(live) => Ok(describe(&p, &live)),
+        Err(e) => {
+            // The program never learns of it, so it could not delete it.
+            if let Err(e) = d.remove(&p.id).await {
+                tracing::warn!("{}: remove what is left of it: {}", p.name, e.message);
+            }
+            Err(e)
+        }
     }
-    let live = c.live(&p.name).await?;
-    Ok(describe(&p, &live))
+}
+
+fn left() -> RpcError {
+    err(ErrorCode::InvalidState, "the program is gone")
+}
+
+/// Ends when the client has closed the connection. For requests during which nobody reads from
+/// it, and which may wait for something in the VM for ever.
+async fn hung_up(r: &BufReader<OwnedReadHalf>) {
+    let s: &UnixStream = r.get_ref().as_ref();
+    loop {
+        let mut p = libc::pollfd {
+            fd: s.as_raw_fd(),
+            events: libc::POLLRDHUP,
+            revents: 0,
+        };
+        // SAFETY: `p` is one valid pollfd, and `s` keeps its descriptor open.
+        if unsafe { libc::poll(&mut p, 1, 0) } != 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 fn ended(id: u64) -> RpcError {
@@ -450,17 +524,17 @@ async fn run(
         std::future::pending::<R<()>>().await
     };
     let mut gone = c.gone.clone();
-    let left = async { gone.wait_for(|g| *g).await.is_ok() };
+    let closed = async { gone.wait_for(|g| *g).await.is_ok() };
     let result = tokio::select! {
         r = output => r,
         // The command may have ended; its output says so.
         Err(e) = feed => Err(e),
-        _ = left => {
+        _ = closed => {
             if !keep_running {
                 let signal = libc::SIGKILL;
                 let _ = live.guest.request(HostReq::ExecSignal { exec_id, signal }).await;
             }
-            Err(err(ErrorCode::InvalidState, "the program is gone"))
+            Err(left())
         }
     };
     c.running.lock().unwrap().remove(&id);
@@ -497,7 +571,7 @@ async fn listens(live: &Live, port: u16, wait_ms: u64) -> R<()> {
 }
 
 /// `sh -c SCRIPT sh PATH` as the VM's user, its input open.
-async fn on_file(live: &Live, script: &str, path: &str) -> R<UnixStream> {
+async fn on_file(live: &Live, script: &str, path: &str) -> R<OnFile> {
     let path = crate::files::guest_path(&live.dir, path)?;
     let req = ExecReq {
         argv: &["/bin/sh", "-c", script, "sh", &path],
@@ -506,7 +580,23 @@ async fn on_file(live: &Live, script: &str, path: &str) -> R<UnixStream> {
         user: live.user.as_deref(),
         stdin: None,
     };
-    live.guest.exec_stream_open(req).await.map_err(guest_err)
+    let (s, exec_id) = live.guest.exec_stream_open(req).await.map_err(guest_err)?;
+    Ok(OnFile { s, exec_id })
+}
+
+struct OnFile {
+    s: UnixStream,
+    exec_id: u64,
+}
+
+impl OnFile {
+    async fn kill(&self, live: &Live) {
+        let (exec_id, signal) = (self.exec_id, libc::SIGKILL);
+        let _ = live
+            .guest
+            .request(HostReq::ExecSignal { exec_id, signal })
+            .await;
+    }
 }
 
 fn outcome(status: Option<ExitStatus>, stderr: &[u8]) -> R<Value> {
@@ -539,9 +629,38 @@ async fn write(
     let opened = async {
         let live = c.live(vm).await?;
         let busy = c.d.activity(&live.id).begin();
-        Ok((on_file(&live, SCRIPT, path).await?, busy))
+        Ok((on_file(&live, SCRIPT, path).await?, live, busy))
     };
     let mut file = opened.await;
+    let done = fill(&mut file, r).await;
+    match file {
+        Err(e) => done.map(|()| Err(e)),
+        Ok((f, live, _busy)) if done.is_err() => {
+            f.kill(&live).await;
+            done.map(|()| Err(left()))
+        }
+        Ok((mut f, live, _busy)) => {
+            let end = async {
+                send(&mut f.s, &ExecIn::CloseStdin).await?;
+                finished(&mut f.s, None).await
+            };
+            let result = tokio::select! {
+                r = end => Some(r),
+                _ = hung_up(r) => None,
+            };
+            if result.is_none() {
+                f.kill(&live).await;
+            }
+            Ok(result.unwrap_or_else(|| Err(left())))
+        }
+    }
+}
+
+/// Passes the pieces from the client on.
+async fn fill<T>(
+    file: &mut R<(OnFile, Arc<Live>, T)>,
+    r: &mut BufReader<OwnedReadHalf>,
+) -> std::io::Result<()> {
     let mut buf = vec![];
     loop {
         let mut head = [0u8; 4];
@@ -550,63 +669,62 @@ async fn write(
             return Err(std::io::Error::other("a piece of a file is too long"));
         };
         if len == 0 {
-            break;
+            return Ok(());
         }
         buf.resize(len, 0);
         r.read_exact(&mut buf).await?;
-        let Ok((s, _)) = &mut file else { continue };
+        let Ok((f, ..)) = file else { continue };
         for part in buf.chunks(MAX_CHUNK) {
-            if let Err(e) = send(s, &ExecIn::Stdin(part.to_vec())).await {
-                file = Err(e);
+            let part = ExecIn::Stdin(part.to_vec());
+            let sent = tokio::select! {
+                s = send(&mut f.s, &part) => s,
+                _ = hung_up(r) => return Err(std::io::ErrorKind::BrokenPipe.into()),
+            };
+            if let Err(e) = sent {
+                *file = Err(e);
                 break;
             }
         }
     }
-    let (mut s, _busy) = match file {
-        Ok(f) => f,
-        Err(e) => return Ok(Err(e)),
-    };
-    Ok(async {
-        send(&mut s, &ExecIn::CloseStdin).await?;
-        let mut stderr = vec![];
-        while let Some(m) = crate::guest::read_exec_out(&mut s)
-            .await
-            .map_err(guest_err)?
-        {
-            match m {
-                ExecOut::Stderr(b) if stderr.len() < 8192 => stderr.extend(b),
-                ExecOut::Exited(st) => return outcome(Some(st), &stderr),
-                _ => {}
-            }
-        }
-        outcome(None, &stderr)
-    }
-    .await)
 }
 
-async fn read(c: &Conn, vm: &str, path: &str) -> R<Value> {
+/// Until the command has ended. What it prints goes to `out`.
+async fn finished(s: &mut UnixStream, out: Option<&Conn>) -> R<Value> {
+    let mut stderr = vec![];
+    while let Some(m) = crate::guest::read_exec_out(s).await.map_err(guest_err)? {
+        match m {
+            ExecOut::Stdout(b) if !b.is_empty() => {
+                if let Some(c) = out
+                    && !c.say(api::piece(&b)).await
+                {
+                    return Err(left());
+                }
+            }
+            ExecOut::Stderr(b) if stderr.len() < 8192 => stderr.extend(b),
+            ExecOut::Exited(st) => return outcome(Some(st), &stderr),
+            _ => {}
+        }
+    }
+    outcome(None, &stderr)
+}
+
+async fn read(c: &Conn, vm: &str, path: &str, r: &BufReader<OwnedReadHalf>) -> R<Value> {
     let result = async {
         let live = c.live(vm).await?;
         let _busy = c.d.activity(&live.id).begin();
-        let mut s = on_file(&live, "exec cat -- \"$1\"", path).await?;
-        send(&mut s, &ExecIn::CloseStdin).await?;
-        let mut stderr = vec![];
-        while let Some(m) = crate::guest::read_exec_out(&mut s)
-            .await
-            .map_err(guest_err)?
-        {
-            match m {
-                ExecOut::Stdout(b) if !b.is_empty() => {
-                    if !c.say(api::piece(&b)).await {
-                        return Err(err(ErrorCode::InvalidState, "the program is gone"));
-                    }
-                }
-                ExecOut::Stderr(b) if stderr.len() < 8192 => stderr.extend(b),
-                ExecOut::Exited(st) => return outcome(Some(st), &stderr),
-                _ => {}
-            }
+        let mut f = on_file(&live, "exec cat -- \"$1\"", path).await?;
+        let contents = async {
+            send(&mut f.s, &ExecIn::CloseStdin).await?;
+            finished(&mut f.s, Some(c)).await
+        };
+        let result = tokio::select! {
+            r = contents => Some(r),
+            _ = hung_up(r) => None,
+        };
+        if result.is_none() {
+            f.kill(&live).await;
         }
-        outcome(None, &stderr)
+        result.unwrap_or_else(|| Err(left()))
     }
     .await;
     c.say(api::piece(&[])).await;

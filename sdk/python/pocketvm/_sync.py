@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import collections
 import os
 import socket
 import threading
@@ -85,6 +86,55 @@ def _call(op: str, **fields: Any) -> Any:
         c.close()
 
 
+class _Callbacks:
+    """Calls the caller's functions in a thread of their own, so that these can use the process."""
+
+    # Beyond that the command waits, unless a callback itself waits for an answer.
+    MOST = 64
+
+    def __init__(self, output: wire.Output, failed: Callable[[], None]):
+        self._out = output
+        self._failed = failed
+        self._changed = threading.Condition()
+        self._events: "collections.deque[Dict[str, Any]]" = collections.deque()
+        self._asking = False
+        self.error: Optional[BaseException] = None
+        self.result: Optional[Result] = None
+        self.thread = threading.Thread(target=self._run, name="pocketvm-output", daemon=True)
+        self.thread.start()
+
+    def add(self, m: Dict[str, Any]) -> None:
+        with self._changed:
+            self._changed.wait_for(
+                lambda: len(self._events) < self.MOST or self._asking or self.error
+            )
+            self._events.append(m)
+            self._changed.notify_all()
+
+    def asking(self, yes: bool) -> None:
+        with self._changed:
+            self._asking = yes
+            self._changed.notify_all()
+
+    def _run(self) -> None:
+        try:
+            while True:
+                with self._changed:
+                    self._changed.wait_for(lambda: self._events)
+                    m = self._events.popleft()
+                    self._changed.notify_all()
+                if "result" in m:
+                    self.result = self._out.result(m["result"])
+                if "event" not in m:
+                    return
+                self._out.event(m)
+        except BaseException as e:
+            with self._changed:
+                self.error = e
+                self._changed.notify_all()
+            self._failed()
+
+
 class Process:
     """A command that runs in the VM while the program does other things."""
 
@@ -98,6 +148,8 @@ class Process:
         self._changed = threading.Condition()
         self._waiting: Dict[int, Optional[PocketError]] = {}
         self._next = 1
+        # Nothing more is said to the command; the callbacks may still have output to come.
+        self._ended = False
         self._result: Optional[Result] = None
         self._error: Optional[BaseException] = None
         try:
@@ -108,13 +160,15 @@ class Process:
         except BaseException:
             self._conn.close()
             raise
+        self._calls = _Callbacks(output, self._hang_up) if output.tells else None
         self._reader = threading.Thread(target=self._read, name="pocketvm", daemon=True)
         self._reader.start()
 
     def _read(self) -> None:
         result, error = None, None
+        calls = self._calls
         try:
-            while result is None:
+            while True:
                 m = self._conn.message()
                 if m["id"] != 1:
                     e = wire.error(m["error"]) if "error" in m else None
@@ -124,14 +178,26 @@ class Process:
                 elif "error" in m:
                     raise wire.error(m["error"])
                 elif "result" in m:
-                    result = self._out.result(m["result"])
+                    if not calls:
+                        result = self._out.result(m["result"])
+                    break
+                elif calls:
+                    calls.add(m)
                 else:
                     self._out.event(m)
         except BaseException as e:
             error = e
+            m = {}
+        with self._changed:
+            self._ended = True
+            self._changed.notify_all()
         # Closing it here ends the command if it is not over, as after an error in a callback.
         with self._sending:
             self._conn.close()
+        if calls:
+            calls.add(m)
+            calls.thread.join()
+            result, error = calls.result, calls.error or error
         with self._changed:
             self._result, self._error = result, error
             self._changed.notify_all()
@@ -139,21 +205,41 @@ class Process:
     def _over(self) -> bool:
         return self._result is not None or self._error is not None
 
+    def _in_callback(self) -> bool:
+        return self._calls is not None and threading.current_thread() is self._calls.thread
+
     def _ask(self, op: str, **fields: Any) -> None:
+        over = wire.NotFound("the command has ended", "not_found")
         with self._sending:
             with self._changed:
-                if self._over():
-                    raise wire.NotFound("the command has ended", "not_found")
+                if self._ended:
+                    raise over
                 self._next += 1
                 id = self._next
-            self._conn.send(wire.line(id, op, to=1, **fields))
+            line = wire.line(id, op, to=1, **fields)
+            try:
+                self._conn.send(line)
+            except PocketError:
+                raise over from None
+        inside = self._calls if self._in_callback() else None
+        if inside:
+            inside.asking(True)
         with self._changed:
-            self._changed.wait_for(lambda: id in self._waiting or self._over())
-            if id not in self._waiting:
-                raise wire.NotFound("the command has ended", "not_found")
-            e = self._waiting.pop(id)
+            self._changed.wait_for(lambda: id in self._waiting or self._ended)
+            e = self._waiting.pop(id, over)
+        if inside:
+            inside.asking(False)
         if e:
             raise e
+
+    def _hang_up(self) -> None:
+        """The reader notices, and closes the connection."""
+        with self._changed:
+            if not self._ended:
+                try:
+                    self._conn.sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
 
     @property
     def stdout(self) -> str:
@@ -192,6 +278,8 @@ class Process:
 
     def wait(self, timeout: Optional[float] = None) -> Result:
         """Its result. After ``timeout`` seconds a CommandTimeout, and it goes on."""
+        if self._in_callback():
+            raise RuntimeError("wait() in a callback would wait for the callback itself")
         with self._changed:
             if not self._changed.wait_for(self._over, timeout):
                 raise CommandTimeout(self.command, timeout or 0, self.stdout, self.stderr)
@@ -202,12 +290,7 @@ class Process:
 
     def _abandon(self) -> None:
         """Ends the connection, and with it a command that does not stay."""
-        with self._sending:
-            if not self._over():
-                try:
-                    self._conn.sock.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
+        self._hang_up()
         self._reader.join(5)
 
 
@@ -260,6 +343,7 @@ class Sandbox:
             lease.close()
             raise
         self._lease = lease
+        self._id: str = made["id"]
         self.name: str = made["vm"]
         self.dir: str = made["dir"]
         self.user: str = made["user"]
@@ -282,7 +366,7 @@ class Sandbox:
     def _vm(self) -> str:
         if not self._lease:
             raise wire.closed()
-        return self.name
+        return self._id
 
     def run(
         self,
@@ -337,8 +421,12 @@ class Sandbox:
         c = _Conn()
         try:
             c.send(wire.line(1, "write", vm=self._vm(), path=os.fspath(path)))
-            for piece in wire.pieces(data):
-                c.send(piece)
+            try:
+                for piece in wire.pieces(data):
+                    c.send(piece)
+            except PocketError:
+                c.answer(1)  # Says why it was refused, or that pocketd is gone.
+                raise
             c.answer(1)
         finally:
             c.close()
@@ -349,7 +437,8 @@ class Sandbox:
             c.send(wire.line(1, "read", vm=self._vm(), path=os.fspath(path)))
             data = bytearray()
             while True:
-                n = int.from_bytes(c.exactly(4), "big")
+                head = c.exactly(4)
+                n = wire.piece_len(head, c.file.readline() if head[:1] == b"{" else b"")
                 if n == 0:
                     break
                 data += c.exactly(n)
@@ -403,7 +492,7 @@ class Sandbox:
 
     def _remove(self) -> None:
         try:
-            _call("remove", vm=self.name)
+            _call("remove", vm=self._id)
         except wire.NotFound:
             pass  # Its time was up, or someone else deleted it.
 
