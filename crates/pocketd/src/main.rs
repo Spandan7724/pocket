@@ -264,6 +264,7 @@ async fn run(
         d.backend.version()
     );
     templates::drop_unfinished(&d);
+    d.replace_old_chatgpt();
     d.readopt().await;
     images::spawn_auto(&d);
     pool::spawn(&d);

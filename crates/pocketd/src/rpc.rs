@@ -245,6 +245,12 @@ async fn handle(
     lease: &Lease,
     progress: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<Response, RpcError> {
+    if matches!(
+        req,
+        Request::NewPocket(_) | Request::Enter { .. } | Request::Start { .. }
+    ) {
+        d.say_old_chatgpt(progress);
+    }
     if let Some(p) = wakes(&req)
         && !d.wake(p).await?
     {

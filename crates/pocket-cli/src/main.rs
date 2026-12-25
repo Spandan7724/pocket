@@ -387,7 +387,7 @@ enum Cmd {
         /// Secret name (default: the provider).
         #[arg(long)]
         name: Option<String>,
-        /// openai: use the host's Codex login (~/.codex/auth.json).
+        /// openai: let VMs use the login Codex has on this machine. It stays there.
         #[arg(long)]
         from_codex: bool,
         /// github: use `gh auth token`.

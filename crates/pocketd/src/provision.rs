@@ -45,9 +45,6 @@ pub fn guest_env(hooks: &PocketHooks) -> Vec<(String, String)> {
         ),
     ];
     for it in hooks.items.read().unwrap().iter() {
-        if it.chat.is_some() {
-            continue;
-        }
         let value = if it.meta.copy_in {
             it.real.clone()
         } else {
@@ -256,7 +253,6 @@ pub async fn provision(
     meta: &mut Meta,
     hooks: &PocketHooks,
 ) -> R<()> {
-    let user = meta.user.clone();
     let ca = d.ca()?;
     sh(
         guest,
@@ -266,21 +262,12 @@ pub async fn provision(
         "install the pocket CA",
     )
     .await?;
-    let (github, chat) = {
-        let items = hooks.items.read().unwrap();
-        (
-            items
-                .iter()
-                .any(|i| i.info.provider == "github" && !i.info.env.is_empty()),
-            items
-                .iter()
-                .find(|i| i.chat.is_some())
-                .map(|i| match i.meta.copy_in {
-                    true => i.real.clone(),
-                    false => i.chat.as_ref().unwrap().guest_auth_json(&i.meta),
-                }),
-        )
-    };
+    let github = hooks
+        .items
+        .read()
+        .unwrap()
+        .iter()
+        .any(|i| i.info.provider == "github" && !i.info.env.is_empty());
     let (name, email) = crate::config::git_identity();
     sh_args(
         guest,
@@ -295,18 +282,7 @@ pub async fn provision(
         old_identity(guest, rec, meta).await?;
         meta.repo_identity = true;
     }
-    crate::logins::deliver(d, guest, &rec.info.name, meta, hooks).await?;
-    if let Some(auth) = chat {
-        write_home_file(
-            guest,
-            user.as_deref(),
-            ".codex/auth.json",
-            auth.as_bytes(),
-            false,
-        )
-        .await?;
-    }
-    Ok(())
+    crate::logins::deliver(d, guest, &rec.info.name, meta, hooks).await
 }
 
 /// The user's own agent and shell settings, once. Not part of a boot: a project's template is

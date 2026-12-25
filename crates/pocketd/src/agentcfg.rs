@@ -187,14 +187,7 @@ fn replacements(d: &Daemon, hooks: &PocketHooks) -> Vec<(String, String)> {
     let mut v: Vec<(String, String)> = vec![];
     let items = hooks.items.read().unwrap();
     for it in items.iter().filter(|i| !i.meta.copy_in) {
-        match &it.chat {
-            Some(c) => {
-                v.push((c.refresh_token.clone(), it.meta.placeholder.clone()));
-                v.push((c.access_token.clone(), REDACTED.into()));
-                v.push((c.id_token.clone(), REDACTED.into()));
-            }
-            None => v.push((it.real.clone(), it.meta.placeholder.clone())),
-        }
+        v.push((it.real.clone(), it.meta.placeholder.clone()));
     }
     if let Ok(all) = d.db(|s| s.secrets()) {
         for r in all {
@@ -1007,7 +1000,7 @@ pub async fn pull(
         let items = live.hooks.items.read().unwrap();
         let mut v: Vec<(String, String)> = items
             .iter()
-            .filter(|i| !i.meta.copy_in && i.chat.is_none())
+            .filter(|i| !i.meta.copy_in)
             .map(|i| (i.meta.placeholder.clone(), i.real.clone()))
             .collect();
         for g in live

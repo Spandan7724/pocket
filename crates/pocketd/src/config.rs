@@ -243,6 +243,34 @@ fn settings_from(doc: &toml_edit::DocumentMut, other: Settings) -> Result<Settin
 pub fn save(s: &Settings) -> Result<(), String> {
     let mut doc = read()?.unwrap_or_default();
     write_settings(&mut doc, s);
+    write(&doc)
+}
+
+/// Adds an agent to `[logins] agents`.
+pub fn allow_login(a: crate::logins::Agent) -> Result<(), String> {
+    let mut doc = read()?.unwrap_or_default();
+    match add_login(&mut doc, a.name()) {
+        true => write(&doc),
+        false => Ok(()),
+    }
+}
+
+/// `false`: it is there already.
+fn add_login(doc: &mut toml_edit::DocumentMut, name: &str) -> bool {
+    let mut all = strings(doc, "logins", "agents");
+    if all.iter().any(|a| a == name) {
+        return false;
+    }
+    all.push(name.into());
+    let t = doc.entry("logins").or_insert_with(toml_edit::table);
+    if !t.is_table_like() {
+        *t = toml_edit::table();
+    }
+    t["agents"] = toml_edit::value(all.iter().collect::<toml_edit::Array>());
+    true
+}
+
+fn write(doc: &toml_edit::DocumentMut) -> Result<(), String> {
     let path = path();
     // A link into a folder of dotfiles stays a link.
     let path = path.canonicalize().unwrap_or(path);
@@ -469,6 +497,21 @@ mod tests {
         assert!(tools_from(&doc("")).is_empty());
         assert!(!tools_from(&doc("[tools]\ndocker = true\n")).is_empty());
         assert!(tools_from(&doc("tools = 3")).is_empty());
+    }
+
+    #[test]
+    fn a_login_is_added_to_those_there_are() {
+        let mut doc: toml_edit::DocumentMut =
+            "# mine\n[logins]\nagents = [\"mu\"]\n".parse().unwrap();
+        assert!(add_login(&mut doc, "codex") && !add_login(&mut doc, "codex"));
+        assert_eq!(
+            doc.to_string(),
+            "# mine\n[logins]\nagents = [\"mu\", \"codex\"]\n"
+        );
+        let mut doc = toml_edit::DocumentMut::new();
+        assert!(add_login(&mut doc, "codex"));
+        assert!(!set_up(&doc), "`setup` still asks");
+        assert_eq!(strings(&doc, "logins", "agents"), ["codex"]);
     }
 
     #[test]

@@ -3,16 +3,16 @@
 //! guardrails. The guest never sees a real value unless the user opted in to copying it.
 
 use std::sync::{Arc, RwLock, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use pocket_net::mitm::{Action, Answer, AnswerFut, HookFut, LocalResponse, MitmHooks, ReqHead};
 use pocket_net::policy::normalize_host;
-use pocket_proto::rpc::{ErrorCode, SecretInfo};
+use pocket_proto::rpc::SecretInfo;
 use serde::{Deserialize, Serialize};
 
-use crate::daemon::{Daemon, R, err, random_bytes};
+use crate::daemon::{Daemon, random_bytes};
 use crate::logins::{self, Failed, Given, Logins, Secret};
 
 /// Codex's OAuth client id and token endpoint (codex-rs `login/src/auth/manager.rs`).
@@ -32,28 +32,12 @@ pub struct InjectedSecret {
     pub placeholder: String,
     #[serde(default)]
     pub copy_in: bool,
-    /// ChatGPT logins: placeholder access and id tokens currently held by the guest.
+    /// Only in VMs made earlier, which got a ChatGPT login from pocket's own store: placeholder
+    /// access and id tokens (`Meta::use_agents_login`).
     #[serde(default)]
     pub access_placeholder: Option<String>,
     #[serde(default)]
     pub id_placeholder: Option<String>,
-}
-
-/// A Codex `auth.json` from a ChatGPT login.
-#[derive(Debug, Clone)]
-pub struct ChatGpt {
-    pub raw: serde_json::Value,
-    pub id_token: String,
-    pub access_token: String,
-    pub refresh_token: String,
-    pub account_id: Option<String>,
-}
-
-fn now_s() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 /// RFC 3339 UTC timestamp (Codex's `last_refresh`).
@@ -100,61 +84,6 @@ pub fn placeholder_jwt(real: &str) -> String {
     format!("{h}.{p}.{sig}")
 }
 
-impl ChatGpt {
-    pub fn parse(json: &str) -> R<ChatGpt> {
-        let bad = |why: &str| {
-            err(
-                ErrorCode::BadRequest,
-                format!("not a Codex ChatGPT login: {why}"),
-            )
-            .hint("run `codex login` on the host first, then `pocket login openai --from-codex`")
-        };
-        let raw: serde_json::Value = serde_json::from_str(json).map_err(|_| bad("invalid JSON"))?;
-        let t = raw.get("tokens").ok_or_else(|| bad("no tokens"))?;
-        let s = |k: &str| {
-            t.get(k)
-                .and_then(|v| v.as_str())
-                .filter(|v| !v.is_empty() && !v.contains(char::is_whitespace))
-                .map(String::from)
-                .ok_or_else(|| bad(&format!("no {k}")))
-        };
-        Ok(ChatGpt {
-            id_token: s("id_token")?,
-            access_token: s("access_token")?,
-            refresh_token: s("refresh_token")?,
-            account_id: t
-                .get("account_id")
-                .and_then(|v| v.as_str())
-                .map(String::from),
-            raw,
-        })
-    }
-
-    pub fn to_json(&self) -> String {
-        let mut raw = self.raw.clone();
-        raw["tokens"]["id_token"] = self.id_token.clone().into();
-        raw["tokens"]["access_token"] = self.access_token.clone().into();
-        raw["tokens"]["refresh_token"] = self.refresh_token.clone().into();
-        raw["last_refresh"] = rfc3339(now_s()).into();
-        serde_json::to_string_pretty(&raw).unwrap()
-    }
-
-    /// The guest's `auth.json`: placeholders for every token, the real account id.
-    pub fn guest_auth_json(&self, s: &InjectedSecret) -> String {
-        serde_json::to_string_pretty(&serde_json::json!({
-            "OPENAI_API_KEY": null,
-            "tokens": {
-                "id_token": s.id_placeholder,
-                "access_token": s.access_placeholder,
-                "refresh_token": s.placeholder,
-                "account_id": self.account_id,
-            },
-            "last_refresh": rfc3339(now_s()),
-        }))
-        .unwrap()
-    }
-}
-
 /// Upstream access for host-side requests (same resolver/connector as the pocket proxy).
 pub struct Net {
     pub resolver: Arc<dyn pocket_net::proxy::Resolver>,
@@ -166,9 +95,6 @@ pub struct Item {
     pub info: SecretInfo,
     pub real: String,
     pub meta: InjectedSecret,
-    pub chat: Option<ChatGpt>,
-    /// Access-token placeholders the guest may still hold from before a refresh.
-    pub old_access: Vec<String>,
 }
 
 pub fn host_matches(pattern: &str, host: &str) -> bool {
@@ -188,7 +114,6 @@ pub struct PocketHooks {
     /// The agents' own logins, given to this VM as stand-ins.
     pub logins: RwLock<Vec<Given>>,
     pub source: Arc<Logins>,
-    pub net: Arc<Net>,
     /// Renews the logins of the host.
     pub tokens: Arc<dyn logins::TokenService>,
     pub daemon: Weak<Daemon>,
@@ -206,14 +131,12 @@ impl PocketHooks {
         net: Net,
         daemon: Weak<Daemon>,
     ) -> PocketHooks {
-        let net = Arc::new(net);
         PocketHooks {
             pocket_id,
             items: RwLock::new(items),
             logins: RwLock::new(logins),
             source,
-            tokens: net.clone(),
-            net,
+            tokens: Arc::new(net),
             daemon,
             guard: RwLock::new(None),
             refresh: tokio::sync::Mutex::new(()),
@@ -254,19 +177,7 @@ impl PocketHooks {
         let text = form_decoded(&String::from_utf8_lossy(body));
         let path = req.path.split('?').next().unwrap_or("");
         let given = self.logins.read().unwrap().clone();
-        let given = given.into_iter().find(|g| !g.copied && g.is_in(&text));
-        let item = self.items.read().unwrap().iter().position(|i| {
-            let m = &i.meta;
-            let tokens = m.access_placeholder.iter().chain(&i.old_access);
-            i.chat.is_some()
-                && !m.copy_in
-                && tokens
-                    .chain([&m.placeholder])
-                    .any(|t| text.contains(t.as_str()))
-        });
-        if given.is_none() && item.is_none() {
-            return None;
-        }
+        let given = given.into_iter().find(|g| !g.copied && g.is_in(&text))?;
         if path.ends_with("/revoke") {
             return Some(answer(
                 200,
@@ -274,11 +185,7 @@ impl PocketHooks {
                 "logout inside the VM; the host stays logged in",
             ));
         }
-        Some(match (given, item) {
-            (Some(g), _) => self.renew_given(g).await,
-            (None, Some(i)) => self.chatgpt_refresh(i).await,
-            (None, None) => return None,
-        })
+        Some(self.renew_given(given).await)
     }
 
     /// Fresh stand-ins for a login of the host, renewed there first when that is needed.
@@ -424,127 +331,6 @@ impl PocketHooks {
             injected |= hit;
         }
         injected
-    }
-
-    /// Answers the guest's refresh request with fresh placeholders, refreshing the real
-    /// tokens on the host first when they are close to expiry.
-    async fn chatgpt_refresh(&self, idx: usize) -> LocalResponse {
-        let _g = self.refresh.lock().await;
-        let (chat, name) = {
-            let items = self.items.read().unwrap();
-            (
-                items[idx].chat.clone().unwrap(),
-                items[idx].info.name.clone(),
-            )
-        };
-        let mut chat = chat;
-        let fresh = jwt_exp(&chat.access_token).is_some_and(|e| e > now_s() + REFRESH_WINDOW_S);
-        if !fresh {
-            match self.refresh_upstream(&chat).await {
-                Ok(new) => {
-                    if let Some(d) = self.daemon.upgrade() {
-                        d.chatgpt_refreshed(&name, &chat, &new);
-                    }
-                    chat = new;
-                }
-                Err(e) => {
-                    tracing::warn!("{name}: host-side token refresh failed: {e}");
-                    return LocalResponse {
-                        status: 401,
-                        content_type: "application/json".into(),
-                        extra_headers: vec![],
-                        body: serde_json::to_vec(&serde_json::json!({
-                            "error": "refresh_failed",
-                            "error_description": "pocket could not refresh the ChatGPT login on the host; run `codex login` on the host and `pocket login openai --from-codex`",
-                        }))
-                        .unwrap(),
-                        reason: format!("host-side refresh failed: {e}"),
-                        denied: true,
-                    };
-                }
-            }
-        }
-        let (body, meta) = {
-            let mut items = self.items.write().unwrap();
-            let it = &mut items[idx];
-            if let Some(old) = it.meta.access_placeholder.take() {
-                it.old_access.push(old);
-                if it.old_access.len() > 4 {
-                    it.old_access.remove(0);
-                }
-            }
-            it.meta.access_placeholder = Some(placeholder_jwt(&chat.access_token));
-            it.meta.id_placeholder = Some(placeholder_jwt(&chat.id_token));
-            it.chat = Some(chat);
-            (
-                serde_json::json!({
-                    "id_token": it.meta.id_placeholder,
-                    "access_token": it.meta.access_placeholder,
-                    "refresh_token": it.meta.placeholder,
-                    "token_type": "Bearer",
-                }),
-                it.meta.clone(),
-            )
-        };
-        if let Some(d) = self.daemon.upgrade() {
-            d.update_injected(&self.pocket_id, &meta);
-        }
-        LocalResponse {
-            status: 200,
-            content_type: "application/json".into(),
-            extra_headers: vec![("Cache-Control".into(), "no-store".into())],
-            body: serde_json::to_vec(&body).unwrap(),
-            reason: "token refresh answered by pocket (host-side)".into(),
-            denied: false,
-        }
-    }
-
-    async fn refresh_upstream(&self, chat: &ChatGpt) -> std::io::Result<ChatGpt> {
-        let body = serde_json::to_vec(&serde_json::json!({
-            "client_id": CODEX_CLIENT_ID,
-            "grant_type": "refresh_token",
-            "refresh_token": chat.refresh_token,
-            "scope": "openid profile email",
-        }))
-        .unwrap();
-        let r = pocket_net::client::request(
-            &*self.net.resolver,
-            &*self.net.connector,
-            self.net.tls.clone(),
-            CODEX_TOKEN_HOST,
-            "POST",
-            CODEX_TOKEN_PATH,
-            &[
-                ("Content-Type", "application/json"),
-                ("Accept", "application/json"),
-            ],
-            &body,
-        )
-        .await?;
-        if r.status != 200 {
-            return Err(std::io::Error::other(format!(
-                "token endpoint answered {}",
-                r.status
-            )));
-        }
-        let v: serde_json::Value =
-            serde_json::from_slice(&r.body).map_err(std::io::Error::other)?;
-        let mut new = chat.clone();
-        let take = |k: &str| {
-            v.get(k)
-                .and_then(|x| x.as_str())
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-        };
-        new.access_token = take("access_token")
-            .ok_or_else(|| std::io::Error::other("no access_token in reply"))?;
-        if let Some(t) = take("id_token") {
-            new.id_token = t;
-        }
-        if let Some(t) = take("refresh_token") {
-            new.refresh_token = t;
-        }
-        Ok(new)
     }
 }
 
@@ -807,25 +593,9 @@ impl MitmHooks for PocketHooks {
                 if it.meta.copy_in || !it.info.hosts.iter().any(|h| host_matches(h, host)) {
                     continue;
                 }
-                let mut pairs: Vec<(&str, &str)> = vec![];
-                match &it.chat {
-                    Some(c) => {
-                        for ph in it
-                            .meta
-                            .access_placeholder
-                            .iter()
-                            .chain(it.old_access.iter())
-                        {
-                            pairs.push((ph, &c.access_token));
-                        }
-                    }
-                    None => pairs.push((&it.meta.placeholder, &it.real)),
-                }
-                let mut hit = false;
                 let own = it.info.header.as_deref().and_then(|t| t.split_once(':'));
-                for (ph, real) in &pairs {
-                    hit |= swap(req, own.map(|(n, _)| n.trim()), ph, real, &mut hide);
-                }
+                let own = own.map(|(n, _)| n.trim());
+                let mut hit = swap(req, own, &it.meta.placeholder, &it.real, &mut hide);
                 if !hit
                     && let Some(tpl) = &it.info.header
                     && let Some((name, fmt)) = tpl.split_once(':')

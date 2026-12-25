@@ -271,7 +271,6 @@ pub fn valid_env(n: &str) -> bool {
 
 pub const ANTHROPIC_HOSTS: &[&str] = &["api.anthropic.com"];
 pub const OPENAI_HOSTS: &[&str] = &["api.openai.com"];
-pub const CHATGPT_HOSTS: &[&str] = &["chatgpt.com", "auth.openai.com", "api.openai.com"];
 pub const GITHUB_HOSTS: &[&str] = &[
     "github.com",
     "api.github.com",
@@ -306,7 +305,6 @@ pub fn defaults(provider: &str, kind: &str) -> (Vec<String>, Vec<String>) {
     match (provider, kind) {
         ("anthropic", "oauth_token") => (s(ANTHROPIC_HOSTS), s(&["CLAUDE_CODE_OAUTH_TOKEN"])),
         ("anthropic", _) => (s(ANTHROPIC_HOSTS), s(&["ANTHROPIC_API_KEY"])),
-        ("openai", "chatgpt") => (s(CHATGPT_HOSTS), vec![]),
         ("openai", _) => (s(OPENAI_HOSTS), s(&["OPENAI_API_KEY"])),
         ("github", _) => (s(GITHUB_HOSTS), s(&["GH_TOKEN", "GITHUB_TOKEN"])),
         _ => (vec![], vec![]),
@@ -334,6 +332,12 @@ pub fn info_from_record(r: &pocket_store::SecretRecord) -> SecretInfo {
         storage: r.storage.clone(),
         created_at: b.created_at,
     }
+}
+
+/// A ChatGPT login from before the agents' own files were read. Its renewal token may have been
+/// used since, so nothing sends it anywhere.
+pub fn is_old_chatgpt(r: &pocket_store::SecretRecord) -> bool {
+    info_from_record(r).kind == "chatgpt"
 }
 
 pub fn record_from_info(i: &SecretInfo) -> pocket_store::SecretRecord {
@@ -422,9 +426,7 @@ pub fn new_info(req: &SecretAdd, storage: &str) -> R<SecretInfo> {
             "token".to_string()
         }
     });
-    if kind == "chatgpt" {
-        crate::inject::ChatGpt::parse(value)?;
-    } else if value.contains(char::is_whitespace) {
+    if value.contains(char::is_whitespace) {
         return Err(err(
             ErrorCode::BadRequest,
             "the secret value contains whitespace",
@@ -571,9 +573,6 @@ impl crate::daemon::Daemon {
                         it.info = info.clone();
                         if let Some(v) = value {
                             it.real = v.to_string();
-                            if info.kind == "chatgpt" {
-                                it.chat = crate::inject::ChatGpt::parse(v).ok();
-                            }
                         }
                     }
                 }
@@ -582,6 +581,16 @@ impl crate::daemon::Daemon {
     }
 
     pub fn secret_add(&self, a: SecretAdd) -> R<SecretInfo> {
+        if a.kind.as_deref() == Some("chatgpt") {
+            return self.use_codex_login();
+        }
+        if guess(&a.value).1 == "chatgpt" {
+            return Err(err(
+                ErrorCode::BadRequest,
+                "pocket does not store ChatGPT logins",
+            )
+            .hint("`pocket login openai --from-codex` lets VMs use the one Codex has"));
+        }
         let mut info = new_info(&a, self.vault.backend.label())?;
         if let Ok(old) = self.secret_info(&a.name)
             && a.hosts.is_empty()
@@ -604,6 +613,82 @@ impl crate::daemon::Daemon {
             info.storage
         );
         Ok(info)
+    }
+
+    /// `pocket login openai --from-codex`: VMs may use the login Codex has on this machine, as with
+    /// `pocket config`. Nothing of it is stored.
+    fn use_codex_login(&self) -> R<SecretInfo> {
+        let codex = crate::logins::Agent::Codex;
+        let found = self.logins.of(codex);
+        let Some(l) = found.logins.first() else {
+            let why = found.refused.first().map(|r| format!(": {}", r.why));
+            return Err(err(
+                ErrorCode::NotFound,
+                format!(
+                    "Codex has no login on this machine that VMs can use{}",
+                    why.unwrap_or_default()
+                ),
+            )
+            .hint("run `codex login` first"));
+        };
+        crate::setup::allow_login(codex)?;
+        self.drop_old_chatgpt()?;
+        Ok(SecretInfo {
+            name: codex.name().into(),
+            provider: "openai".into(),
+            kind: match l.secret {
+                crate::logins::Secret::Key(_) => "api_key",
+                crate::logins::Secret::Account(_) => "chatgpt",
+            }
+            .into(),
+            hosts: l.hosts.clone(),
+            env: vec![],
+            header: None,
+            storage: "codex".into(),
+            created_at: now_ms(),
+        })
+    }
+
+    fn old_chatgpt(&self) -> Vec<String> {
+        let all = self.db(|s| s.secrets()).unwrap_or_default();
+        let old = all.into_iter().filter(is_old_chatgpt);
+        old.map(|r| r.name).collect()
+    }
+
+    fn drop_old_chatgpt(&self) -> R<()> {
+        self.old_chatgpt()
+            .iter()
+            .try_for_each(|n| self.secret_remove(n))
+    }
+
+    /// Before any VM is taken over: those with a stored ChatGPT login go on with Codex's.
+    pub fn replace_old_chatgpt(&self) {
+        let codex = crate::logins::Agent::Codex;
+        if self.old_chatgpt().is_empty() || self.logins.of(codex).logins.is_empty() {
+            return;
+        }
+        if let Err(e) = crate::setup::allow_login(codex) {
+            tracing::warn!("Codex's login in place of the stored one: {}", e.message);
+        }
+    }
+
+    /// The same for a command of the user, who is told; then the stored one is gone.
+    pub fn say_old_chatgpt(&self, progress: &(dyn Fn(&str) + Send + Sync)) {
+        let names = self.old_chatgpt().join(", ");
+        if names.is_empty() {
+            return;
+        }
+        match self.use_codex_login() {
+            Ok(_) => progress(&format!(
+                "note: the ChatGPT login that pocket stored ({names}) is removed: VMs now use the one \
+                 Codex has on this machine, and it stays here. `pocket config` can switch it off"
+            )),
+            Err(e) => progress(&format!(
+                "note: the ChatGPT login that pocket stored ({names}) is not used any more, and {}. Run \
+                 `codex login`, or `pocket secrets rm` to forget it",
+                e.message
+            )),
+        }
     }
 
     pub fn secret_remove(&self, name: &str) -> R<()> {

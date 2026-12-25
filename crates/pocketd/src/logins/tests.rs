@@ -766,6 +766,101 @@ async fn renewal(hooks: &PocketHooks, g: &Given) -> (u16, Value) {
     (r.status, serde_json::from_slice(&r.body).unwrap())
 }
 
+/// What an older pocket wrote down about a VM with a ChatGPT login from its own store.
+fn made_earlier(n: u32, more: &[Given]) -> crate::daemon::Meta {
+    let meta = json!({"secrets": [
+        {"name": "gh", "placeholder": "ghp_x"},
+        {"name": "openai", "placeholder": format!("rt_stored_{n}"),
+         "access_placeholder": jwt(&format!("stored{n}"), 5), "id_placeholder": "i.d.s"}],
+        "logins": more})
+    .to_string();
+    crate::daemon::Daemon::meta(&pocket_store::PocketRecord {
+        meta_json: meta,
+        ..record()
+    })
+}
+
+fn record() -> pocket_store::PocketRecord {
+    let info = json!({"id": "x", "name": "x", "kind": "named", "state": "Stopped", "preset": "base",
+        "image_digest": "", "repo_path": null, "dir": "/work", "base_ref": null, "branch": null,
+        "vcpus": 1, "memory_mib": 512, "disk_bytes": 0, "disk_used_bytes": 0, "net_profile": "open",
+        "created_at": 0, "last_active_at": 0, "started_from": null, "template": null,
+        "net_mode": null});
+    pocket_store::PocketRecord {
+        info: serde_json::from_value(info).unwrap(),
+        vsock_cid: 3,
+        vm_json: None,
+        meta_json: String::new(),
+    }
+}
+
+/// Two VMs from before share Codex's login now: one renewal, and what one got the other uses.
+#[tokio::test(flavor = "multi_thread")]
+async fn vms_with_a_stored_login_go_on_with_the_one_of_codex() {
+    let h = Home::new("stored");
+    let l = Arc::new(Logins::at(&h.0));
+    h.put(
+        ".codex/auth.json",
+        &codex_file(&jwt("old", 5), "rt_original"),
+    );
+    let svc = Service::new("rt_original");
+    let vm = |n: u32| {
+        let m = made_earlier(n, &[]);
+        assert_eq!(m.secrets.len(), 1, "the other secret stays");
+        let mut hooks = hooks(m.logins.clone(), l.clone());
+        hooks.tokens = svc.clone();
+        (hooks, m.logins[0].clone())
+    };
+    let ((a, ga), (b, gb)) = (vm(1), vm(2));
+    let (ra, rb) = tokio::join!(renewal(&a, &ga), renewal(&b, &gb));
+    assert_eq!((ra.0, rb.0), (200, 200), "{ra:?} {rb:?}");
+    assert_eq!(ra.1["refresh_token"], "rt_stored_1");
+    assert_eq!(svc.n.load(Ordering::SeqCst), 1);
+    assert_eq!(svc.reused.load(Ordering::SeqCst), 0);
+    let now = account(&l, Agent::Codex, "openai");
+    assert_eq!(now.refresh, "rt_renewed_1");
+    assert_eq!(
+        h.json(".codex/auth.json")["tokens"]["refresh_token"],
+        "rt_renewed_1"
+    );
+    for (vm, g) in [(&a, &ga), (&b, &gb)] {
+        assert_eq!(sent(vm, g).await, format!("Bearer {}", now.access));
+    }
+
+    // Nobody is logged out by an outage.
+    h.put(
+        ".codex/auth.json",
+        &codex_file(&jwt("late", -60), "rt_second"),
+    );
+    let mut c = hooks(made_earlier(3, &[]).logins, l.clone());
+    c.tokens = Script::new(vec![Err(super::renew::refusal(503, b""))], || {});
+    let g = c.logins.read().unwrap()[0].clone();
+    let (status, v) = renewal(&c, &g).await;
+    assert_eq!(
+        (status, &v["error"]),
+        (503, &json!("temporarily_unavailable"))
+    );
+
+    // A VM that had both keeps one, which answers to all its stand-ins.
+    let own = deliver::new_ones(Agent::Codex, &l.of(Agent::Codex), true, &[], &[])[0]
+        .0
+        .clone();
+    let m = made_earlier(4, std::slice::from_ref(&own));
+    assert_eq!(m.logins.len(), 1);
+    assert_eq!(m.logins[0].stand_in, own.stand_in);
+    assert!(m.logins[0].is_in("rt_stored_4") && m.logins[0].is_in(&own.access.unwrap().token));
+
+    // Gone from the host: said so, and nothing is sent anywhere.
+    h.put(".codex/auth.json", "{}");
+    let (status, v) = renewal(&a, &ga).await;
+    assert_eq!(status, 401);
+    let why = v["error_description"].as_str().unwrap();
+    assert!(
+        why.contains("gone from the host") && why.contains("log in to Codex"),
+        "{why}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_login_that_does_not_say_when_it_ends_is_used_until_refused() {
     let h = Home::new("no-expiry");
@@ -1426,8 +1521,6 @@ fn a_container_does_not_get_past_the_guard_with_a_copied_token() {
             copy_in,
             ..Default::default()
         },
-        chat: None,
-        old_access: vec![],
     };
     let h = hooks(vec![], Arc::new(Logins::at(&home.0)));
     let guard = crate::guard::PushGuard {
@@ -1479,8 +1572,6 @@ async fn what_was_put_into_a_request_is_looked_for_in_its_answer() {
             placeholder: "own-stand-in-1".into(),
             ..Default::default()
         },
-        chat: None,
-        old_access: vec![],
     }];
     let ask = async |host: &str, name: &str, value: &str| {
         let mut r = ReqHead {

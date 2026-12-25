@@ -247,9 +247,17 @@ pub fn size(mib: u64) -> String {
     }
 }
 
+/// One change of the config file at a time.
+static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Lets VMs use this agent's login, with or without an earlier `setup`.
+pub fn allow_login(a: logins::Agent) -> R<()> {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    config::allow_login(a).map_err(|e| err(ErrorCode::HostSetup, e))
+}
+
 /// Keeps the answers. What concerns the outside of a VM holds at once.
 pub async fn save(d: &Arc<Daemon>, s: Settings) -> R<()> {
-    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     {
         let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         check(d, &s)?;

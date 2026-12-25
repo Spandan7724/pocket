@@ -62,9 +62,8 @@ impl Access {
         let mut n = Access::new(a);
         n.old = self.old.clone();
         n.old.push(self.token.clone());
-        if n.old.len() > KEEP_OLD {
-            n.old.remove(0);
-        }
+        let extra = n.old.len().saturating_sub(KEEP_OLD);
+        n.old.drain(..extra);
         n
     }
 
@@ -100,7 +99,7 @@ impl Given {
         }
     }
 
-    /// The stand-ins of a ChatGPT login stored with `pocket login`, for Codex.
+    /// The stand-ins of a ChatGPT login that an older pocket stored itself, for Codex.
     pub fn of_stored(s: &crate::inject::InjectedSecret) -> Option<Given> {
         let token = s.access_placeholder.clone().filter(|_| !s.copy_in)?;
         Some(Given {
@@ -116,6 +115,18 @@ impl Given {
             }),
             copied: false,
         })
+    }
+
+    pub fn is_same(&self, other: &Given) -> bool {
+        (self.agent, &self.id) == (other.agent, &other.id)
+    }
+
+    /// Takes the other's stand-ins for its own, too.
+    pub fn answer_to(&mut self, other: &Given) {
+        if let (Some(a), Some(b), false) = (&mut self.access, &other.access, self.copied) {
+            let more = b.tokens().chain([&other.stand_in]);
+            a.old.splice(0..0, more.cloned());
+        }
     }
 
     /// Any stand-in of this login in `text`.

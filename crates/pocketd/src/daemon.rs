@@ -324,14 +324,22 @@ impl Meta {
     /// Every stand-in for a login that may be in its files.
     pub fn stand_ins(&self) -> Vec<crate::logins::Given> {
         let own = self.logins.iter().filter(|g| !g.copied);
-        let stored = self
-            .secrets
-            .iter()
-            .filter_map(crate::logins::Given::of_stored);
-        own.chain(&self.template_logins)
-            .cloned()
-            .chain(stored)
-            .collect()
+        own.chain(&self.template_logins).cloned().collect()
+    }
+
+    /// Pocket once kept ChatGPT logins itself. A VM that got one goes on with Codex's own login
+    /// and the stand-ins it has.
+    fn use_agents_login(&mut self) {
+        for s in std::mem::take(&mut self.secrets) {
+            let Some(g) = crate::logins::Given::of_stored(&s) else {
+                self.secrets.push(s);
+                continue;
+            };
+            match self.logins.iter_mut().find(|x| x.is_same(&g)) {
+                Some(x) => x.answer_to(&g),
+                None => self.logins.push(g),
+            }
+        }
     }
 }
 
@@ -426,49 +434,14 @@ impl Daemon {
     }
 
     pub fn meta(rec: &PocketRecord) -> Meta {
-        serde_json::from_str(&rec.meta_json).unwrap_or_default()
+        let mut meta: Meta = serde_json::from_str(&rec.meta_json).unwrap_or_default();
+        meta.use_agents_login();
+        meta
     }
 
     pub fn save_meta(&self, id: &str, meta: &Meta) -> R<()> {
         let mj = serde_json::to_string(meta).unwrap();
         self.db(|s| s.set_meta(id, &mj))
-    }
-
-    /// Persists a refreshed ChatGPT login and keeps the host's own Codex login in step when
-    /// it still holds the tokens pocket imported (refresh tokens rotate).
-    pub fn chatgpt_refreshed(&self, name: &str, old: &inject::ChatGpt, new: &inject::ChatGpt) {
-        if let Err(e) = self.vault.set(name, &new.to_json()) {
-            tracing::warn!("{name}: store refreshed login: {}", e.message);
-        }
-        let host = provision::home().join(".codex/auth.json");
-        if let Ok(text) = std::fs::read_to_string(&host)
-            && let Ok(cur) = inject::ChatGpt::parse(&text)
-            && cur.refresh_token == old.refresh_token
-        {
-            let mut upd = cur;
-            upd.id_token = new.id_token.clone();
-            upd.access_token = new.access_token.clone();
-            upd.refresh_token = new.refresh_token.clone();
-            if let Err(e) = provision::write_private(&host, upd.to_json().as_bytes()) {
-                tracing::warn!("{name}: update {}: {e}", host.display());
-            } else {
-                tracing::info!("{name}: refreshed login written back to {}", host.display());
-            }
-        }
-    }
-
-    pub fn update_injected(&self, pocket_id: &str, s: &InjectedSecret) {
-        let Ok(Some(rec)) = self
-            .db(|st| st.pockets())
-            .map(|v| v.into_iter().find(|r| r.info.id == pocket_id))
-        else {
-            return;
-        };
-        let mut meta = Self::meta(&rec);
-        if let Some(m) = meta.secrets.iter_mut().find(|m| m.name == s.name) {
-            *m = s.clone();
-            let _ = self.save_meta(pocket_id, &meta);
-        }
     }
 
     pub fn update_logins(&self, pocket_id: &str, logins: Vec<crate::logins::Given>) {
@@ -1371,7 +1344,7 @@ impl Daemon {
             guest.init_version,
             guest.boot_ns as f64 / 1e6
         );
-        let mut meta: Meta = serde_json::from_str(&rec.meta_json).unwrap_or_default();
+        let mut meta = Self::meta(rec);
         let machine_id = meta
             .machine_id
             .get_or_insert_with(|| hex(&random_bytes(16)))
@@ -1725,7 +1698,8 @@ impl Daemon {
         let all = self.db(|s| s.secrets())?;
         let names: Vec<String> = match &req.secrets {
             None if req.logins.unwrap_or(req.kind.is_kept()) => {
-                all.iter().map(|r| r.name.clone()).collect()
+                let old = |r: &&pocket_store::SecretRecord| !secrets::is_old_chatgpt(r);
+                all.iter().filter(old).map(|r| r.name.clone()).collect()
             }
             None => vec![],
             Some(v) => v.clone(),
@@ -1740,6 +1714,13 @@ impl Daemon {
                     .hint("`pocket secrets ls` lists secrets; add one with `pocket login` or `pocket secrets add`")
             })?;
             let info = secrets::info_from_record(rec);
+            if secrets::is_old_chatgpt(rec) {
+                return Err(err(
+                    ErrorCode::BadRequest,
+                    format!("{n} is a ChatGPT login of an older pocket, which is not used any more"),
+                )
+                .hint("run `codex login`, then `pocket login openai --from-codex`: VMs then use Codex's own login"));
+            }
             let value = self.vault.get(n)?.ok_or_else(|| {
                 err(
                     ErrorCode::HostSetup,
@@ -1754,14 +1735,7 @@ impl Daemon {
                 copy_in: req.copy_secrets.contains(n),
                 ..Default::default()
             };
-            if info.kind == "chatgpt" {
-                let c = inject::ChatGpt::parse(&value)?;
-                s.placeholder = secrets::placeholder(&c.refresh_token);
-                s.access_placeholder = Some(inject::placeholder_jwt(&c.access_token));
-                s.id_placeholder = Some(inject::placeholder_jwt(&c.id_token));
-            } else {
-                s.placeholder = secrets::placeholder(&value);
-            }
+            s.placeholder = secrets::placeholder(&value);
             if s.copy_in {
                 tracing::warn!("secret {n}: real value copied into the new VM (--copy-secret)");
             }
@@ -1809,6 +1783,9 @@ impl Daemon {
                 );
                 continue;
             };
+            if secrets::is_old_chatgpt(r) {
+                continue;
+            }
             let info = secrets::info_from_record(r);
             let real = match self.vault.get(&m.name) {
                 Ok(Some(v)) => v,
@@ -1822,15 +1799,10 @@ impl Daemon {
                 }
                 Err(e) => return Err(e),
             };
-            let chat = (info.kind == "chatgpt")
-                .then(|| inject::ChatGpt::parse(&real).ok())
-                .flatten();
             items.push(inject::Item {
                 info,
                 real,
                 meta: m.clone(),
-                chat,
-                old_access: vec![],
             });
         }
         let (resolver, connector) = net::upstream();

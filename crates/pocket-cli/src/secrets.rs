@@ -2,7 +2,6 @@
 //! are stored host-side; pockets get placeholders the proxy swaps for the real value.
 
 use std::io::{Read, Write};
-use std::path::PathBuf;
 
 use clap::Subcommand;
 use pocket_proto::rpc::{Request, Response, SecretAdd, SecretInfo};
@@ -151,10 +150,6 @@ fn token(s: String) -> String {
     s.split_whitespace().collect()
 }
 
-fn home() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()))
-}
-
 fn describe(i: &SecretInfo) -> String {
     let env = if i.env.is_empty() {
         String::new()
@@ -183,6 +178,36 @@ fn add(c: &mut Client, a: SecretAdd, j: bool) -> Result<u8> {
     Ok(0)
 }
 
+/// VMs get to use the login Codex has on this machine, as `pocket config` would switch it on.
+fn codex(c: &mut Client, name: Option<String>, j: bool) -> Result<u8> {
+    let a = SecretAdd {
+        name: "codex".into(),
+        provider: Some("openai".into()),
+        kind: Some("chatgpt".into()),
+        value: String::new(),
+        hosts: vec![],
+        env: vec![],
+        header: None,
+    };
+    let Response::Secret(info) = c.request(Request::SecretAdd(a))? else {
+        return Err(CliError::new("internal", 70, "unexpected reply"));
+    };
+    if name.is_some() {
+        eprintln!("note: --name is not used: Codex's login is not stored in pocket");
+    }
+    if j {
+        json(&info);
+        return Ok(0);
+    }
+    println!(
+        "VMs now use the login Codex has on this machine (~/.codex/auth.json). It stays there: a VM \
+         gets a placeholder, and the real one is sent only to {}",
+        info.hosts.join(", ")
+    );
+    println!("the VMs you have get it at their next full start; `pocket config` switches it off");
+    Ok(0)
+}
+
 pub fn login(
     c: &mut Client,
     provider: &str,
@@ -204,25 +229,12 @@ pub fn login(
             (name.unwrap_or_else(|| "claude".into()), "anthropic", v)
         }
         "openai" | "codex" => {
-            let v = if from_codex {
-                let p = home().join(".codex/auth.json");
-                let text = std::fs::read_to_string(&p).map_err(|e| {
-                    CliError::io(&p.display().to_string(), e)
-                        .hint("run `codex login` on the host first")
-                })?;
-                let v: serde_json::Value = serde_json::from_str(&text)
-                    .map_err(|_| CliError::usage(format!("{} is not JSON", p.display())))?;
-                match v.get("OPENAI_API_KEY").and_then(|k| k.as_str()) {
-                    Some(k) if !k.is_empty() && v.get("tokens").is_none_or(|t| t.is_null()) => {
-                        k.to_string()
-                    }
-                    _ => text,
-                }
-            } else {
-                token(read_secret(
-                    "Paste an OpenAI API key (sk-…), or rerun with --from-codex to use your Codex login: ",
-                )?)
-            };
+            if from_codex {
+                return codex(c, name, j);
+            }
+            let v = token(read_secret(
+                "Paste an OpenAI API key (sk-…), or rerun with --from-codex to use your Codex login: ",
+            )?);
             (name.unwrap_or_else(|| "openai".into()), "openai", v)
         }
         "github" | "gh" => {

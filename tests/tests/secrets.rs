@@ -137,18 +137,18 @@ fn credentials_are_injected_and_never_enter_the_guest() {
             .status
             .success()
     );
-    assert!(
-        env.pocket_stdin(&["login", "openai", "--from-codex", "--name", "codex"], "")
-            .status
-            .success()
-    );
+    // Codex's login is switched on, not stored.
+    let said = env.ok(&["login", "openai", "--from-codex"]);
+    assert!(said.contains("It stays there"), "{said}");
+    let config = std::fs::read_to_string(env.config()).unwrap();
+    assert!(config.contains("agents = [\"codex\"]"), "{config}");
     let ls = env.ok(&["secrets", "ls"]);
     eprintln!("{ls}");
     for s in [&claude, &openai, &github, &rt1] {
         assert!(!ls.contains(s.as_str()), "secrets ls printed a value");
     }
     let listed = env.json(&["secrets", "ls"]);
-    assert_eq!(listed.as_array().unwrap().len(), 4);
+    assert_eq!(listed.as_array().unwrap().len(), 3);
     assert!(
         listed
             .as_array()
@@ -281,6 +281,10 @@ fn credentials_are_injected_and_never_enter_the_guest() {
     assert!(
         host_auth.contains(&rt2) && host_auth.contains(&access2),
         "host Codex login kept in step"
+    );
+    assert!(
+        codex.join("auth.lock").exists(),
+        "written under Codex's own lock"
     );
 
     let reqs = fk.requests();
@@ -478,4 +482,115 @@ fn copy_secret_is_an_explicit_opt_in() {
         "nope",
     ]);
     assert_eq!(o.status.code(), Some(3));
+}
+
+/// A pocket from before v2 kept the ChatGPT login itself. Its VM runs on after the update, with
+/// the login Codex has.
+#[test]
+fn a_chatgpt_login_stored_by_an_older_pocket_is_replaced() {
+    let Some(a) = kvm_or_skip() else { return };
+    let mut env = Env::new("oldchat", a.system.parent().unwrap());
+    let refresh = |n: u8| format!("rt_{n}{}", "x".repeat(40));
+    let (old, new) = (jwt(5, "old"), jwt(86_400, "new"));
+    let reply = format!(
+        r#"{{"access_token":"{new}","refresh_token":"{}"}}"#,
+        refresh(2)
+    );
+    let handler: fake::Handler = Arc::new(move |r: &Req| match r.sni.as_str() {
+        "auth.openai.com" => Resp::text(200, &reply),
+        _ => Resp::text(200, "upstream"),
+    });
+    let hosts = ["chatgpt.com", "auth.openai.com"];
+    let fk = fake::start(&hosts, &env.root.join("fake"), handler);
+    let ca = fk.ca_file.to_string_lossy().into_owned();
+    env.extra
+        .push(("POCKETD_TEST_UPSTREAM".into(), fk.upstream_env()));
+    env.extra.push(("SSL_CERT_FILE".into(), ca));
+    let o = env.pocket(&["login", "openai", "--from-codex"]);
+    let said = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        !o.status.success() && said.contains("codex login"),
+        "{said}"
+    );
+    let auth = env.root.join("home/.codex/auth.json");
+    std::fs::create_dir_all(auth.parent().unwrap()).unwrap();
+    let login = format!(
+        r#"{{"OPENAI_API_KEY":null,"tokens":{{"id_token":"{}","access_token":"{old}","refresh_token":"{}","account_id":"acct-1"}}}}"#,
+        jwt(86_400, "id"),
+        refresh(1)
+    );
+    std::fs::write(&auth, login).unwrap();
+    let before = std::fs::read_to_string(env.config()).unwrap_or_default();
+    env.ok(&["login", "openai", "--from-codex"]);
+    let n = format!("old-{}", std::process::id());
+    let new_vm = |n: &str| {
+        let args = ["new", n, "--preset", "base", "--no-repo", "--detach"];
+        let o = env.pocket(&args);
+        let said = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(o.status.success(), "{said}");
+        said
+    };
+    assert!(!new_vm(&n).contains("ChatGPT"));
+
+    // As the older pocket had written it down.
+    env.ok(&["daemon", "stop"]);
+    std::fs::write(env.config(), &before).unwrap();
+    let py = "import json,sqlite3,sys\nc=sqlite3.connect(sys.argv[1])\n\
+        i,m=c.execute('select id,meta_json from pockets where name=?',(sys.argv[2],)).fetchone()\n\
+        m=json.loads(m); g=m['logins'].pop(); assert not m['logins']\n\
+        m['secrets'].append({'name':'codex','placeholder':g['stand_in'],\
+        'access_placeholder':g['access']['token'],'id_placeholder':g['access']['id_token']})\n\
+        c.execute('update pockets set meta_json=? where id=?',(json.dumps(m),i))\n\
+        b={'kind':'chatgpt','hosts':['chatgpt.com','auth.openai.com'],'env':[],'header':None,'created_at':1}\n\
+        c.execute('insert into secrets values (?,?,?,?)',('codex','openai',json.dumps(b),'file'))\n\
+        c.commit()";
+    let dir = env.root.join("data/pocket");
+    let db = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "db"))
+        .unwrap();
+    let o = Command::new("python3")
+        .args(["-I", "-c", py])
+        .args([db.as_os_str(), n.as_ref()])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+
+    // The VM never stopped, and its agent renews with what it was given then.
+    let out = env.ok(&[
+        "exec",
+        &n,
+        "--",
+        "bash",
+        "-ec",
+        r#"get() { python3 -c "import json,sys; print(json.load(sys.stdin)$1)"; }
+           rt=$(get "['tokens']['refresh_token']" < ~/.codex/auth.json)
+           at=$(curl -sSf https://auth.openai.com/oauth/token -d "{\"refresh_token\":\"$rt\"}" | get "['access_token']")
+           curl -sSf https://chatgpt.com/x -H "Authorization: Bearer $at""#,
+    ]);
+    assert_eq!(out, "upstream");
+    let reqs = fk.requests();
+    let to = |sni: &str| -> Vec<&Req> { reqs.iter().filter(|r| r.sni == sni).collect() };
+    assert_eq!(to("auth.openai.com").len(), 1);
+    assert!(String::from_utf8_lossy(&to("auth.openai.com")[0].body).contains(&refresh(1)));
+    let sent = to("chatgpt.com")[0].header("authorization");
+    assert_eq!(sent, Some(format!("Bearer {new}")));
+    let host = std::fs::read_to_string(&auth).unwrap();
+    assert!(host.contains(&refresh(2)) && host.contains(&new));
+
+    // The user is told once.
+    let m = format!("{n}b");
+    let said = new_vm(&m);
+    assert!(
+        said.contains("the ChatGPT login that pocket stored (codex) is removed"),
+        "{said}"
+    );
+    assert_eq!(env.json(&["secrets", "ls"]), serde_json::json!([]));
+    assert!(!new_vm(&format!("{n}c")).contains("ChatGPT"));
+    let inside = env.ok(&["exec", &m, "--", "sh", "-c", "cat ~/.codex/auth.json"]);
+    assert!(
+        inside.contains(r#""refresh_token": ""#) && !inside.contains(&refresh(2)),
+        "{inside}"
+    );
 }
