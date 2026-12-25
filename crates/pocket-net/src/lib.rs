@@ -5,5 +5,6 @@ pub mod client;
 pub mod mitm;
 pub mod policy;
 pub mod proxy;
+mod replace;
 pub mod sni;
 pub mod tls;

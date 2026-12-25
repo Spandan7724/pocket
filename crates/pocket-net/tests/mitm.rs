@@ -6,7 +6,9 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock};
 
 use pocket_net::ca::Ca;
-use pocket_net::mitm::{Action, HookFut, LocalResponse, Mitm, MitmHooks, ReqHead};
+use pocket_net::mitm::{
+    Action, Answer, AnswerFut, AnswerReader, HookFut, LocalResponse, Mitm, MitmHooks, ReqHead,
+};
 use pocket_net::policy::{Policy, Rule};
 use pocket_net::proxy::{ConnectFut, Connector, ProxyCtx, ResolveFut, Resolver, Upstream, serve};
 use pocket_proto::rpc::{NetEntry, Verdict};
@@ -52,18 +54,22 @@ fn test_ca() -> TestCa {
     }
 }
 
-/// Fake HTTPS upstream for every name in `names`: records request heads, never echoes them.
-async fn fake_upstream(ca: &TestCa, names: &[&str]) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+fn server_config(ca: &TestCa, names: &[&str]) -> Arc<rustls::ServerConfig> {
     let key = KeyPair::generate().unwrap();
     let cert = CertificateParams::new(names.iter().map(|s| s.to_string()).collect::<Vec<_>>())
         .unwrap()
         .signed_by(&key, &ca.issuer)
         .unwrap();
-    let cfg = pocket_net::tls::server_config(
+    pocket_net::tls::server_config(
         vec![cert.der().clone(), ca.cert.clone()],
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
     )
-    .unwrap();
+    .unwrap()
+}
+
+/// Fake HTTPS upstream for every name in `names`: records request heads, never echoes them.
+async fn fake_upstream(ca: &TestCa, names: &[&str]) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let cfg = server_config(ca, names);
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     let seen: Arc<Mutex<Vec<String>>> = Default::default();
@@ -170,6 +176,15 @@ struct H {
 async fn harness() -> H {
     let up_ca = test_ca();
     let (addr, seen) = fake_upstream(&up_ca, &["bound.test", "free.test"]).await;
+    harness_at(up_ca, addr, seen, Arc::new(Hooks))
+}
+
+fn harness_at(
+    up_ca: TestCa,
+    addr: SocketAddr,
+    seen: Arc<Mutex<Vec<String>>>,
+    hooks: Arc<dyn MitmHooks>,
+) -> H {
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let dir = std::env::temp_dir().join(format!(
         "pocket-mitm-{}-{}",
@@ -193,7 +208,7 @@ async fn harness() -> H {
         mitm: Some(Arc::new(Mitm {
             ca: ca.clone(),
             client: pocket_net::tls::client_config(roots),
-            hooks: Arc::new(Hooks),
+            hooks,
         })),
         local: None,
         on_block: None,
@@ -414,4 +429,199 @@ async fn an_intercepted_request_that_breaks_off_is_logged() {
         ["allowed, broken off while sending", "allowed, no request"]
     );
     assert!(log.iter().any(|e| e.bytes_up > 7));
+}
+
+/// Hides REALSECRET in answers, and records their bodies.
+struct Hiding(Arc<Mutex<Vec<u8>>>);
+
+impl MitmHooks for Hiding {
+    fn intercepts(&self, host: &str, port: u16) -> bool {
+        Hooks.intercepts(host, port)
+    }
+    fn request<'a>(
+        &'a self,
+        host: &'a str,
+        req: &'a mut ReqHead,
+        body: &'a [u8],
+        complete: bool,
+    ) -> HookFut<'a> {
+        Hooks.request(host, req, body, complete)
+    }
+    fn exchange<'a>(
+        &'a self,
+        host: &'a str,
+        req: &'a mut ReqHead,
+        body: &'a [u8],
+        complete: bool,
+    ) -> AnswerFut<'a> {
+        Box::pin(async move {
+            let replace = vec![(b"REALSECRET".to_vec(), b"PLACEHOLDE".to_vec())];
+            let reader: Box<dyn AnswerReader> = Box::new(Records(self.0.clone()));
+            let a = self.request(host, req, body, complete).await;
+            let reader = Some(reader);
+            (a, Answer { replace, reader })
+        })
+    }
+}
+
+struct Records(Arc<Mutex<Vec<u8>>>);
+
+impl AnswerReader for Records {
+    fn head(&mut self, status: u16, _: &[(String, String)]) {
+        self.0.lock().unwrap().extend(format!("{status}|").bytes());
+    }
+    fn body(&mut self, data: &[u8]) {
+        self.0.lock().unwrap().extend_from_slice(data);
+    }
+}
+
+type Parts = Vec<Vec<u8>>;
+
+/// An upstream that answers each request with the next list of parts; each part after the
+/// first waits for a word from the test.
+async fn scripted(
+    answers: Vec<Parts>,
+) -> (
+    H,
+    Arc<Mutex<Vec<u8>>>,
+    tokio::sync::mpsc::UnboundedSender<()>,
+) {
+    let ca = test_ca();
+    let cfg = server_config(&ca, &["bound.test"]);
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let (go, mut wait) = tokio::sync::mpsc::unbounded_channel();
+    let seen: Arc<Mutex<Vec<String>>> = Default::default();
+    let s2 = seen.clone();
+    tokio::spawn(async move {
+        let (tcp, _) = l.accept().await.unwrap();
+        let mut t = TlsAcceptor::from(cfg).accept(tcp).await.unwrap();
+        for parts in answers {
+            let mut head = vec![];
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(t.read_u8().await.unwrap());
+            }
+            s2.lock().unwrap().push(String::from_utf8(head).unwrap());
+            for (i, p) in parts.iter().enumerate() {
+                if i > 0 && wait.recv().await.is_none() {
+                    return;
+                }
+                t.write_all(p).await.unwrap();
+                t.flush().await.unwrap();
+            }
+        }
+        let _ = t.shutdown().await;
+    });
+    let read = Arc::new(Mutex::new(vec![]));
+    let h = harness_at(ca, addr, seen, Arc::new(Hiding(read.clone())));
+    (h, read, go)
+}
+
+async fn until(t: &mut (impl AsyncRead + Unpin), end: &[u8]) -> String {
+    let mut out = vec![];
+    while !out.ends_with(end) {
+        let mut b = [0u8; 1];
+        let read = t.read_exact(&mut b);
+        let r = tokio::time::timeout(std::time::Duration::from_secs(10), read).await;
+        if !matches!(r, Ok(Ok(_))) {
+            panic!("only {:?}", String::from_utf8_lossy(&out));
+        }
+        out.push(b[0]);
+    }
+    String::from_utf8(out).unwrap()
+}
+
+const ASK: &[u8] = b"GET / HTTP/1.1\r\nHost: bound.test\r\nx-api-key: PLACEHOLDER\r\n\r\n";
+
+#[tokio::test]
+async fn a_login_quoted_in_an_answer_does_not_reach_the_vm() {
+    let p = |parts: &[&str]| -> Parts { parts.iter().map(|p| p.as_bytes().to_vec()).collect() };
+    let (h, read, go) = scripted(vec![
+        p(&[
+            "HTTP/1.1 100 Continue\r\nX-Echo: REALSECRET\r\n\r\nHTTP/1.1 200 OK\r\nX-Echo: REALSECRET\r\nContent-Length: 24\r\n\r\nyou sent REAL",
+            "SECRET REA.",
+        ]),
+        p(&[
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6;x=y\r\na REAL\r\n",
+            "8\r\nSECRET b\r\n3\r\nREA\r\n",
+            "0\r\nX-Echo: REALSECRET\r\n\r\n",
+        ]),
+        p(&["HTTP/1.1 200 OK\r\n\r\nto the end REALS", "ECRET REAL"]),
+    ])
+    .await;
+    let (mut t, _) = tunnel(&h, "bound.test", &h.pocket_ca).await.unwrap();
+    for _ in 0..4 {
+        go.send(()).unwrap();
+    }
+    t.write_all(ASK).await.unwrap();
+    let a = until(&mut t, b"REA.").await;
+    assert_eq!(a.matches("X-Echo: PLACEHOLDE\r\n").count(), 2, "{a}");
+    assert!(a.ends_with("\r\n\r\nyou sent PLACEHOLDE REA."), "{a}");
+    t.write_all(ASK).await.unwrap();
+    let a = until(&mut t, b"0\r\nX-Echo: PLACEHOLDE\r\n\r\n").await;
+    let (_, body) = a.split_once("\r\n\r\n").unwrap();
+    let mut plain = String::new();
+    let mut rest = body;
+    while let Some((n, more)) = rest.split_once("\r\n") {
+        let n = usize::from_str_radix(n, 16).unwrap();
+        if n == 0 {
+            break;
+        }
+        plain.push_str(&more[..n]);
+        rest = more[n..].strip_prefix("\r\n").unwrap();
+    }
+    assert_eq!(plain, "a PLACEHOLDE bREA");
+    t.write_all(ASK).await.unwrap();
+    let mut a = String::new();
+    let _ = t.read_to_string(&mut a).await;
+    assert!(a.ends_with("\r\n\r\nto the end PLACEHOLDE REAL"), "{a}");
+    assert!(h.seen.lock().unwrap()[0].contains("x-api-key: REALSECRET"));
+    let read = String::from_utf8(read.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        read,
+        "200|you sent REALSECRET REA.200|a REALSECRET bREA200|to the end REALSECRET REAL"
+    );
+}
+
+/// The words of a model go on as they come, before the server sends any more.
+#[tokio::test]
+async fn an_answer_that_is_looked_through_still_streams() {
+    let event = |i: u32| format!("data: REAL word {i}\n\n");
+    let mut parts = vec![b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec()];
+    parts.extend((0..50).map(|i| {
+        let e = event(i);
+        format!("{:x}\r\n{e}\r\n", e.len()).into_bytes()
+    }));
+    let (h, _, go) = scripted(vec![parts]).await;
+    let (mut t, _) = tunnel(&h, "bound.test", &h.pocket_ca).await.unwrap();
+    t.write_all(ASK).await.unwrap();
+    until(&mut t, b"\r\n\r\n").await;
+    for i in 0..50 {
+        go.send(()).unwrap();
+        until(&mut t, format!("{}\r\n", event(i)).as_bytes()).await;
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_comes_back_or_leaves_http_is_not_passed_on() {
+    for m in ["TRACE", "TRACK", "CONNECT"] {
+        let h = harness().await;
+        let (mut t, _) = tunnel(&h, "bound.test", &h.pocket_ca).await.unwrap();
+        let req = format!("{m} / HTTP/1.1\r\nHost: bound.test\r\nx-api-key: PLACEHOLDER\r\n\r\n");
+        t.write_all(req.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        let _ = t.read_to_string(&mut out).await;
+        assert!(out.starts_with("HTTP/1.1 405"), "{m}: {out}");
+        assert!(h.seen.lock().unwrap().is_empty(), "{m}");
+    }
+    let h = harness().await;
+    let (mut t, _) = tunnel(&h, "bound.test", &h.pocket_ca).await.unwrap();
+    for p in ["h2c", "websocket"] {
+        let req = format!(
+            "GET / HTTP/1.1\r\nHost: bound.test\r\nConnection: Upgrade\r\nUpgrade: {p}\r\n\r\n"
+        );
+        get(&mut t, &req).await;
+    }
+    let seen = h.seen.lock().unwrap();
+    assert!(!seen[0].contains("pgrade") && seen[1].contains("Upgrade: websocket"));
 }

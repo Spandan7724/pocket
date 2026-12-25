@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use pocket_net::mitm::{Action, HookFut, LocalResponse, MitmHooks, ReqHead};
+use pocket_net::mitm::{Action, Answer, AnswerFut, HookFut, LocalResponse, MitmHooks, ReqHead};
 use pocket_net::policy::normalize_host;
 use pocket_proto::rpc::{ErrorCode, SecretInfo};
 use serde::{Deserialize, Serialize};
@@ -370,11 +370,12 @@ impl PocketHooks {
 
     /// Puts the real values in place of the stand-ins of the agents' logins, only for the
     /// hosts each belongs to.
-    async fn inject_logins(&self, host: &str, req: &mut ReqHead) -> bool {
+    async fn inject_logins(&self, host: &str, req: &mut ReqHead, hide: &mut Hide) -> bool {
         let given = self.logins.read().unwrap().clone();
         let mut injected = false;
         for g in given.iter().filter(|g| !g.copied) {
-            if !req.headers.iter().any(|(_, v)| in_header(v, g)) {
+            let mut logins = req.headers.iter().filter(|(k, _)| carries_login(k));
+            if !logins.any(|(_, v)| in_header(v, g)) {
                 continue;
             }
             let Some(l) = self.source.login(g.agent, &g.id) else {
@@ -412,13 +413,8 @@ impl PocketHooks {
                 _ => continue,
             };
             let mut hit = false;
-            for (_, v) in req.headers.iter_mut() {
-                for (ph, real) in &pairs {
-                    if let Some(nv) = substitute(v, ph, real) {
-                        *v = nv;
-                        hit = true;
-                    }
-                }
+            for (ph, real) in &pairs {
+                hit |= swap(req, None, ph, real, hide);
             }
             // The host may be logged in to another account since the VM got its stand-ins.
             const ACCOUNT: &str = "chatgpt-account-id";
@@ -564,7 +560,7 @@ fn answer(status: u16, body: &serde_json::Value, reason: &str) -> LocalResponse 
 }
 
 /// `%XX` decoded, for bodies sent as a form; JSON has none in tokens.
-fn form_decoded(s: &str) -> String {
+pub(crate) fn form_decoded(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -587,19 +583,150 @@ fn in_header(v: &str, g: &Given) -> bool {
             .is_some_and(|c| g.is_in(&String::from_utf8_lossy(&c)))
 }
 
-/// Replaces `ph` with `real` in a header value, including inside `Basic` credentials.
-fn substitute(value: &str, ph: &str, real: &str) -> Option<String> {
-    if value.contains(ph) {
-        return Some(value.replace(ph, real));
+/// Whether a header of this name is meant for a login. Servers repeat others in their answers
+/// (`Origin`, `X-Request-Id`, `Idempotency-Key`), and that would hand the login to the VM.
+fn carries_login(name: &str) -> bool {
+    const FOR_LOGINS: &[&str] = &[
+        "auth",
+        "token",
+        "key",
+        "secret",
+        "passw",
+        "credential",
+        "bearer",
+        "jwt",
+    ];
+    const NOT: &[&str] = &["idempot", "csrf", "xsrf"];
+    let n = name.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| n.contains(w));
+    has(FOR_LOGINS)
+        && !has(NOT)
+        && !["sec-", "x-forwarded-", "access-control-"]
+            .iter()
+            .any(|p| n.starts_with(p))
+}
+
+/// Puts `real` in place of `ph` in the headers for logins, and in `own`, the one the user named
+/// for this secret, wherever it stands there.
+fn swap(req: &mut ReqHead, own: Option<&str>, ph: &str, real: &str, hide: &mut Hide) -> bool {
+    let mut hit = false;
+    for (k, v) in req.headers.iter_mut() {
+        let mine = own.is_some_and(|o| k.eq_ignore_ascii_case(o));
+        let new = match substitute(v, ph, real) {
+            Some(n) if mine || carries_login(k) => n,
+            None if mine && v.contains(ph) => v.replace(ph, real),
+            _ => continue,
+        };
+        hide.add(real, ph);
+        if let (Some(new), Some(old)) = (basic(&new), basic(v)) {
+            hide.pair(new.trim_end_matches('='), old);
+        }
+        *v = new;
+        hit = true;
     }
-    let (scheme, cred) = value.split_once(' ')?;
-    if !scheme.eq_ignore_ascii_case("basic") {
+    hit
+}
+
+fn basic(value: &str) -> Option<&str> {
+    let (scheme, cred) = value.trim().split_once(' ')?;
+    scheme.eq_ignore_ascii_case("basic").then_some(cred.trim())
+}
+
+/// Replaces `ph` with `real` where a login stands in a header: as the whole value, after the name
+/// of a scheme, as a parameter there, or as user or password in `Basic` credentials.
+fn substitute(value: &str, ph: &str, real: &str) -> Option<String> {
+    let value = value.trim();
+    if ph.is_empty() || value == ph {
+        return (value == ph && !ph.is_empty()).then(|| real.to_string());
+    }
+    if let Some(cred) = basic(value) {
+        let plain = String::from_utf8(STANDARD.decode(cred).ok()?).ok()?;
+        let (user, pass) = match plain.split_once(':') {
+            Some((u, p)) => (u, Some(p)),
+            None => (plain.as_str(), None),
+        };
+        if user != ph && pass != Some(ph) {
+            return None;
+        }
+        let new = |s: &str| if s == ph { real } else { s }.to_string();
+        let plain = match pass {
+            Some(p) => format!("{}:{}", new(user), new(p)),
+            None => new(user),
+        };
+        return Some(format!("{} {}", &value[..5], STANDARD.encode(plain)));
+    }
+    let (scheme, rest) = value.split_once(' ')?;
+    if !scheme
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    {
         return None;
     }
-    let decoded = String::from_utf8(STANDARD.decode(cred.trim()).ok()?).ok()?;
-    decoded
-        .contains(ph)
-        .then(|| format!("{scheme} {}", STANDARD.encode(decoded.replace(ph, real))))
+    if rest.trim() == ph {
+        return Some(format!("{scheme} {}", rest.replace(ph, real)));
+    }
+    let mut hit = false;
+    let params: Vec<String> = rest
+        .split(',')
+        .map(|p| match p.split_once('=') {
+            Some((k, v)) if v.trim().trim_matches('"') == ph => {
+                hit = true;
+                format!("{k}={}", v.replace(ph, real))
+            }
+            _ => p.to_string(),
+        })
+        .collect();
+    hit.then(|| format!("{scheme} {}", params.join(",")))
+}
+
+/// The real values put into a request, to be taken out of its answer: a server may quote what it
+/// was sent.
+#[derive(Default)]
+struct Hide(Vec<(Vec<u8>, Vec<u8>)>);
+
+/// A shorter value would turn up by chance in ordinary answers.
+const MIN_HIDDEN: usize = 8;
+
+impl Hide {
+    /// `real` and the ways servers write a quoted value.
+    fn add(&mut self, real: &str, ph: &str) {
+        if real.len() < MIN_HIDDEN {
+            return;
+        }
+        let json = |s: &str| {
+            serde_json::to_string(s)
+                .unwrap()
+                .trim_matches('"')
+                .to_string()
+        };
+        let percent = |s: &str| -> String {
+            s.bytes()
+                .map(|b| match b {
+                    b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                        char::from(b).to_string()
+                    }
+                    _ => format!("%{b:02X}"),
+                })
+                .collect()
+        };
+        self.pair(real, ph);
+        self.pair(&json(real), &json(ph));
+        self.pair(&json(real).replace('/', "\\/"), &json(ph));
+        self.pair(&percent(real), &percent(ph));
+        let encoded = STANDARD.encode(real);
+        // The last letter depends on what follows.
+        let whole = real.len() / 3 * 4;
+        self.pair(&encoded[..whole], &STANDARD.encode(ph));
+    }
+
+    /// Both of one length, so that the answer keeps its own.
+    fn pair(&mut self, real: &str, ph: &str) {
+        if ph.is_empty() || self.0.iter().any(|(r, _)| r == real.as_bytes()) {
+            return;
+        }
+        let shown = ph.bytes().cycle().take(real.len()).collect();
+        self.0.push((real.into(), shown));
+    }
 }
 
 impl MitmHooks for PocketHooks {
@@ -644,23 +771,35 @@ impl MitmHooks for PocketHooks {
         body: &'a [u8],
         complete: bool,
     ) -> HookFut<'a> {
+        Box::pin(async move { self.exchange(host, req, body, complete).await.0 })
+    }
+
+    fn exchange<'a>(
+        &'a self,
+        host: &'a str,
+        req: &'a mut ReqHead,
+        body: &'a [u8],
+        complete: bool,
+    ) -> AnswerFut<'a> {
         Box::pin(async move {
+            let respond = |r| (Action::Respond(r), Answer::default());
             let guard = self.guard.read().unwrap().clone();
             if let Some(g) = guard
                 && let Some(resp) = g.check(host, req, body, complete)
             {
-                return Action::Respond(resp);
+                return respond(resp);
             }
             if Self::is_refresh(host, req)
                 && let Some(r) = self.token_service(req, body).await
             {
-                return Action::Respond(r);
+                return respond(r);
             }
             if host == CODEX_TOKEN_HOST {
                 // Real access tokens have no business at the login service.
-                return Action::Forward { injected: false };
+                return (Action::Forward { injected: false }, Answer::default());
             }
-            let mut injected = self.inject_logins(host, req).await;
+            let mut hide = Hide::default();
+            let mut injected = self.inject_logins(host, req, &mut hide).await;
             let items = self.items.read().unwrap();
             for it in items.iter() {
                 if it.meta.copy_in || !it.info.hosts.iter().any(|h| host_matches(h, host)) {
@@ -681,13 +820,9 @@ impl MitmHooks for PocketHooks {
                     None => pairs.push((&it.meta.placeholder, &it.real)),
                 }
                 let mut hit = false;
-                for (_, v) in req.headers.iter_mut() {
-                    for (ph, real) in &pairs {
-                        if let Some(nv) = substitute(v, ph, real) {
-                            *v = nv;
-                            hit = true;
-                        }
-                    }
+                let own = it.info.header.as_deref().and_then(|t| t.split_once(':'));
+                for (ph, real) in &pairs {
+                    hit |= swap(req, own.map(|(n, _)| n.trim()), ph, real, &mut hide);
                 }
                 if !hit
                     && let Some(tpl) = &it.info.header
@@ -695,11 +830,23 @@ impl MitmHooks for PocketHooks {
                     && req.header(name.trim()).is_none()
                 {
                     req.set_header(name.trim(), fmt.trim().replace("{}", &it.real));
+                    hide.add(&it.real, &it.meta.placeholder);
                     hit = true;
                 }
                 injected |= hit;
             }
-            Action::Forward { injected }
+            if !hide.0.is_empty() {
+                // What is compressed cannot be searched.
+                req.set_header("Accept-Encoding", "identity".into());
+            }
+            let replace = hide.0;
+            (
+                Action::Forward { injected },
+                Answer {
+                    replace,
+                    reader: None,
+                },
+            )
         })
     }
 }
@@ -739,5 +886,118 @@ mod tests {
         assert!(!ph.ends_with("realsignature0123456789"));
         assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
         assert_eq!(rfc3339(1_760_000_000), "2025-10-09T08:53:20Z");
+    }
+
+    fn sent(name: &str, value: &str, own: Option<&str>) -> (String, Hide) {
+        let mut r = ReqHead {
+            method: "GET".into(),
+            path: "/".into(),
+            headers: vec![(name.into(), value.into())],
+        };
+        let mut hide = Hide::default();
+        let hit = swap(&mut r, own, "STAND-IN", "REAL/VALUE", &mut hide);
+        let v = r.headers.remove(0).1;
+        assert_eq!(hit, v != value, "{name}: {value}");
+        assert_eq!(hit, !hide.0.is_empty());
+        (v, hide)
+    }
+
+    #[test]
+    fn a_login_goes_only_where_logins_go() {
+        for (name, value) in [
+            ("Authorization", "STAND-IN"),
+            ("authorization", "Bearer STAND-IN"),
+            ("Authorization", "token STAND-IN"),
+            ("Authorization", "GenieKey  STAND-IN"),
+            ("Authorization", "Token token=STAND-IN, email=\"a@b\""),
+            (
+                "Authorization",
+                "MediaBrowser Client=\"x\", Token=\"STAND-IN\"",
+            ),
+            ("x-api-key", "STAND-IN"),
+            ("api-key", "STAND-IN"),
+            ("x-goog-api-key", "STAND-IN"),
+            ("PRIVATE-TOKEN", "STAND-IN"),
+            ("X-Token", "STAND-IN"),
+            ("DD-APPLICATION-KEY", "STAND-IN"),
+            ("X-Vault-Token", "STAND-IN"),
+            ("X-Auth-Password", "STAND-IN"),
+            ("CF-Access-Client-Secret", "STAND-IN"),
+        ] {
+            let (v, _) = sent(name, value, None);
+            assert_eq!(v, value.replace("STAND-IN", "REAL/VALUE"), "{name}");
+        }
+        for (name, value) in [
+            ("Origin", "https://STAND-IN"),
+            ("Origin", "STAND-IN"),
+            ("Referer", "STAND-IN"),
+            ("Host", "STAND-IN"),
+            ("User-Agent", "STAND-IN"),
+            ("Accept", "STAND-IN"),
+            ("Content-Type", "STAND-IN"),
+            ("Cookie", "STAND-IN"),
+            ("Range", "STAND-IN"),
+            ("X-Request-Id", "STAND-IN"),
+            ("Idempotency-Key", "STAND-IN"),
+            ("X-CSRF-Token", "STAND-IN"),
+            ("anthropic-beta", "STAND-IN"),
+            ("anthropic-version", "STAND-IN"),
+            ("Access-Control-Request-Headers", "STAND-IN"),
+            ("Access-Control-Request-Method", "Bearer STAND-IN"),
+            ("X-Forwarded-Access-Token", "STAND-IN"),
+            ("Sec-WebSocket-Key", "STAND-IN"),
+            ("Authorization", "STAND-IN x"),
+            ("Authorization", "Bearer xSTAND-IN"),
+            ("Authorization", "Bearer STAND-IN STAND-IN"),
+            ("Authorization", "a: STAND-IN"),
+            ("x-api-key", "x,STAND-IN"),
+        ] {
+            assert_eq!(sent(name, value, None).0, value, "{name}");
+        }
+        let basic = |s: &str| format!("Basic {}", STANDARD.encode(s));
+        for c in [
+            "x-access-token:STAND-IN",
+            "STAND-IN:",
+            "STAND-IN:x",
+            "STAND-IN",
+        ] {
+            let real = basic(&c.replace("STAND-IN", "REAL/VALUE"));
+            let (v, hide) = sent("Authorization", &basic(c), None);
+            assert_eq!(v, real, "{c}");
+            // Quoted by the server as it was sent.
+            let quoted = real[6..].trim_end_matches('=').as_bytes();
+            assert!(hide.0.iter().any(|(r, _)| r == quoted), "{c}");
+        }
+        let odd = basic("x:<STAND-IN>");
+        assert_eq!(sent("Authorization", &odd, None).0, odd);
+        // The user named the header for this secret.
+        for (name, value) in [("X-Mine", "STAND-IN"), ("cookie", "a=b; sid=STAND-IN; c=d")] {
+            let (v, _) = sent(
+                name,
+                value,
+                Some(if name == "cookie" { "Cookie" } else { name }),
+            );
+            assert_eq!(v, value.replace("STAND-IN", "REAL/VALUE"));
+        }
+    }
+
+    #[test]
+    fn a_quoted_value_is_known_in_the_forms_servers_write() {
+        let mut h = Hide::default();
+        h.add("REAL/VALUE+\"1", "STAND-IN");
+        for form in [
+            "REAL/VALUE+\"1",
+            r#"REAL/VALUE+\"1"#,
+            r#"REAL\/VALUE+\"1"#,
+            "REAL%2FVALUE%2B%221",
+            &STANDARD.encode("REAL/VALUE+\"1")[..16],
+        ] {
+            let found = h.0.iter().find(|(r, _)| r == form.as_bytes());
+            let (real, shown) = found.unwrap_or_else(|| panic!("{form}"));
+            assert_eq!(real.len(), shown.len());
+        }
+        let mut h = Hide::default();
+        h.add("on", "STAND-IN");
+        assert!(h.0.is_empty(), "would change ordinary words");
     }
 }

@@ -1446,3 +1446,73 @@ fn a_container_does_not_get_past_the_guard_with_a_copied_token() {
     *h.guard.write().unwrap() = None;
     assert!(!h.intercepts_container("github.com", 443));
 }
+
+/// The provider may quote what it is sent, so the answer must be cleaned of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_put_into_a_request_is_looked_for_in_its_answer() {
+    let home = Home::new("echo");
+    let l = Arc::new(Logins::at(&home.0));
+    let real = "sk-ant-api03-REALREAL";
+    home.put(
+        ".mu/auth.json",
+        &json!({"version": 1, "providers": {"anthropic": {"type": "apiKey", "apiKey": real}}})
+            .to_string(),
+    );
+    let (g, _) = deliver::new_ones(Agent::Mu, &l.of(Agent::Mu), true, &[], &[])
+        .pop()
+        .unwrap();
+    let h = hooks(vec![g.clone()], l);
+    *h.items.write().unwrap() = vec![crate::inject::Item {
+        info: pocket_proto::rpc::SecretInfo {
+            name: "own".into(),
+            provider: "custom".into(),
+            kind: "token".into(),
+            hosts: vec!["api.own.example".into()],
+            env: vec![],
+            header: Some("X-Own: {}".into()),
+            storage: "file".into(),
+            created_at: 0,
+        },
+        real: "own-real-value".into(),
+        meta: crate::inject::InjectedSecret {
+            name: "own".into(),
+            placeholder: "own-stand-in-1".into(),
+            ..Default::default()
+        },
+        chat: None,
+        old_access: vec![],
+    }];
+    let ask = async |host: &str, name: &str, value: &str| {
+        let mut r = ReqHead {
+            method: "GET".into(),
+            path: "/".into(),
+            headers: vec![
+                (name.into(), value.into()),
+                ("Accept-Encoding".into(), "gzip, br".into()),
+            ],
+        };
+        let (a, answer) = h.exchange(host, &mut r, b"", true).await;
+        let injected = a == Action::Forward { injected: true };
+        let accepts = r.header("accept-encoding").unwrap().to_string();
+        assert_eq!(injected, accepts == "identity");
+        assert_eq!(injected, !answer.replace.is_empty());
+        (r, answer.replace)
+    };
+    let hidden = |all: &[(Vec<u8>, Vec<u8>)], real: &str| {
+        let found = all.iter().find(|(r, _)| r == real.as_bytes());
+        found.map(|(_, s)| String::from_utf8(s.clone()).unwrap())
+    };
+    let (r, all) = ask("api.anthropic.com", "x-api-key", &g.stand_in).await;
+    assert_eq!(r.header("x-api-key"), Some(real));
+    assert_eq!(hidden(&all, real).unwrap(), g.stand_in[..real.len()]);
+    for name in ["Access-Control-Request-Headers", "Origin", "X-Request-Id"] {
+        let (r, _) = ask("api.anthropic.com", name, &g.stand_in).await;
+        assert_eq!(r.header(name), Some(g.stand_in.as_str()));
+    }
+    // Added by pocket, without a stand-in in the request.
+    let (r, all) = ask("api.own.example", "Accept", "*/*").await;
+    assert_eq!(r.header("x-own"), Some("own-real-value"));
+    assert_eq!(hidden(&all, "own-real-value").unwrap(), "own-stand-in-1");
+    let (r, _) = ask("elsewhere.example", "x-own", "own-stand-in-1").await;
+    assert_eq!(r.header("x-own"), Some("own-stand-in-1"));
+}

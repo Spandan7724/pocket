@@ -922,6 +922,15 @@ impl<R: AsyncRead + Unpin> Src<'_, R> {
         }
     }
 
+    /// What there is, at most `n` bytes, and at least one.
+    pub(crate) async fn part(&mut self, n: u64) -> io::Result<Vec<u8>> {
+        if self.buf.is_empty() && !self.fill().await? {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let k = n.min(self.buf.len() as u64) as usize;
+        Ok(self.buf.drain(..k).collect())
+    }
+
     pub(crate) async fn copy_n<W: AsyncWrite + Unpin>(
         &mut self,
         mut n: u64,

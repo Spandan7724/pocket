@@ -23,6 +23,7 @@ use crate::proxy::{
     body_framing, connect_checked, has_token, header, read_head_with, read_resp_head, respond,
     splice, split_authority, watched,
 };
+use crate::replace::Replace;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Largest body prefix a hook may ask to see before deciding.
@@ -67,6 +68,23 @@ pub enum Action {
     Respond(LocalResponse),
 }
 
+/// What happens to the answer to a forwarded request on its way to the guest.
+#[derive(Default)]
+pub struct Answer {
+    /// The first of each pair is replaced by the second, in the head and the body. Both have
+    /// the same length.
+    pub replace: Vec<(Vec<u8>, Vec<u8>)>,
+    pub reader: Option<Box<dyn AnswerReader>>,
+}
+
+/// Sees an answer before the guest does.
+pub trait AnswerReader: Send {
+    fn head(&mut self, status: u16, headers: &[(String, String)]);
+    /// The next part of the body, without its framing.
+    fn body(&mut self, data: &[u8]);
+}
+
+pub type AnswerFut<'a> = Pin<Box<dyn Future<Output = (Action, Answer)> + Send + 'a>>;
 pub type HookFut<'a> = Pin<Box<dyn Future<Output = Action> + Send + 'a>>;
 
 pub trait MitmHooks: Send + Sync {
@@ -90,6 +108,19 @@ pub trait MitmHooks: Send + Sync {
         body: &'a [u8],
         complete: bool,
     ) -> HookFut<'a>;
+    /// [`MitmHooks::request`], with what to do with the answer.
+    fn exchange<'a>(
+        &'a self,
+        host: &'a str,
+        req: &'a mut ReqHead,
+        body: &'a [u8],
+        complete: bool,
+    ) -> AnswerFut<'a> {
+        Box::pin(async move {
+            let action = self.request(host, req, body, complete).await;
+            (action, Answer::default())
+        })
+    }
 }
 
 pub struct Mitm {
@@ -317,12 +348,13 @@ async fn peek_body<R: AsyncRead + Unpin>(
                 let size = text.trim().split(';').next().unwrap_or("").trim();
                 let size = u64::from_str_radix(size, 16)
                     .map_err(|_| crate::proxy::bad_data("bad chunk size"))?;
-                raw.extend_from_slice(&l);
+                // Written anew, so that the server cannot read another size than pocket did.
+                raw.extend_from_slice(format!("{size:x}\r\n").as_bytes());
                 if size == 0 {
                     loop {
                         let t = src.line().await?;
-                        raw.extend_from_slice(&t);
                         if t == b"\r\n" {
+                            raw.extend_from_slice(&t);
                             return Ok((raw, dec, true, 0));
                         }
                     }
@@ -337,6 +369,9 @@ async fn peek_body<R: AsyncRead + Unpin>(
                     }
                 }
                 let chunk: Vec<u8> = src.buf.drain(..want).collect();
+                if !chunk.ends_with(b"\r\n") {
+                    return Err(crate::proxy::bad_data("bad chunk"));
+                }
                 dec.extend_from_slice(&chunk[..size as usize]);
                 raw.extend_from_slice(&chunk);
                 if dec.len() >= need {
@@ -346,6 +381,95 @@ async fn peek_body<R: AsyncRead + Unpin>(
         }
         _ => Ok((vec![], vec![], true, 0)),
     }
+}
+
+/// Copies a body part by part as it comes, through `replace` and past `reader`.
+async fn changed_body<R, W>(
+    from: &mut Src<'_, R>,
+    framing: io::Result<Framing>,
+    to: &mut W,
+    replace: &mut Replace,
+    mut reader: Option<Box<dyn AnswerReader>>,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let framing = framing?;
+    let chunked = framing == Framing::Chunked;
+    let mut pass = |data: &[u8]| {
+        if let Some(r) = &mut reader {
+            r.body(data);
+        }
+        framed(replace.push(data), chunked)
+    };
+    match framing {
+        Framing::Empty => return Ok(()),
+        Framing::Length(mut n) => {
+            while n > 0 {
+                let part = from.part(n).await?;
+                n -= part.len() as u64;
+                to.write_all(&pass(&part)).await?;
+            }
+        }
+        Framing::UntilClose => loop {
+            match from.part(u64::MAX).await {
+                Ok(part) => to.write_all(&pass(&part)).await?,
+                Err(e) => {
+                    to.write_all(&replace.end()).await?;
+                    return if e.kind() == io::ErrorKind::UnexpectedEof {
+                        Ok(())
+                    } else {
+                        Err(e)
+                    };
+                }
+            }
+        },
+        Framing::Chunked => {
+            loop {
+                let l = from.line().await?;
+                let size = std::str::from_utf8(&l).ok();
+                let size = size.and_then(|s| s.split(';').next());
+                let mut n = size
+                    .and_then(|s| u64::from_str_radix(s.trim(), 16).ok())
+                    .ok_or_else(|| crate::proxy::bad_data("bad chunk size"))?;
+                if n == 0 {
+                    break;
+                }
+                while n > 0 {
+                    let part = from.part(n).await?;
+                    n -= part.len() as u64;
+                    to.write_all(&pass(&part)).await?;
+                }
+                if from.line().await? != b"\r\n" {
+                    return Err(crate::proxy::bad_data("bad chunk"));
+                }
+            }
+            let mut last = framed(replace.end(), true);
+            last.extend_from_slice(b"0\r\n");
+            loop {
+                let t = from.line().await?;
+                last.extend(replace.all(&t));
+                if t == b"\r\n" {
+                    return to.write_all(&last).await;
+                }
+                if last.len() > MAX_BODY_PEEK {
+                    return Err(crate::proxy::bad_data("trailers too large"));
+                }
+            }
+        }
+    }
+    to.write_all(&replace.end()).await
+}
+
+fn framed(data: Vec<u8>, chunked: bool) -> Vec<u8> {
+    if !chunked || data.is_empty() {
+        return data;
+    }
+    let mut out = format!("{:x}\r\n", data.len()).into_bytes();
+    out.extend_from_slice(&data);
+    out.extend_from_slice(b"\r\n");
+    out
 }
 
 /// One request on an intercepted connection; returns its log entry and whether the
@@ -404,15 +528,18 @@ where
             .take(512)
             .collect(),
     );
-    if head.method == "CONNECT" {
+    // TRACE makes the server send the request back, with the login in it.
+    if ["CONNECT", "TRACE", "TRACK"].contains(&head.method.as_str()) {
+        let why = format!("{} is not possible for {host}", head.method);
         respond(
             guest,
             405,
             "Method Not Allowed",
-            "pocket proxy: CONNECT inside a tunnel\n",
+            &format!("blocked by pocket: {why}\n"),
         )
         .await;
-        return (None, false);
+        o.entry.reason = why;
+        return (Some(o), false);
     }
     let hosts: Vec<&str> = head
         .headers
@@ -445,7 +572,10 @@ where
     };
     let client_close = has_token(&head.headers, "connection", "close")
         || (head.version == "HTTP/1.0" && !has_token(&head.headers, "connection", "keep-alive"));
-    let upgrade = header(&head.headers, "upgrade").map(String::from);
+    // After a switch to another form of HTTP the hooks would not see the requests.
+    let upgrade = header(&head.headers, "upgrade")
+        .filter(|p| p.eq_ignore_ascii_case("websocket"))
+        .map(String::from);
     let expect_continue = has_token(&head.headers, "expect", "100-continue");
     let mut req = ReqHead {
         method: head.method.clone(),
@@ -487,7 +617,8 @@ where
             },
         )
     };
-    let action = m.hooks.request(host, &mut req, &decoded, complete).await;
+    let exchange = m.hooks.exchange(host, &mut req, &decoded, complete);
+    let (action, mut answer) = exchange.await;
     match action {
         Action::Respond(lr) => {
             // Drain the rest of the request so the connection stays in sync.
@@ -588,6 +719,7 @@ where
                 o.entry.reason = BROKEN_OFF.into();
                 return (Some(o), false);
             }
+            let mut replace = Replace::new(std::mem::take(&mut answer.replace));
             let mut usrc = Src {
                 r: &mut *up,
                 buf: std::mem::take(up_buf),
@@ -600,7 +732,7 @@ where
                             if r.status == 100 && need > 0 {
                                 continue;
                             }
-                            if guest.write_all(&r.raw).await.is_err() {
+                            if guest.write_all(&replace.all(&r.raw)).await.is_err() {
                                 break Err(true);
                             }
                         }
@@ -622,7 +754,10 @@ where
                 }
             };
             o.entry.status = Some(resp.status);
-            if guest.write_all(&resp.raw).await.is_err() {
+            if let Some(r) = &mut answer.reader {
+                r.head(resp.status, &resp.headers);
+            }
+            if guest.write_all(&replace.all(&resp.raw)).await.is_err() {
                 return (Some(o), false);
             }
             let mut down = resp.raw.len() as u64;
@@ -642,7 +777,15 @@ where
                 body_framing(&resp.headers, false)
             };
             let until_close = matches!(framing, Ok(Framing::UntilClose));
-            let copied = answer_body(ctx, &o, &mut usrc, framing, guest, &mut down).await;
+            let copied = if replace.is_empty() && answer.reader.is_none() {
+                answer_body(ctx, &o, &mut usrc, framing, guest, &mut down).await
+            } else {
+                let mut to = Counted::new(&mut *guest);
+                let copy = changed_body(&mut usrc, framing, &mut to, &mut replace, answer.reader);
+                let r = watched(ctx, &o.entry, copy).await;
+                down += to.written;
+                r
+            };
             *up_buf = std::mem::take(&mut usrc.buf);
             o.entry.bytes_down = down;
             if copied.is_err() {
