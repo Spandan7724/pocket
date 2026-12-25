@@ -258,7 +258,7 @@ pub async fn send_plain(d: &Daemon, folder: &Path, is_git: bool, live: &Live) ->
         .collect())
 }
 
-async fn folder_lock(d: &Daemon, folder: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+pub(crate) async fn folder_lock(d: &Daemon, folder: &Path) -> tokio::sync::OwnedMutexGuard<()> {
     d.op_lock(&format!("folder:{}", folder.display()))
         .lock_owned()
         .await

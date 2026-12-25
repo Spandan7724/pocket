@@ -168,6 +168,50 @@ fn cp_both_ways_with_path_checks() {
         .permissions()
         .mode();
     assert_eq!(mode & 0o7000, 0, "setuid bit came out");
+
+    // A repository without a `.git` stays in the VM; the command that is named fetches it.
+    env.ok(&[
+        "exec",
+        &p,
+        "--",
+        "sh",
+        "-c",
+        "mkdir -p '/tmp/a b/x.git/objects' '/tmp/a b/x.git/refs' && cd '/tmp/a b/x.git' && \
+         echo 'ref: refs/heads/main' > HEAD && echo hi > readme && printf '\\0\\377\\n' > config",
+    ]);
+    let got = env.root.join("bare");
+    let r = env.ok(&["cp", &format!("{p}:/tmp/a b/x.git"), got.to_str().unwrap()]);
+    eprintln!("{r}");
+    assert!(got.join("readme").exists() && !got.join("HEAD").exists());
+    assert!(
+        r.contains("not copied") && r.contains("bare/HEAD, bare/config, bare/objects, bare/refs"),
+        "{r}"
+    );
+    let line = r.split('`').nth(1).unwrap();
+    let args = line.strip_prefix("pocket ").unwrap();
+    let bin = env.cmd("pocket").get_program().to_owned();
+    let sh = env.cmd("pocket");
+    let mut c = std::process::Command::new("sh");
+    for (k, v) in sh.get_envs() {
+        match v {
+            Some(v) => c.env(k, v),
+            None => c.env_remove(k),
+        };
+    }
+    let dir = env.root.join("fetched");
+    std::fs::create_dir(&dir).unwrap();
+    let st = c
+        .args(["-c", &format!("\"$0\" {args} && tar -xf x.git.tar")])
+        .arg(bin)
+        .current_dir(&dir)
+        .status();
+    assert!(st.unwrap().success(), "{line}");
+    assert_eq!(
+        std::fs::read(dir.join("x.git/config")).unwrap(),
+        b"\0\xff\n"
+    );
+    assert!(dir.join("x.git/HEAD").exists() && dir.join("x.git/refs").is_dir());
+
     // Into a .git directory is refused; `..` in a pocket path is refused.
     std::fs::create_dir_all(env.root.join("repo/.git")).unwrap();
     let o = env.pocket(&[

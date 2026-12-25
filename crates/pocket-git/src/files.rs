@@ -1,7 +1,7 @@
 //! Project files as git trees. Lists that come from a VM are hostile: every path is checked
 //! here, once, and only a [`RelPath`] can reach the code that writes to the host folder.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::os::unix::ffi::OsStrExt;
@@ -19,9 +19,9 @@ pub const MAX_FILES: usize = 2_000_000;
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RelPath(Vec<u8>);
 
-/// Whether a file system could take this name for `.git` (ignored code points as on HFS+,
-/// trailing dots and spaces and the short name as on NTFS, any case).
-fn like_dot_git(name: &[u8]) -> bool {
+/// A name as the most lenient file system compares it: ignored code points as on HFS+, trailing
+/// dots, spaces and streams as on NTFS, any case, also of letters such as `ſ` and `ﬁ`.
+fn folded(name: &[u8]) -> String {
     let text: String = String::from_utf8_lossy(name)
         .chars()
         .filter(|c| {
@@ -29,13 +29,17 @@ fn like_dot_git(name: &[u8]) -> bool {
                 0x200c..=0x200f | 0x202a..=0x202e | 0x206a..=0x206f | 0xfeff)
         })
         .collect();
-    let t = text
-        .split(':')
+    text.split(':')
         .next()
         .unwrap_or("")
         .trim_end_matches(['.', ' '])
-        .to_ascii_lowercase();
-    t == ".git" || t == "git~1"
+        .to_uppercase()
+        .to_lowercase()
+}
+
+/// Whether a file system could take this name for `.git`, or for its short name on NTFS.
+fn like_dot_git(name: &[u8]) -> bool {
+    matches!(&*folded(name), ".git" | "git~1")
 }
 
 /// What git expects in a repository's folder, besides objects and refs also what it obeys.
@@ -56,6 +60,14 @@ const GIT_DIR: &[&str] = &[
     "shallow",
 ];
 
+/// `p` and the folders it lies in that have one of these names: whatever makes a repository of
+/// a folder is among them.
+pub fn repository_parts(p: &RelPath) -> Vec<RelPath> {
+    let mut v: Vec<RelPath> = std::iter::once(p.clone()).chain(p.parents()).collect();
+    v.retain(|q| GIT_DIR.contains(&&*folded(q.name())));
+    v
+}
+
 /// Which of `changed` would build a git repository out of a folder, without any `.git`. git
 /// takes every folder with `HEAD`, `objects` and `refs` for one and runs commands from its
 /// `config`. `all` are the files the project will have; what is in `folder` counts too, as it
@@ -71,37 +83,39 @@ pub fn git_dir_parts<'a>(
         let mut at = 0;
         let mut out = vec![];
         for name in p.0.split(|b| *b == b'/') {
-            let lower = String::from_utf8_lossy(name).to_ascii_lowercase();
-            if GIT_DIR.contains(&lower.as_str()) {
-                out.push((p.0[..at].to_vec(), lower));
+            let plain = folded(name);
+            if GIT_DIR.contains(&plain.as_str()) {
+                out.push((p.0[..at].to_vec(), plain));
             }
             at += name.len() + 1;
         }
         out
     }
+    fn key(dir: &[u8]) -> String {
+        let names: Vec<String> = dir.split(|b| *b == b'/').map(folded).collect();
+        names.join("/")
+    }
+    fn note(found: &mut (bool, bool), name: &str) {
+        found.0 |= name == "head";
+        found.1 |= ["objects", "refs", "commondir"].contains(&name);
+    }
     let changed: Vec<(&RelPath, Parts)> = changed
         .map(|p| (p, parts(p)))
         .filter(|(_, l)| !l.is_empty())
         .collect();
-    let mut has: BTreeMap<Vec<u8>, (bool, bool)> = BTreeMap::new();
-    for (dir, _) in changed.iter().flat_map(|(_, l)| l) {
-        has.entry(dir.to_ascii_lowercase()).or_insert_with(|| {
-            let there = std::fs::read_dir(folder.join(OsStr::from_bytes(dir)));
-            let mut found = (false, false);
-            for e in there.into_iter().flatten().flatten() {
-                note(&mut found, &e.file_name().to_string_lossy());
-            }
-            found
-        });
-    }
-    fn note(found: &mut (bool, bool), name: &str) {
-        let is = |n: &str| name.eq_ignore_ascii_case(n);
-        found.0 |= is("head");
-        found.1 |= is("objects") || is("refs") || is("commondir");
+    let mut has: BTreeMap<String, (bool, bool)> = BTreeMap::new();
+    // Two spellings can be one folder or two: each is looked at, and they count together.
+    let dirs: BTreeSet<&Vec<u8>> = changed.iter().flat_map(|(_, l)| l).map(|l| &l.0).collect();
+    for dir in dirs {
+        let found = has.entry(key(dir)).or_default();
+        let there = std::fs::read_dir(folder.join(OsStr::from_bytes(dir)));
+        for e in there.into_iter().flatten().flatten() {
+            note(found, &folded(e.file_name().as_bytes()));
+        }
     }
     if !has.is_empty() {
         for (dir, name) in all.flat_map(parts) {
-            if let Some(f) = has.get_mut(&dir.to_ascii_lowercase()) {
+            if let Some(f) = has.get_mut(&key(&dir)) {
                 note(f, &name);
             }
         }
@@ -110,7 +124,7 @@ pub fn git_dir_parts<'a>(
         .into_iter()
         .filter(|(_, l)| {
             l.iter()
-                .any(|(dir, _)| has.get(&dir.to_ascii_lowercase()) == Some(&(true, true)))
+                .any(|(dir, _)| has.get(&key(dir)) == Some(&(true, true)))
         })
         .map(|(p, _)| p.clone())
         .collect()
@@ -386,6 +400,12 @@ mod tests {
             ["d/config"]
         );
         assert_eq!(parts(&["half/HEAD"], &[]), ["half/HEAD"]);
+        // What is on the disk counts for each spelling.
+        assert_eq!(parts(&["HALF/config", "half/HEAD"], &[]).len(), 2);
+        assert_eq!(
+            parts(&["d/HEAD", "d/ref\u{17f}/x", "d/con\u{fb01}g"], &[]).len(),
+            3
+        );
         for fine in [
             &["HEAD"][..],
             &["config", "refs/x", "objects/y"],
