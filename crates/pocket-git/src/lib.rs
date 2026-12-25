@@ -74,6 +74,31 @@ pub fn git(repo: &Path) -> Command {
     c
 }
 
+/// The commit a name stands for in `repo`.
+pub fn commit(repo: &Path, name: &str) -> Option<String> {
+    let name = format!("{name}^{{commit}}");
+    let args = [
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "--end-of-options",
+        &name,
+    ];
+    let id = String::from_utf8(run(repo, &args).ok()?).ok()?;
+    Some(id.trim().to_string()).filter(|i| !i.is_empty())
+}
+
+/// Tracked files that a sparse checkout leaves out of the folder, each with a NUL after it.
+pub fn sparse(repo: &Path) -> Result<Vec<u8>, GitError> {
+    let all = run(repo, &["ls-files", "-z", "-t", "--cached"])?;
+    Ok(all
+        .split_inclusive(|b| *b == 0)
+        .filter_map(|l| l.strip_prefix(b"S "))
+        .flatten()
+        .copied()
+        .collect())
+}
+
 fn run(repo: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
     let o = git(repo).args(args).output()?;
     if !o.status.success() {

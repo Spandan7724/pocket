@@ -367,9 +367,10 @@ pub fn scene(name: &str) -> Option<App> {
         "wizard" => {
             let mut a = fleet(Mode::Dark);
             a.cwd_repo = Some("/home/dev/code/webapp".into());
-            a.apply(Update::Size {
+            a.apply(Update::Settings {
                 cpus: 4,
                 memory_mib: 7 << 10,
+                agents: vec!["mu".into(), "claude".into()],
             });
             key(&mut a, KeyCode::Char('n'));
             a

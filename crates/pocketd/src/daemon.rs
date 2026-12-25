@@ -17,6 +17,7 @@ use pocket_vmm::{CgroupSpec, StopMode, VmHandle, VmSpec, VmmBackend};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
+use crate::enter::Terminal;
 use crate::guest::GuestConn;
 use crate::inject::{InjectedSecret, PocketHooks};
 use crate::paths::Paths;
@@ -951,7 +952,8 @@ impl Daemon {
                     crate::project::send(self, &f.path, f.git.is_some(), &live).await?
                 };
                 if !bare && repo.as_ref().is_some_and(|r| r.head.is_some()) {
-                    workspace::refresh_index(&live).await?;
+                    let missing = workspace::sparse(&f.path).await?;
+                    workspace::refresh_index(&live, missing).await?;
                 }
                 for n in notes {
                     progress(&format!("note: {n}"));
@@ -1729,8 +1731,8 @@ impl Daemon {
         self.start_in(name, None).await
     }
 
-    /// `at`: host folder in the project where the first session starts.
-    pub async fn start_in(self: &Arc<Self>, name: &str, at: Option<&Path>) -> R<PocketInfo> {
+    /// `t`: the terminal the first session is for.
+    pub async fn start_in(self: &Arc<Self>, name: &str, t: Option<&Terminal>) -> R<PocketInfo> {
         let rec = self.find(name)?;
         let lock = self.op_lock(&rec.info.id);
         let _g = lock.lock().await;
@@ -1745,11 +1747,25 @@ impl Daemon {
         let rec = self.with_wanted(rec)?;
         let live = self.boot(&rec, &layers, Launch::Cold).await?;
         self.db(|s| s.set_image_digest(&rec.info.id, &layers.base.digest))?;
-        let command = Self::meta(&rec).command;
-        self.create_session_with(&live, Some("shell"), command, 24, 80, None, None, at)
-            .await?;
+        self.first_session(&rec, &live, t).await?;
         self.set_state(&rec, PocketState::Running)?;
         Ok(self.info(self.find(&rec.info.name)?))
+    }
+
+    pub async fn first_session(
+        &self,
+        rec: &PocketRecord,
+        live: &Live,
+        t: Option<&Terminal>,
+    ) -> R<()> {
+        let command = Self::meta(rec).command;
+        let (rows, cols) = t.map_or((24, 80), |t| (t.rows, t.cols));
+        let (term, terminfo) = t.map_or((None, None), |t| (t.term.clone(), t.terminfo.clone()));
+        let at = t.map(|t| t.at.as_path());
+        let name = Some("shell");
+        self.create_session_with(live, name, command, rows, cols, term, terminfo, at)
+            .await
+            .map(drop)
     }
 
     /// The record with the size and shell it should have now, for a full start.
@@ -1962,6 +1978,7 @@ impl Daemon {
                     cwd,
                     pty: tty.map(|(rows, cols)| PtySize { rows, cols }),
                     user: if root { None } else { live.user.clone() },
+                    by_user: true,
                 },
                 Duration::from_secs(30),
             )

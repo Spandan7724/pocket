@@ -195,8 +195,9 @@ fn handle(id: u64, req: HostReq) -> Result<Reply, GuestError> {
             cwd,
             pty,
             user,
+            by_user,
         } => sealed()
-            .and_then(|()| exec::start(id, &argv, &env, &cwd, pty, user.as_deref()))
+            .and_then(|()| exec::start(id, &argv, &env, &cwd, pty, user.as_deref(), by_user))
             .map(|pid| Reply::ExecStarted { pid }),
         HostReq::SessionCreate {
             name,

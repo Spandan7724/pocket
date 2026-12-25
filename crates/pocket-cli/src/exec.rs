@@ -13,20 +13,11 @@ use crate::error::{CliError, Result};
 use crate::term::{self, RawGuard};
 use crate::vsock;
 
-/// `own`: the VM is there for this command only, so it ends when the terminal closes.
-pub fn run(uds: &Path, exec_id: u64, tty: bool, own: bool) -> Result<u8> {
-    let stream = vsock::open(uds, &StreamOpen::ExecIo { exec_id })?;
-    let w = Arc::new(Mutex::new(
-        stream.try_clone().map_err(|e| CliError::io("exec", e))?,
-    ));
-    let _guard = if tty && term::is_tty(0) {
-        Some(RawGuard::enter().map_err(|e| CliError::io("set raw mode", e))?)
-    } else {
-        None
-    };
-    // Signals go to the guest process instead of killing us.
+/// From here on signals wait for the thread that sends them to the guest's process, instead of
+/// ending pocket. A thread started earlier would still get them.
+pub fn hold_signals() -> libc::sigset_t {
     let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
-    // SAFETY: building and applying a local signal mask before spawning threads.
+    // SAFETY: building and applying a local signal mask.
     unsafe {
         libc::sigemptyset(&mut set);
         for s in [
@@ -40,6 +31,21 @@ pub fn run(uds: &Path, exec_id: u64, tty: bool, own: bool) -> Result<u8> {
         }
         libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
     }
+    set
+}
+
+/// `own`: the VM is there for this command only, so it ends when the terminal closes.
+pub fn run(uds: &Path, exec_id: u64, tty: bool, own: bool) -> Result<u8> {
+    let stream = vsock::open(uds, &StreamOpen::ExecIo { exec_id })?;
+    let w = Arc::new(Mutex::new(
+        stream.try_clone().map_err(|e| CliError::io("exec", e))?,
+    ));
+    let _guard = if tty && term::is_tty(0) {
+        Some(RawGuard::enter().map_err(|e| CliError::io("set raw mode", e))?)
+    } else {
+        None
+    };
+    let set = hold_signals();
     let w2 = w.clone();
     std::thread::spawn(move || {
         loop {

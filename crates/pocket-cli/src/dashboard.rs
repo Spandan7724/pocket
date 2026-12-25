@@ -461,9 +461,11 @@ fn handle(st: &mut State, c: Cmd, kick: &Sender<()>) {
                 if let Ok(Response::Setup(i)) = r
                     && i.configured
                 {
-                    let _ = up.send(Update::Size {
+                    let name = |a: &String| a.split('@').next().unwrap_or(a).to_string();
+                    let _ = up.send(Update::Settings {
                         cpus: i.settings.cpus,
                         memory_mib: i.settings.memory_mib,
+                        agents: i.settings.agents.iter().map(name).collect(),
                     });
                 }
             });

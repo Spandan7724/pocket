@@ -177,6 +177,7 @@ impl Exec {
             cwd: cwd.into(),
             pty,
             user: None,
+            by_user: true,
         });
         let Reply::ExecStarted { pid } = ctl.wait_reply(id)? else {
             panic!("expected ExecStarted")

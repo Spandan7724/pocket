@@ -153,6 +153,7 @@ fn exec_as_another_user() {
         cwd: "/".into(),
         pty: None,
         user: Some("nobody".into()),
+        by_user: true,
     });
     assert!(ctl.wait_reply(id).is_ok());
     let s = pocket_tests::guest::open_stream(
@@ -169,6 +170,7 @@ fn exec_as_another_user() {
             cwd: "/".into(),
             pty: None,
             user: Some("ghost".into()),
+            by_user: true,
         })
         .unwrap_err();
     assert_eq!(err.kind, pocket_proto::guest::ErrorKind::NotFound);

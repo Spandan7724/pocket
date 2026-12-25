@@ -59,13 +59,13 @@ fn inner(c: &mut Client, a: RunArgs, json: bool) -> Result<u8> {
     };
     let folder = project_folder(&[])?;
     let mut req = a.vm.request(kind, Some(folder), quiet)?;
-    let named = req.secrets.is_some();
     vm::with_project(&mut req, true, quiet)?;
     req.command = None;
-    req.logins = Some(a.logins && !named);
+    req.logins = Some(a.logins);
     req.sync_config &= a.logins;
     let p = vm::create(c, &req, quiet)?;
     let tty = (0..3).all(term::is_tty);
+    exec::hold_signals();
     if !quiet {
         ports(p.name.clone());
     }

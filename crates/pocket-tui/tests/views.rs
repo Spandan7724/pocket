@@ -201,7 +201,11 @@ fn a_new_vm_has_the_size_from_setup_unless_it_was_changed() {
     let (cmds, _) = app.key(k(KeyCode::Char('n')));
     assert_eq!(cmds, [Cmd::LoadSize]);
     // The answer comes while the form is open.
-    let size = |cpus, memory_mib| Update::Size { cpus, memory_mib };
+    let size = |cpus, memory_mib| Update::Settings {
+        cpus,
+        memory_mib,
+        agents: vec!["mu".into()],
+    };
     app.apply(size(4, 7 << 10));
     assert_eq!(shown(&app), ("4".into(), "7G".into()));
     assert_eq!(made(app.key(k(KeyCode::Enter)).0), (None, None));
@@ -216,6 +220,17 @@ fn a_new_vm_has_the_size_from_setup_unless_it_was_changed() {
     assert_eq!(shown(&app), ("6".into(), "8G".into()));
     let got = made(app.key(k(KeyCode::Enter)).0);
     assert_eq!(got, (None, Some("8G".into())));
+
+    // Only what is installed can be the first session.
+    app.key(k(KeyCode::Char('n')));
+    for _ in 0..6 {
+        app.key(k(KeyCode::Down));
+    }
+    app.key(k(KeyCode::Right));
+    let Some(Cmd::New(spec)) = app.key(k(KeyCode::Enter)).0.pop() else {
+        panic!("no VM asked for");
+    };
+    assert_eq!(spec.agent.as_deref(), Some("mu"));
 
     // There and back is no change.
     app.key(k(KeyCode::Char('n')));

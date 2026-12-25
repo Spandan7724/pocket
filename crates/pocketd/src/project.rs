@@ -705,10 +705,14 @@ pub async fn review(d: &Arc<Daemon>, pocket: &str, want: ReviewOf) -> R<FolderRe
 
 /// Commits on the VM's branch that the host does not have.
 async fn own_commits(live: &Live, rec: &PocketRecord) -> u32 {
-    let (Some(base), Some(_)) = (&rec.info.base_ref, &rec.info.branch) else {
+    if rec.info.branch.is_none() {
         return 0;
+    }
+    // The host may have had no commit yet.
+    let range = match &rec.info.base_ref {
+        Some(base) => format!("{base}..HEAD"),
+        None => "HEAD".into(),
     };
-    let range = format!("{base}..HEAD");
     let argv = ["git", "-C", &live.dir, "rev-list", "--count", &range];
     match guest(live, &argv).await {
         Ok(o) => String::from_utf8_lossy(&o.stdout)
@@ -721,11 +725,14 @@ async fn own_commits(live: &Live, rec: &PocketRecord) -> u32 {
 
 /// Puts the VM's branch back to the last commit both sides know. The files stay as they are.
 async fn forget_commits(live: &Live, rec: &PocketRecord) -> R<()> {
-    let (Some(base), Some(branch)) = (&rec.info.base_ref, &rec.info.branch) else {
+    let Some(branch) = &rec.info.branch else {
         return Ok(());
     };
+    let base = rec.info.base_ref.as_deref().unwrap_or_default();
     let script = "cd \"$1\" && { git rebase --quit; git cherry-pick --quit; git revert --quit; } 2>/dev/null; \
-                  git symbolic-ref HEAD \"refs/heads/$2\" && git reset --quiet --mixed \"$3\"";
+                  git symbolic-ref HEAD \"refs/heads/$2\" && \
+                  if [ -n \"$3\" ]; then git reset --quiet --mixed \"$3\"; \
+                  else git update-ref -d HEAD && git read-tree --empty; fi";
     let argv = ["/bin/sh", "-c", script, "sh", &live.dir, branch, base];
     let o = guest(live, &argv).await?;
     if o.status != ExitStatus::Code(0) {

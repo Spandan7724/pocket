@@ -382,6 +382,11 @@ pub async fn sync(d: &Arc<Daemon>, pocket: &str, rebase: bool) -> R<String> {
     if base.starts_with('-') {
         return Err(err(ErrorCode::BadRequest, "invalid base branch"));
     }
+    // What the VM has of the host afterwards; its own word for that would not do.
+    let folder = rec.info.repo_path.clone().unwrap_or_default();
+    let name = base.clone();
+    let known = tokio::task::spawn_blocking(move || pocket_git::commit(&folder, &name));
+    let known = known.await.ok().flatten();
     let op = if rebase { "rebase" } else { "merge --no-edit" };
     let script = format!(
         "set -e; cd \"$2\"; git fetch --quiet host \"$1\"; git {op} FETCH_HEAD 2>&1; git log -1 --format='%h %s'"
@@ -411,6 +416,10 @@ pub async fn sync(d: &Arc<Daemon>, pocket: &str, rebase: bool) -> R<String> {
             "resolve it inside the pocket (`pocket sh {}`)",
             rec.info.name
         )));
+    }
+    if known.is_some() {
+        let branch = rec.info.branch.as_deref();
+        d.db(|s| s.set_workspace(&rec.info.id, known.as_deref(), branch))?;
     }
     Ok(format!(
         "synced {} with the host's {base}:\n{text}",

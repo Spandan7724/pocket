@@ -22,7 +22,7 @@ expression: "scenes::text(&buf)"
 │                       │ Network     ‹ auto ›                                                 │                       │
 │                       │             auto = pocket.toml or open; full = unfiltered            │                       │
 │                       │ Start       ‹ shell ›                                                │                       │
-│                       │             first session                                            │                       │
+│                       │             first session; agents come from `pocket setup`           │                       │
 │                       │                                                                      │                       │
 │                       │ ⏎ create  ↑↓ field  ←→ choose  Esc cancel                            │                       │
 │                       │                                                                      │                       │

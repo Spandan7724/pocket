@@ -40,7 +40,8 @@ impl Daemon {
         let rec = self.find(name)?;
         let lock = self.op_lock(&rec.info.id);
         let _g = lock.lock().await;
-        self.resume_locked(&self.find(&rec.info.name)?).await?;
+        self.resume_locked(&self.find(&rec.info.name)?, None)
+            .await?;
         Ok(self.info(self.find(&rec.info.name)?))
     }
 
@@ -49,29 +50,43 @@ impl Daemon {
     pub fn wake<'a>(
         self: &'a Arc<Self>,
         name: &'a str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = R<()>> + Send + 'a>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = R<bool>> + Send + 'a>> {
+        self.wake_in(name, None)
+    }
+
+    /// Whether everything in it goes on. If its memory could not be used it was started again,
+    /// with a first session for `t`.
+    pub fn wake_in<'a>(
+        self: &'a Arc<Self>,
+        name: &'a str,
+        t: Option<&'a crate::enter::Terminal>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = R<bool>> + Send + 'a>> {
         Box::pin(async move {
             let rec = self.find(name)?;
             if !matches!(
                 rec.info.state,
                 PocketState::Paused | PocketState::Hibernated
             ) {
-                return Ok(());
+                return Ok(true);
             }
             let lock = self.op_lock(&rec.info.id);
             let _g = lock.lock().await;
-            self.resume_locked(&self.find(&rec.info.name)?).await
+            self.resume_locked(&self.find(&rec.info.name)?, t).await
         })
     }
 
-    async fn resume_locked(self: &Arc<Self>, rec: &PocketRecord) -> R<()> {
+    async fn resume_locked(
+        self: &Arc<Self>,
+        rec: &PocketRecord,
+        t: Option<&crate::enter::Terminal>,
+    ) -> R<bool> {
         match rec.info.state {
             PocketState::Paused => {
                 let live = self.running(rec)?;
-                self.resume_live(rec, &live).await
+                self.resume_live(rec, &live).await.map(|()| true)
             }
-            PocketState::Hibernated => self.resume_hibernated(rec).await.map(|_| ()),
-            _ => Ok(()),
+            PocketState::Hibernated => self.resume_hibernated(rec, t).await,
+            _ => Ok(true),
         }
     }
 
@@ -105,7 +120,11 @@ impl Daemon {
         Ok(())
     }
 
-    async fn resume_hibernated(self: &Arc<Self>, rec: &PocketRecord) -> R<Arc<Live>> {
+    async fn resume_hibernated(
+        self: &Arc<Self>,
+        rec: &PocketRecord,
+        t: Option<&crate::enter::Terminal>,
+    ) -> R<bool> {
         let started = Instant::now();
         let meta = Self::meta(rec);
         let (dir, fp) = meta.hibernation.clone().ok_or_else(|| {
@@ -134,8 +153,9 @@ impl Daemon {
                 .map_err(|e| e.message),
             Err(e) => Err(e.message),
         };
-        let live = match resumed {
-            Ok(l) => l,
+        let goes_on = resumed.is_ok();
+        match resumed {
+            Ok(_) => {}
             Err(why) => {
                 // Unusable (host kernel / VMM / pocket changed, file damaged): boot the disk
                 // instead; running processes are lost, files not.
@@ -146,11 +166,9 @@ impl Daemon {
                 let layers = crate::presets::layers_of(self, &rec.info)?;
                 let live = self.boot(rec, &layers, Launch::Cold).await?;
                 self.db(|s| s.set_image_digest(&rec.info.id, &layers.base.digest))?;
-                self.create_session(&live, Some("shell"), None, 24, 80, None)
-                    .await?;
-                live
+                self.first_session(rec, &live, t).await?;
             }
-        };
+        }
         let _ = self.db(|s| s.touch(&rec.info.id, now_ms()));
         self.set_state(rec, PocketState::Running)?;
         tracing::info!(
@@ -158,7 +176,7 @@ impl Daemon {
             rec.info.name,
             started.elapsed().as_secs_f64() * 1e3
         );
-        Ok(live)
+        Ok(goes_on)
     }
 
     pub async fn hibernate(self: &Arc<Self>, name: &str) -> R<PocketInfo> {

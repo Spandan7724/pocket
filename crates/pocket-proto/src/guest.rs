@@ -180,6 +180,8 @@ pub enum HostReq {
         cwd: String,
         pty: Option<PtySize>,
         user: Option<String>,
+        /// Asked for by the user, not one of pocket's own: `Running` names it.
+        by_user: bool,
     },
     SessionCreate {
         name: String,
@@ -633,6 +635,7 @@ impl Validate for HostMsg {
                 cwd,
                 pty,
                 user: u,
+                ..
             } => {
                 argv(a)?;
                 env(e)?;
@@ -1068,6 +1071,7 @@ mod tests {
                 cwd: "/work".into(),
                 pty: Some(sz()),
                 user: Some("dev".into()),
+                by_user: true,
             },
             HostReq::SessionCreate {
                 name: "claude".into(),

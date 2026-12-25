@@ -97,10 +97,11 @@ pub enum Update {
     Status(String),
     Error(String),
     Prefs(NewSpec),
-    /// What a VM gets that asks for no size.
-    Size {
+    /// From `setup`: what a VM gets that asks for no size, and the agents there are.
+    Settings {
         cpus: u8,
         memory_mib: u32,
+        agents: Vec<String>,
     },
 }
 
@@ -199,6 +200,7 @@ pub struct Wizard {
 /// Fields of the wizard.
 const CPUS: usize = 3;
 const MEMORY: usize = 4;
+const START: usize = 6;
 
 fn names(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
@@ -265,6 +267,8 @@ pub struct App {
     pub prefs: NewSpec,
     /// CPUs and memory from `setup`, once known.
     size: Option<(String, String)>,
+    /// Agents every VM has.
+    agents: Vec<String>,
     pub stat: HashMap<String, Loaded<Shown>>,
     /// Host RAM, for the header.
     pub host_mem: u64,
@@ -313,6 +317,7 @@ impl App {
                 ..Default::default()
             },
             size: None,
+            agents: vec![],
             stat: HashMap::new(),
             host_mem: 0,
             frame_us: 0,
@@ -537,7 +542,12 @@ impl App {
             Update::Status(m) => self.set_status(m, false),
             Update::Error(m) => self.set_status(m, true),
             Update::Prefs(p) => self.prefs = p,
-            Update::Size { cpus, memory_mib } => {
+            Update::Settings {
+                cpus,
+                memory_mib,
+                agents,
+            } => {
+                self.agents = agents;
                 let memory = match memory_mib % 1024 {
                     0 => format!("{}G", memory_mib / 1024),
                     _ => format!("{memory_mib}M"),
@@ -545,6 +555,11 @@ impl App {
                 self.size = Some((cpus.to_string(), memory));
                 let fresh = self.wizard();
                 if let Some(Overlay::Wizard(w)) = &mut self.overlay {
+                    let start = &mut w.fields[START];
+                    if start.choices.len() == 1 {
+                        start.value = fresh.fields[START].value.clone();
+                    }
+                    start.choices = fresh.fields[START].choices.clone();
                     for (i, old) in [(CPUS, &w.size.0), (MEMORY, &w.size.1)] {
                         let f = &mut w.fields[i];
                         let now = &fresh.fields[i];
@@ -1130,9 +1145,16 @@ impl App {
                 },
                 Field {
                     label: "Start",
-                    value: p.agent.clone().unwrap_or_else(|| "shell".into()),
-                    choices: names(&["shell", "claude", "codex", "gemini", "opencode"]),
-                    hint: "first session",
+                    value: p
+                        .agent
+                        .clone()
+                        .filter(|a| self.agents.contains(a))
+                        .unwrap_or_else(|| "shell".into()),
+                    choices: ["shell".to_string()]
+                        .into_iter()
+                        .chain(self.agents.iter().cloned())
+                        .collect(),
+                    hint: "first session; agents come from `pocket setup`",
                 },
             ],
         }

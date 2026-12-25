@@ -307,6 +307,7 @@ impl GuestConn {
                     cwd: req.cwd.into(),
                     pty: None,
                     user: req.user.map(String::from),
+                    by_user: false,
                 },
                 Duration::from_secs(30),
             )

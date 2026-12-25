@@ -256,12 +256,25 @@ pub async fn refresh(live: &Live, info: &RepoInfo) -> R<String> {
 
 /// Makes git compare contents again after the files were replaced. With the sizes of its own
 /// checkout it would call a file modified that differs only in line endings it ignores.
-pub async fn refresh_index(live: &Live) -> R<()> {
-    let script = "cd \"$1\" && git read-tree HEAD && { git update-index -q --refresh || true; }";
+///
+/// `missing`: the paths of [`sparse`]. Without the mark git takes them for deleted, and the next
+/// `commit -a` in the VM would delete them for good.
+pub async fn refresh_index(live: &Live, missing: Vec<u8>) -> R<()> {
+    let script = "cd \"$1\" && git read-tree HEAD && git update-index -z --skip-worktree --stdin \
+                  && { git update-index -q --refresh || true; }";
     let argv = ["/bin/sh", "-c", script, "sh", &live.dir];
-    run(live, &argv, None, "refresh the git index")
+    run(live, &argv, Some(missing), "refresh the git index")
         .await
         .map(drop)
+}
+
+/// [`pocket_git::sparse`], off the async threads.
+pub async fn sparse(folder: &Path) -> R<Vec<u8>> {
+    let folder = folder.to_path_buf();
+    tokio::task::spawn_blocking(move || pocket_git::sparse(&folder))
+        .await
+        .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+        .map_err(|e| err(ErrorCode::Workspace, e.to_string()))
 }
 
 /// The repository's own identity; without one, the one from `setup` holds, which the whole VM has.

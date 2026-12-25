@@ -53,10 +53,14 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 fn terminal(env: &Env, dir: &Path, args: &[&str]) -> Pty {
+    terminal_of(env, dir, args, "xterm-256color")
+}
+
+fn terminal_of(env: &Env, dir: &Path, args: &[&str], term: &str) -> Pty {
     let mut c = env.cmd("pocket");
     c.args(args)
         .current_dir(dir)
-        .env("TERM", "xterm-256color")
+        .env("TERM", term)
         .env("HOME", env.root.join("home"));
     Pty::spawn(c, 40, 120)
 }
@@ -138,8 +142,9 @@ fn a_folder_has_one_vm_and_every_terminal_joins_it() {
     c.write(b"exit\r");
     c.wait_exit(T);
     env.ok(&["stop", "web-app"]);
-    let mut c = terminal(&env, &dir.join("src"), &[]);
+    let mut c = terminal_of(&env, &dir.join("src"), &[], "screen-256color");
     line(&mut c, "echo at=$PWD=", &format!("at={d}/src="));
+    line(&mut c, "echo term=$TERM=", "term=screen-256color=");
     assert_eq!(vms(&env).len(), 1);
     // In the shell the start opened, not in one more beside it.
     let open = env.json(&["sessions", "web-app"]);
@@ -290,6 +295,197 @@ fn a_closed_terminal_leaves_the_command_running_and_pocket_goes_back_to_it() {
     at_prompt(&mut p);
 }
 
+#[test]
+fn discard_takes_back_the_commits_of_the_vm_and_no_others() {
+    let Some(env) = env("commits") else { return };
+    let discard = |p: &mut Pty, say: &str| {
+        p.write(b"exit\r");
+        p.wait_for("[a]pply", 0, T);
+        p.write(b"d\r");
+        p.wait_for(say, 0, T);
+        p.wait_for("[y/N]", 0, T);
+        p.write(b"y\r");
+        p.wait_for("taken back", 0, T);
+        p.wait_exit(T);
+    };
+    let me = "git config user.name V; git config user.email v@example.com";
+
+    // Commits of the host that came by `sync` are not the VM's.
+    let dir = project(&env, "synced");
+    git(&dir, &["init", "-q", "-b", "main"]);
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "first"]);
+    let mut p = terminal(&env, &dir, &[]);
+    at_prompt(&mut p);
+    for n in ["second", "third"] {
+        put(&dir, "host.txt", n);
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", n]);
+    }
+    env.ok(&["sync", "synced", "--commits"]);
+    line(
+        &mut p,
+        &format!(
+            "{me}; echo x > made.txt; git add made.txt; git commit -qm own; echo did $((1 + 1))"
+        ),
+        "did 2",
+    );
+    discard(&mut p, "1 commit made in the VM");
+    let log = env.ok(&["exec", "synced", "--", "git", "log", "--format=%s"]);
+    assert_eq!(log, "third\nsecond\nfirst\n");
+    let state = env.ok(&["exec", "synced", "--", "git", "status", "--short"]);
+    assert_eq!(state, "");
+
+    // A repository without any commit has none afterwards, either.
+    let dir = project(&env, "unborn");
+    git(&dir, &["init", "-q", "-b", "main"]);
+    let mut p = terminal(&env, &dir, &[]);
+    line(
+        &mut p,
+        &format!(
+            "{me}; git add .; git commit -qm a; echo x > made.txt; git add .; git commit -qm b; echo did $((1 + 1))"
+        ),
+        "did 2",
+    );
+    discard(&mut p, "2 commits made in the VM");
+    let o = env.pocket(&["exec", "unborn", "--", "git", "log"]);
+    assert!(!o.status.success(), "{o:?}");
+    let state = env.ok(&["exec", "unborn", "--", "git", "status", "--short"]);
+    assert_eq!(state, "?? a.txt\n?? src/\n");
+}
+
+#[test]
+fn a_sparse_checkout_is_not_a_deletion() {
+    let Some(env) = env("sparse") else { return };
+    let dir = project(&env, "mono");
+    put(&dir, "other/big.txt", "elsewhere\n");
+    git(&dir, &["init", "-q", "-b", "main"]);
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "first"]);
+    git(&dir, &["sparse-checkout", "set", "src"]);
+    assert!(!dir.join("other").exists());
+    let mut p = terminal(&env, &dir, &[]);
+    at_prompt(&mut p);
+    let inside = |cmd: &str| env.ok(&["exec", "mono", "--", "bash", "-c", cmd]);
+    assert_eq!(inside("git status --short; ls -d other || true"), "");
+    inside("echo more >> src/main.txt; git -c user.name=V -c user.email=v@x commit -qam work");
+    assert_eq!(
+        inside(
+            "git show --format= --name-status HEAD; git ls-tree -r --name-only HEAD | grep other"
+        ),
+        "M\tsrc/main.txt\nother/big.txt\n"
+    );
+    env.ok(&["apply", "mono", "--yes"]);
+    assert_eq!(git(&dir, &["status", "--short"]), "M src/main.txt");
+}
+
+#[test]
+fn a_command_of_the_project_and_one_as_root_count_as_work() {
+    let Some(env) = env("work") else { return };
+    let dir = project(&env, "app");
+    put(
+        &dir,
+        "pocket.toml",
+        "version = 1\n[sandbox]\ndefault_session = \"python3\"\n",
+    );
+    let mut p = terminal(&env, &dir, &[]);
+    p.wait_for(">>> ", 0, T);
+    p.write(b"exit()\r");
+    p.wait_exit(T);
+    // It has just begun: the edits still come in.
+    put(&dir, "a.txt", "edited\n");
+    let mut p = terminal(&env, &dir, &[]);
+    let said = p.wait_for(">>> ", 0, T);
+    assert!(
+        said.contains("brought in 1 file you changed since: a.txt"),
+        "{said}"
+    );
+    p.write(b"exit()\r");
+    p.wait_exit(T);
+
+    let mut c = env.cmd("pocket");
+    c.args([
+        "exec",
+        "--root",
+        "app",
+        "--",
+        "sh",
+        "-c",
+        "echo up; sleep 100",
+    ]);
+    let mut at_work = c
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Read::read_exact(at_work.stdout.as_mut().unwrap(), &mut [0u8; 3]).unwrap();
+    let mut p = terminal(&env, &dir, &["sh"]);
+    line(&mut p, "echo x > made.txt; echo did $((1 + 1))", "did 2");
+    let mark = p.mark();
+    p.write(b"exit\r");
+    p.wait_exit(T);
+    let said = p.text_since(mark);
+    assert!(said.contains("still at work in app"), "{said}");
+    at_work.kill().unwrap();
+    at_work.wait().unwrap();
+}
+
+#[test]
+fn ctrl_c_in_a_long_view_leads_back_to_the_question() {
+    let Some(env) = env("pager") else { return };
+    let dir = project(&env, "app");
+    let mut p = terminal(&env, &dir, &[]);
+    line(&mut p, "seq 500 > long.txt; echo did $((1 + 1))", "did 2");
+    p.write(b"exit\r");
+    p.wait_for("[a]pply", 0, T);
+    let mark = p.mark();
+    p.write(b"v\r");
+    p.wait_for("+20", mark, T);
+    p.write(b"\x03");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(p.child.try_wait().unwrap().is_none(), "pocket is gone");
+    let mark = p.mark();
+    p.write(b"q");
+    p.wait_for("[a]pply", mark, T);
+    p.write(b"k\r");
+    assert!(p.wait_exit(T).success());
+}
+
+#[test]
+fn a_vm_whose_memory_is_lost_says_so_and_starts_again() {
+    let Some(env) = env("lost") else { return };
+    let dir = project(&env, "app");
+    let mut p = terminal(&env, &dir, &[]);
+    line(
+        &mut p,
+        "echo saved > ~/saved; sync; sleep 1000 & echo did $((1 + 1))",
+        "did 2",
+    );
+    unsafe { libc::kill(p.child.id() as i32, libc::SIGHUP) };
+    p.wait_exit(T);
+    env.ok(&["hibernate", "app"]);
+    let id = vms(&env)[0]["id"].as_str().unwrap().to_string();
+    let of_vm = env.root.join("data/pocket/pockets").join(id);
+    let saved = std::fs::read_dir(of_vm)
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with("hibernate-"))
+        .unwrap();
+    for f in std::fs::read_dir(saved.path()).unwrap().flatten() {
+        std::fs::remove_file(f.path()).unwrap();
+    }
+    let mut p = terminal(&env, &dir.join("src"), &[]);
+    let d = dir.to_str().unwrap();
+    line(
+        &mut p,
+        "echo at=$PWD=$(cat ~/saved)=",
+        &format!("at={d}/src=saved="),
+    );
+    let said = p.text_since(0);
+    assert!(said.contains("started again from its disk"), "{said}");
+    assert!(!said.contains("back in the session"), "{said}");
+}
+
 struct Ran {
     code: Option<i32>,
     out: Vec<u8>,
@@ -373,7 +569,9 @@ fn run_is_exact_and_leaves_nothing_behind() {
     let r = run(&env, &dir.join("src"), &["ls", "-A"], None);
     assert_eq!(r.out, b"main.txt\n");
 
-    // It ends with the command, whatever that left running.
+    // It ends with the command, whatever that left running, also if that never stops writing.
+    let r = run(&env, &dir, &["yes >&2 & sleep 0.2; echo over"], None);
+    assert_eq!((r.code, r.out.as_slice()), (Some(0), &b"over\n"[..]));
     let t = Instant::now();
     let r = run(&env, &dir, &["sleep 300 & echo done"], None);
     assert_eq!((r.code, r.out.as_slice()), (Some(0), &b"done\n"[..]));
@@ -460,6 +658,17 @@ fn run_ends_with_its_terminal_its_program_and_across_a_new_pocketd() {
     c.wait().unwrap();
     nothing_left(&env);
 
+    // Signals and window sizes reach the command, not pocket.
+    let script = "trap 'echo caught; exit 3' INT; trap 'stty size' WINCH; echo up; while :; do sleep 0.1; done";
+    let mut p = terminal(&env, &dir, &["run", script]);
+    p.wait_for("up", 0, T);
+    p.resize(33, 99);
+    p.wait_for("33 99", 0, T);
+    unsafe { libc::kill(p.child.id() as i32, libc::SIGINT) };
+    p.wait_for("caught", 0, T);
+    assert_eq!(p.wait_exit(T).code(), Some(3));
+    nothing_left(&env);
+
     // Where a server can be reached is said while it runs.
     let mut p = terminal(&env, &dir, &["run", "python3", "-m", "http.server", "8123"]);
     p.wait_for("port 8123 of the VM: http://127.0.0.1:", 0, T);
@@ -504,6 +713,15 @@ fn run_works_in_an_image_without_git() {
 fn only_vms_that_stay_get_logins() {
     let Some(env) = env("nologins") else { return };
     let dir = project(&env, "job");
+    // A made-up login on the host, chosen for VMs.
+    put(
+        &env.root.join("home"),
+        ".mu/auth.json",
+        r#"{"version":1,"providers":{"anthropic":{"type":"apiKey","apiKey":"sk-ant-made-up-0123456789"}}}"#,
+    );
+    let conf = std::fs::read_to_string(env.config()).unwrap();
+    let more = "[tools]\nagents = [\"mu\"]\n[logins]\nagents = [\"mu\"]\n";
+    std::fs::write(env.config(), conf + more).unwrap();
     let o = env.pocket_stdin(
         &[
             "secrets",
@@ -525,6 +743,11 @@ fn only_vms_that_stay_get_logins() {
         let text = String::from_utf8(r.out).unwrap();
         assert!(text.len() > 10 && !text.contains("real-value"), "{text}");
     }
+    let login = "grep -q apiKey ~/.mu/auth.json && echo 1; grep -c made-up ~/.mu/auth.json; true";
+    let r = run(&env, &dir, &["--logins", "--secret", "tok", login], None);
+    assert_eq!(r.out, b"1\n0\n", "{}", r.err);
+    let r = run(&env, &dir, &["ls ~/.mu/auth.json"], None);
+    assert_eq!(r.code, Some(2), "{}", r.err);
     let mut p = terminal(&env, &dir, &[]);
     line(&mut p, "echo ${#MY_TOKEN}-$((7 + 7))", "-14");
     assert!(!p.text_since(0).contains("\n0-14"));

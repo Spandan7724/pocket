@@ -258,6 +258,11 @@ pub fn page(text: &str) {
             .spawn()
     };
     if long && let Ok(mut p) = less() {
+        // Ctrl-C there stops a search; it must not end pocket and leave the pager behind.
+        extern "C" fn nothing(_: libc::c_int) {}
+        let f: extern "C" fn(libc::c_int) = nothing;
+        // SAFETY: a handler that does nothing.
+        let before = unsafe { libc::signal(libc::SIGINT, f as libc::sighandler_t) };
         if let Some(mut i) = p.stdin.take() {
             for l in text.lines() {
                 // The user may have seen enough.
@@ -267,6 +272,8 @@ pub fn page(text: &str) {
             }
         }
         let _ = p.wait();
+        // SAFETY: puts back what was there.
+        unsafe { libc::signal(libc::SIGINT, before) };
         return;
     }
     print_diff(text);

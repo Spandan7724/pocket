@@ -31,6 +31,7 @@ use pocket_proto::rpc::{
 };
 
 use crate::client::Client;
+use crate::diff::printable_text;
 use crate::error::{CliError, Result};
 
 #[derive(Parser)]
@@ -224,7 +225,7 @@ enum Cmd {
         #[arg(required = true)]
         pockets: Vec<String>,
         /// Don't ask for confirmation.
-        #[arg(long, short)]
+        #[arg(long, short, visible_alias = "yes", visible_short_alias = 'y')]
         force: bool,
     },
     /// Show what a VM changed.
@@ -1978,17 +1979,21 @@ fn config_pull(c: &mut Client, pocket: &str, yes: bool, j: bool) -> Result<u8> {
         );
         for ch in &changes {
             let state = if ch.host.is_none() { "new" } else { "modified" };
-            println!("── ~/{} ({state})", ch.path);
+            println!("── ~/{} ({state})", printable_text(&ch.path));
             if !ch.risky.is_empty() {
-                println!("   ⚠ touches: {}", ch.risky.join(", "));
+                println!("   ⚠ touches: {}", printable_text(&ch.risky.join(", ")));
             }
             if let Some(b) = &ch.blocked {
-                println!("   ✗ skipped: {b}");
+                println!("   ✗ skipped: {}", printable_text(b));
                 continue;
             }
             print!(
                 "{}",
-                diff::unified(ch.host.as_deref().unwrap_or(""), &ch.guest, 3)
+                printable_text(&diff::unified(
+                    ch.host.as_deref().unwrap_or(""),
+                    &ch.guest,
+                    3
+                ))
             );
             println!();
         }
@@ -2021,7 +2026,7 @@ fn config_pull(c: &mut Client, pocket: &str, yes: bool, j: bool) -> Result<u8> {
         json(&written);
     } else {
         for w in written {
-            println!("wrote ~/{}", w.path);
+            println!("wrote ~/{}", printable_text(&w.path));
         }
     }
     Ok(0)

@@ -82,6 +82,7 @@ fn sealed_guest_refuses_everything_until_the_restore_hook() {
             cwd: "/".into(),
             pty: None,
             user: None,
+            by_user: true,
         },
         HostReq::AuthorizeAttach {
             session: "s".into(),

@@ -51,11 +51,17 @@ pub async fn enter(
                 PocketState::Running => {}
                 PocketState::Paused | PocketState::Hibernated => {
                     progress("waking the VM");
-                    d.wake(&r.info.name).await?;
+                    if !d.wake_in(&r.info.name, Some(&t)).await? {
+                        fresh = true;
+                        progress(
+                            "note: its memory could not be used, as pocket or this machine's \
+                             kernel is another one now; it was started again from its disk",
+                        );
+                    }
                 }
                 _ => {
                     progress("starting the VM");
-                    d.start_in(&r.info.name, Some(&t.at)).await?;
+                    d.start_in(&r.info.name, Some(&t)).await?;
                     fresh = true;
                 }
             }
@@ -81,9 +87,14 @@ pub async fn enter(
     };
     let rec = d.find(&name)?;
     let live = d.running(&rec)?;
+    // Before there is a session with the project's own command: that one has just begun.
+    let running = if fresh {
+        vec![]
+    } else {
+        programs(&live).await?
+    };
     let (session, old) = session(d, &rec, &live, &folder, &t, fresh).await?;
     lease.hand(d, &live.id, &session);
-    let running = programs(&live).await?;
     Ok(Entered {
         pocket: d.info(d.find(&name)?),
         session,

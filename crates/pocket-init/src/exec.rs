@@ -19,7 +19,7 @@ const CHUNK: usize = 32 * 1024;
 
 struct Entry {
     pid: i32,
-    root: bool,
+    by_user: bool,
     stdin: Option<File>,
     outputs: Vec<(File, bool)>, // (fd, is_stderr)
     pty: Option<File>,
@@ -46,6 +46,7 @@ pub fn start(
     cwd: &str,
     pty: Option<PtySize>,
     user: Option<&str>,
+    by_user: bool,
 ) -> Result<u32, GuestError> {
     let io = |e: std::io::Error| GuestError::new(ErrorKind::Io, e.to_string());
     let mut execs = EXECS.lock().unwrap_or_else(|e| e.into_inner());
@@ -62,7 +63,7 @@ pub fn start(
             let (child, status) = spawn(argv, env, cwd, Stdio3::Pty(slave), user)?;
             Entry {
                 pid: child.id() as i32,
-                root: user.is_none(),
+                by_user,
                 stdin: None,
                 outputs: vec![(master.try_clone().map_err(io)?, false)],
                 pty: Some(master),
@@ -76,7 +77,7 @@ pub fn start(
             let stdin = File::from(std::os::fd::OwnedFd::from(child.stdin.take().unwrap()));
             Entry {
                 pid: child.id() as i32,
-                root: user.is_none(),
+                by_user,
                 stdin: Some(stdin),
                 outputs: vec![(out, false), (err, true)],
                 pty: None,
@@ -114,7 +115,7 @@ pub fn attach_io(id: u64, conn: File) {
     let Ok(out_conn) = conn.try_clone() else {
         return;
     };
-    if !e.root {
+    if e.by_user {
         let mut l = ATTACHED.lock().unwrap_or_else(|e| e.into_inner());
         l.push((id, e.pid));
     }
@@ -166,11 +167,16 @@ pub fn attach_io(id: u64, conn: File) {
         .retain(|(i, _)| *i != id);
 }
 
+/// The most a pipe holds on Linux without privileges.
+const MAX_PIPE: usize = 1 << 20;
+
 /// Ends with the command. What it left running may hold its output open for ever; from then on
 /// that is read and dropped, so that nothing there breaks on a closed pipe.
 fn pump_output(mut outputs: Vec<(File, bool)>, status: Receiver<ExitStatus>, conn: File) {
     let mut buf = vec![0u8; CHUNK];
     let mut ended: Option<ExitStatus> = None;
+    // Of what is still in the pipes then, at most this much: something may go on writing.
+    let mut rest = MAX_PIPE;
     while !outputs.is_empty() {
         if ended.is_none() {
             ended = status.try_recv().ok();
@@ -208,6 +214,9 @@ fn pump_output(mut outputs: Vec<(File, bool)>, status: Receiver<ExitStatus>, con
             match f.read(&mut buf) {
                 Ok(0) | Err(_) => closed.push(i), // EIO on a pty master = all slaves closed
                 Ok(n) => {
+                    if ended.is_some() {
+                        rest = rest.saturating_sub(n);
+                    }
                     let data = buf[..n].to_vec();
                     let msg = if *is_err {
                         ExecOut::Stderr(data)
@@ -222,6 +231,9 @@ fn pump_output(mut outputs: Vec<(File, bool)>, status: Receiver<ExitStatus>, con
         }
         for i in closed.into_iter().rev() {
             outputs.remove(i);
+        }
+        if rest == 0 {
+            break;
         }
     }
     if let Some(st) = ended.or_else(|| status.recv().ok()) {

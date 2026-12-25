@@ -61,6 +61,21 @@ pub fn unified(a: &str, b: &str, ctx: usize) -> String {
     out
 }
 
+/// Text of a VM for a terminal: control characters, and those that turn the reading direction,
+/// are written out, so that no line can hide another.
+pub fn printable_text(t: &str) -> String {
+    let mut out = String::with_capacity(t.len());
+    for c in t.chars() {
+        let turns = matches!(c as u32, 0x200e | 0x200f | 0x202a..=0x202e | 0x2066..=0x2069);
+        if turns || (c.is_control() && c != '\n' && c != '\t') {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
