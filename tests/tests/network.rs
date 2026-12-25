@@ -344,7 +344,10 @@ fn what_no_answer_can_open_is_not_asked_about() {
         let o = env.pocket(&["allow", &vm, to]);
         assert!(!o.status.success());
         let said = String::from_utf8_lossy(&o.stderr);
-        assert!(said.contains("no VM can reach it"), "{said}");
+        assert!(
+            said.contains("stays blocked") && said.contains("--net full"),
+            "{said}"
+        );
     }
 }
 

@@ -445,7 +445,11 @@ impl Daemon {
             {
                 return Err(err(
                     ErrorCode::BadRequest,
-                    format!("{ip} is {why}: no VM can reach it, whatever is allowed"),
+                    format!("{ip} is {why}, which stays blocked whatever is allowed"),
+                )
+                .hint(
+                    "for a model server on this computer: `pocket config --model-port PORT`; \
+                     a VM made with `--net full` has a network without any filter",
                 ));
             }
             rules.push(rule);
