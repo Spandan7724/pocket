@@ -254,25 +254,13 @@ pub fn forget_all() {
     let _ = sys::kill(-1, libc::SIGKILL);
     // Until it is gone, a process holds its folder, and the project is about to move.
     let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while anyone_left() && std::time::Instant::now() < end {
+    loop {
+        crate::reaper::reap_all();
+        if !sys::has_children() || std::time::Instant::now() >= end {
+            break;
+        }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-}
-
-fn anyone_left() -> bool {
-    let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
-    all.filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
-        .filter(|pid| *pid > 2)
-        .filter_map(|pid| std::fs::read_to_string(format!("/proc/{pid}/stat")).ok())
-        .any(|stat| holds_something(&stat))
-}
-
-/// Neither a kernel thread (a child of 2) nor one that only waits to be reaped.
-fn holds_something(stat: &str) -> bool {
-    // The name before it may have any character, also a parenthesis.
-    let mut rest = stat.rsplit(") ").next().unwrap_or("").split(' ');
-    let (state, parent) = (rest.next(), rest.next());
-    !matches!(state, None | Some("" | "Z" | "X")) && parent != Some("2")
 }
 
 struct Token {
@@ -403,18 +391,4 @@ pub fn attach(name: &str, size: PtySize, replay: bool, token: &[u8], conn: File)
 
 fn detach(s: &Session, id: u64) {
     s.state().clients.retain(|(c, _)| *c != id);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_dead_process_or_a_kernel_thread_holds_nothing() {
-        assert!(holds_something("41 (postgres) S 30 41 41 0"));
-        assert!(holds_something("41 (a) Z 2 (b) R 1 41 41 0"));
-        assert!(!holds_something("41 (postgres) Z 30 41 41 0"));
-        assert!(!holds_something("9 (kworker/0:1) I 2 0 0 0"));
-        assert!(!holds_something(""));
-    }
 }

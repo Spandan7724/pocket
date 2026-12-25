@@ -310,6 +310,18 @@ pub fn unblock_all_signals() -> io::Result<()> {
     }
 }
 
+/// For init this means any process at all, as everyone's parent is a child of init or was one.
+/// Kernel threads are not, and the many of them make a walk through `/proc` slow.
+pub fn has_children() -> bool {
+    // SAFETY: an all-zero siginfo is valid, and with WNOWAIT nothing is reaped.
+    let r = unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let how = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT | libc::__WALL;
+        libc::waitid(libc::P_ALL, 0, &mut info, how)
+    };
+    r == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ECHILD)
+}
+
 pub fn wait_signal() -> libc::c_int {
     let set = handled_sigset();
     loop {
@@ -422,5 +434,36 @@ pub fn pump(mut from: impl std::io::Read, mut to: impl std::io::Write) -> io::Re
         to.write_all(&buf[..n])?;
         to.flush()?;
         total += n as u64;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_process_without_children_knows_it() {
+        // SAFETY: the new process makes only plain system calls and ends without cleanup.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            let before = has_children();
+            // SAFETY: as above.
+            let child = unsafe { libc::fork() };
+            if child == 0 {
+                // SAFETY: as above.
+                unsafe { libc::_exit(0) };
+            }
+            // Also one that has ended, until it is reaped.
+            let during = has_children();
+            // SAFETY: a null status is allowed.
+            unsafe { libc::waitpid(child, std::ptr::null_mut(), 0) };
+            let right = !before && during && !has_children();
+            // SAFETY: as above.
+            unsafe { libc::_exit(if right { 0 } else { 1 }) };
+        }
+        let mut status = -1;
+        // SAFETY: a valid status pointer.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert_eq!(status, 0);
     }
 }

@@ -60,18 +60,25 @@ pub fn guest_env(hooks: &PocketHooks) -> Vec<(String, String)> {
     v
 }
 
+/// Every new VM waits for this. A bundle is replaced and not added to: for that, the overlay would
+/// first copy all of it to the VM's disk and wait for the disk.
 const CA_SCRIPT: &str = r#"set -e
-mkdir -p /etc/pocket
-cat > /etc/pocket/ca.crt
-chmod 644 /etc/pocket/ca.crt
-key=$(sed -n 2p /etc/pocket/ca.crt)
-add() { if [ -f "$1" ] && ! grep -qF "$key" "$1"; then { echo; cat /etc/pocket/ca.crt; } >> "$1"; fi; }
+umask 022
+# The second place is for certificate packages installed or updated later, on Debian and Alpine.
+mkdir -p /etc/pocket /usr/local/share/ca-certificates
+tee /usr/local/share/ca-certificates/pocket-ca.crt > /etc/pocket/ca.crt
+{ read -r key; read -r key; } < /etc/pocket/ca.crt
+add() {
+  if [ -f "$1" ] && ! grep -qF "$key" "$1"; then
+    { cat "$1"; echo; cat /etc/pocket/ca.crt; } > "$1.pocket"
+    mv -f "$1.pocket" "$1"
+  fi
+}
 for b in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
-  add "$(readlink -f "$b" 2>/dev/null || echo "$b")"
+  if [ -L "$b" ]; then b=$(readlink -f "$b" 2>/dev/null || echo "$b"); fi
+  add "$b"
 done
-# For certificate packages installed or updated later: Debian and Alpine, then Red Hat.
-mkdir -p /usr/local/share/ca-certificates
-cp /etc/pocket/ca.crt /usr/local/share/ca-certificates/pocket-ca.crt
+# The same for Red Hat.
 if [ -d /etc/pki ]; then
   mkdir -p /etc/pki/ca-trust/source/anchors
   cp /etc/pocket/ca.crt /etc/pki/ca-trust/source/anchors/pocket-ca.crt
