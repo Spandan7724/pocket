@@ -370,6 +370,21 @@ impl Daemon {
         }
     }
 
+    /// When the VM is gone. They hold only its name, which another VM may have next.
+    pub fn drop_approvals(&self, pocket: &str) {
+        let gone: Vec<Pending> = {
+            let mut q = self.approvals.lock().unwrap();
+            q.extract_if(.., |p| p.info.pocket == pocket).collect()
+        };
+        for p in gone {
+            self.emit(Event::ApprovalDone {
+                id: p.info.id,
+                pocket: p.info.pocket,
+                decision: Decision::Deny,
+            });
+        }
+    }
+
     pub fn approvals_for(&self, pocket: Option<&str>) -> Vec<ApprovalInfo> {
         self.approvals
             .lock()

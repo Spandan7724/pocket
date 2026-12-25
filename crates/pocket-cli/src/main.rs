@@ -331,6 +331,7 @@ enum Cmd {
         /// Allow for the VM's lifetime (network requests).
         #[arg(long = "vm", alias = "pocket")]
         pocket: bool,
+        /// Refuse it.
         #[arg(long)]
         deny: bool,
     },
@@ -1781,7 +1782,7 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
                 for a in &list {
                     println!("{:>5}  {:<20} {}", a.id, a.pocket, describe_approval(a));
                 }
-                println!("\nanswer with `pocket approve ID [--pocket|--deny]`");
+                println!("\nanswer with `pocket approve ID [--vm|--deny]`");
             }
             Ok(0)
         }

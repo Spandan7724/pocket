@@ -305,6 +305,28 @@ fn every_connection_is_logged_and_strict_stays_strict() {
     );
 }
 
+/// An answer to it would go to another VM whose name begins with the same letters.
+#[test]
+fn a_request_goes_with_its_vm() {
+    let Some(a) = kvm_or_skip() else { return };
+    let env = Env::new("requests", a.system.parent().unwrap());
+    let one = format!("asks-{}", std::process::id());
+    let two = format!("{one}-2");
+    for vm in [&one, &two] {
+        new(&env, vm, ("--preset", "test"), &["--net", "strict"]);
+        env.pocket(&["exec", vm, "--", "sh", "-c", &get("example.com", 80)]);
+    }
+    let all = env.json(&["approvals"]);
+    let all = all.as_array().unwrap();
+    let old = all.iter().find(|r| r["pocket"] == one.as_str()).unwrap();
+    env.ok(&["rm", &one, "--force"]);
+    let o = env.pocket(&["approve", &old["id"].to_string(), "--vm"]);
+    assert!(!o.status.success(), "its VM is gone");
+    let left = env.json(&["approvals"]);
+    let left = left.as_array().unwrap();
+    assert!(!left.is_empty() && left.iter().all(|r| r["pocket"] == two.as_str()));
+}
+
 #[test]
 fn a_port_check_does_not_keep_the_vm_awake() {
     let Some(a) = kvm_or_skip() else { return };

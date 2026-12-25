@@ -926,7 +926,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("a / P", "apply / pull request (Diff tab)"),
     (
         "o A D",
-        "allow once · allow for pocket · deny (Network tab)",
+        "allow once · allow for the VM · deny (Network tab)",
     ),
     ("o", "open forwarded port (Ports tab)"),
     ("/", "filter"),

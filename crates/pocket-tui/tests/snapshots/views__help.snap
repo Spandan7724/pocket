@@ -19,7 +19,7 @@ expression: "scenes::text(&buf)"
 │                        │ p / H       pause–resume / hibernate                               │                        │
 │                        │ s / x       stop–start / remove (asks first)                       │                        │
 │                        │ a / P       apply / pull request (Diff tab)                        │                        │
-│                        │ o A D       allow once · allow for pocket · deny (Network tab)     │                        │
+│                        │ o A D       allow once · allow for the VM · deny (Network tab)     │                        │
 │                        │ o           open forwarded port (Ports tab)                        │                        │
 │                        │ /           filter                                                 │                        │
 │                        │ : Ctrl-P    command palette                                        │                        │

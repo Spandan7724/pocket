@@ -2121,6 +2121,7 @@ impl Daemon {
             })?;
         self.db(|s| s.delete_pocket(&rec.info.id))?;
         crate::project::forget(self, rec);
+        self.drop_approvals(&rec.info.name);
         self.emit(Event::PocketState {
             name: rec.info.name.clone(),
             from: rec.info.state.clone(),
