@@ -124,7 +124,7 @@ pub async fn fetch(d: &Arc<Daemon>, rec: &PocketRecord, uncommitted: bool) -> R<
         let refs = pocket_git::pocket_refs(&repo, &rec.info.name).map_err(ws_err)?;
         if !refs.iter().any(|(r, _)| *r == branch) {
             return Err(ws_err(format!(
-                "the pocket has no branch {branch} (it has: {})",
+                "the VM has no branch {branch} (it has: {})",
                 refs.iter()
                     .map(|(r, _)| r.as_str())
                     .collect::<Vec<_>>()

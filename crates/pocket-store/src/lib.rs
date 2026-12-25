@@ -187,14 +187,6 @@ pub struct TemplateRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PolicyRule {
-    pub kind: String,
-    pub pattern: String,
-    pub action: String,
-    pub source: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretRecord {
     pub name: String,
     pub provider: String,
@@ -463,33 +455,6 @@ impl Store {
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         Ok((3..).find(|c| !used.contains(c)).unwrap())
-    }
-
-    pub fn set_policies(&self, pocket_id: &str, rules: &[PolicyRule]) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM policies WHERE pocket_id = ?1", [pocket_id])?;
-        for r in rules {
-            self.conn.execute(
-                "INSERT INTO policies (pocket_id, kind, pattern, action, source) VALUES (?1,?2,?3,?4,?5)",
-                params![pocket_id, r.kind, r.pattern, r.action, r.source],
-            )?;
-        }
-        Ok(())
-    }
-
-    pub fn policies(&self, pocket_id: &str) -> Result<Vec<PolicyRule>> {
-        let mut st = self.conn.prepare(
-            "SELECT kind, pattern, action, source FROM policies WHERE pocket_id = ?1 ORDER BY rowid",
-        )?;
-        let rows = st.query_map([pocket_id], |r| {
-            Ok(PolicyRule {
-                kind: r.get(0)?,
-                pattern: r.get(1)?,
-                action: r.get(2)?,
-                source: r.get(3)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn log_net(&self, pocket_id: &str, e: &NetEntry) -> Result<()> {
@@ -907,7 +872,7 @@ mod tests {
     }
 
     #[test]
-    fn images_and_policies() {
+    fn images() {
         let s = Store::open_in_memory().unwrap();
         s.insert_pocket(&rec("a", 3)).unwrap();
         let img = ImageRecord {
@@ -942,13 +907,5 @@ mod tests {
             s.pocket("a").unwrap().unwrap().info.image_digest,
             "sha256:2"
         );
-        let rules = vec![PolicyRule {
-            kind: "domain".into(),
-            pattern: "*.github.com".into(),
-            action: "allow".into(),
-            source: "cli".into(),
-        }];
-        s.set_policies("id-a", &rules).unwrap();
-        assert_eq!(s.policies("id-a").unwrap(), rules);
     }
 }

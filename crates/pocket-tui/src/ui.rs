@@ -156,7 +156,7 @@ fn empty_state(f: &mut Frame, app: &App, area: Rect) {
         Line::from(vec![
             Span::raw("Press "),
             Span::styled("n", t.key()),
-            Span::raw(" to create your first pocket"),
+            Span::raw(" to create your first VM"),
         ]),
         Line::styled("or run `pocket` in a project folder", t.dim()),
     ];
