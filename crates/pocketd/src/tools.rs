@@ -246,7 +246,12 @@ pub async fn ensure(
     if let Some(i) = presets::find_version(d, NAME, &digest)? {
         return Ok(Some(i));
     }
-    let _one = d.builds.lock().await;
+    let _one = d.builds.turn(progress).await;
+    let say = |s: &str| {
+        d.builds.tell(s);
+        progress(s)
+    };
+    let progress: &(dyn Fn(&str) + Send + Sync) = &say;
     if let Some(i) = presets::find_version(d, NAME, &digest)? {
         return Ok(Some(i));
     }

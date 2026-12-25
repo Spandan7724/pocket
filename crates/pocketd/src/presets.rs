@@ -370,13 +370,61 @@ async fn from_registry(
     })
 }
 
+/// Images are made one at a time: two commands wanting the same one make it once.
+pub struct Builds {
+    one: tokio::sync::Mutex<()>,
+    says: tokio::sync::watch::Sender<String>,
+}
+
+impl Default for Builds {
+    fn default() -> Builds {
+        Builds {
+            one: Default::default(),
+            says: tokio::sync::watch::Sender::new(String::new()),
+        }
+    }
+}
+
+impl Builds {
+    /// Whoever has to wait hears what the other one is told.
+    pub async fn turn(&self, progress: &(dyn Fn(&str) + Send + Sync)) -> impl Drop + '_ {
+        if let Ok(turn) = self.one.try_lock() {
+            self.says.send_replace(String::new());
+            return turn;
+        }
+        let mut says = self.says.subscribe();
+        says.mark_changed();
+        let mine = self.one.lock();
+        tokio::pin!(mine);
+        loop {
+            tokio::select! {
+                biased;
+                turn = &mut mine => return turn,
+                _ = says.changed() => {
+                    let s = says.borrow_and_update().clone();
+                    progress(if s.is_empty() { "waiting for another installation" } else { &s });
+                }
+            }
+        }
+    }
+
+    pub fn tell(&self, s: &str) {
+        self.says.send_replace(s.into());
+    }
+}
+
 pub async fn pull(
     d: &Arc<Daemon>,
     name: &str,
     progress: &(dyn Fn(&str) + Send + Sync),
 ) -> R<Image> {
     if let Some(r) = reference(name) {
-        let _one = d.builds.lock().await;
+        let _one = d.builds.turn(progress).await;
+        let say = |s: &str| {
+            d.builds.tell(s);
+            progress(s)
+        };
+        let progress: &(dyn Fn(&str) + Send + Sync) = &say;
         let img = from_registry(d, r, progress).await?;
         let size_bytes = std::fs::metadata(&img.path).map(|m| m.len()).unwrap_or(0);
         d.db(|s| {
@@ -407,7 +455,12 @@ pub async fn pull(
         )
         .hint(format!("available: {}", names().join(", ")))
     })?;
-    let _one = d.builds.lock().await;
+    let _one = d.builds.turn(progress).await;
+    let say = |s: &str| {
+        d.builds.tell(s);
+        progress(s)
+    };
+    let progress: &(dyn Fn(&str) + Send + Sync) = &say;
     if let Ok(img) = resolve(d, name) {
         return Ok(img);
     }
@@ -552,6 +605,12 @@ fn megabytes(n: u64) -> String {
     }
 }
 
+/// For every curl of an install step, also in installers from elsewhere: a connection that died
+/// gives no error, and curl would wait for it for ever.
+const CURL: &str = r#"CURL_HOME=$(mktemp -d) && export CURL_HOME &&
+printf '%s\n' connect-timeout=20 speed-limit=1000 speed-time=30 retry=5 > "$CURL_HOME/.curlrc"
+"#;
+
 async fn build(
     d: &Arc<Daemon>,
     name: &str,
@@ -612,7 +671,8 @@ async fn build(
             let what = format!("{} ({} of {count})", step.what, n + 1);
             progress(&what);
             let before = received.received.load(Ordering::Relaxed);
-            let argv = ["/bin/bash", "-c", step.script];
+            let script = [CURL, step.script].concat();
+            let argv = ["/bin/bash", "-c", &script];
             let r = live.guest.exec(
                 ExecReq {
                     argv: &argv,
@@ -711,6 +771,53 @@ mod hold_tests {
             (FORMAT, &made[..16]),
             ("2", "0f1224403fdea930"),
             "bump FORMAT, then put the new values here"
+        );
+    }
+
+    #[test]
+    fn a_download_that_stalls_is_tried_again() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut open = vec![];
+            for n in 0..9 {
+                let mut c = server.accept().unwrap().0;
+                let _ = c.read(&mut [0; 1024]);
+                let body: &[u8] = if n == 0 { b"" } else { b"whole" };
+                let head = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";
+                let _ = c.write_all(&[head, body].concat());
+                open.push(c);
+            }
+        });
+        let curl = CURL.replace("speed-time=30", "speed-time=1");
+        assert_ne!(curl, CURL);
+        let o = std::process::Command::new("timeout")
+            .args(["20", "bash", "-c"])
+            .arg(format!("{curl}curl -fsSL {url}; rm -r \"$CURL_HOME\""))
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout), "whole", "{o:?}");
+    }
+
+    #[tokio::test]
+    async fn who_waits_for_an_installation_hears_what_it_does() {
+        let b = Arc::new(Builds::default());
+        let turn = b.turn(&|s| panic!("{s}")).await;
+        let heard = Arc::new(std::sync::Mutex::new(vec![]));
+        let (b2, h) = (b.clone(), heard.clone());
+        let waits = tokio::spawn(async move {
+            let _turn = b2.turn(&|s| h.lock().unwrap().push(s.to_string())).await;
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        b.tell("installing mu (1 of 2)");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waits.is_finished());
+        drop(turn);
+        waits.await.unwrap();
+        assert_eq!(
+            *heard.lock().unwrap(),
+            ["waiting for another installation", "installing mu (1 of 2)"]
         );
     }
 

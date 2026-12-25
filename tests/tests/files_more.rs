@@ -441,6 +441,12 @@ fn an_apply_gets_to_its_end_and_an_update_does_not_break_it() {
     assert!(!waits.wait().unwrap().success());
     assert_eq!(file("late.txt"), "", "begun while pocketd ended");
     assert_eq!((&*file("new.txt"), &*file("a.txt")), ("new\n", "changed\n"));
+    // The list and the diff speak of the same: what is not in the folder yet.
+    assert_eq!(env.ok(&["diff", &vm, "--stat"]).trim(), "no changes");
+    sh(&env, &vm, "echo more > more.txt");
+    let list = env.ok(&["diff", &vm, "--stat"]);
+    assert_eq!(list.trim(), "new      more.txt");
+    sh(&env, &vm, "rm more.txt");
     assert_eq!(
         env.ok(&["diff", &vm]).trim(),
         "no changes",

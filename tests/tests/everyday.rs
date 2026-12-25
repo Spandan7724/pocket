@@ -379,6 +379,58 @@ fn a_sparse_checkout_is_not_a_deletion() {
     assert_eq!(git(&dir, &["status", "--short"]), "M src/main.txt");
 }
 
+/// Both sides changed one line; and somebody puts the VM to sleep from another window.
+#[test]
+fn what_is_brought_in_is_named_and_sleep_is_no_error() {
+    let Some(env) = env("named") else { return };
+    let dir = project(&env, "app");
+    let mut p = terminal(&env, &dir, &[]);
+    at_prompt(&mut p);
+    line(&mut p, "echo inside > a.txt; echo did $((4 + 4))", "did 8");
+    p.write(b"exit\r");
+    p.wait_for("[a]pply", 0, T);
+    p.write(b"k\r");
+    p.wait_exit(T);
+
+    let enter = |answer: &str| {
+        put(&dir, "a.txt", &format!("outside, then {answer}\n"));
+        put(&dir, "b.txt", &format!("changed for {answer}\n"));
+        let mut p = terminal(&env, &dir, &[]);
+        p.wait_for("(q quits)", 0, T);
+        p.write(format!("{answer}\r").as_bytes());
+        p
+    };
+    let mut p = enter("v");
+    p.wait_for("brought in 1 file you changed since: b.txt", 0, T);
+    at_prompt(&mut p);
+    p.write(b"exit\r");
+    p.wait_for("[a]pply", 0, T);
+    p.write(b"k\r");
+    p.wait_exit(T);
+    let mut p = enter("m");
+    p.wait_for("brought in 2 files you changed since: b.txt, a.txt", 0, T);
+    at_prompt(&mut p);
+
+    let mark = p.mark();
+    env.ok(&["hibernate", "app"]);
+    p.wait_for("[app was put to sleep · `pocket` here wakes it", mark, T);
+    assert_eq!(p.wait_exit(T).code(), Some(0));
+    let mut p = terminal(&env, &dir, &[]);
+    line(&mut p, "cat a.txt; echo did $((4 + 5))", "did 9");
+    assert!(p.text_since(0).contains("outside, then m"));
+
+    for _ in 0..5 {
+        env.ok(&["stop", "app"]);
+        let said = p.wait_for("`pocket` here starts it again]", 0, T);
+        assert!(said.contains("[app was stopped"), "{said}");
+        p.wait_exit(T);
+        let vm = &env.json(&["ls"])[0];
+        assert_eq!(vm["state"], "Stopped", "{vm}");
+        p = terminal(&env, &dir, &[]);
+        at_prompt(&mut p);
+    }
+}
+
 #[test]
 fn a_command_of_the_project_and_one_as_root_count_as_work() {
     let Some(env) = env("work") else { return };

@@ -238,10 +238,10 @@ enum Cmd {
         #[arg(long)]
         commits: bool,
         /// With --commits: and what is not.
-        #[arg(long, hide = true)]
+        #[arg(long, hide = true, requires = "commits")]
         uncommitted: bool,
-        /// With --commits: only a summary.
-        #[arg(long, hide = true)]
+        /// Only the list of files.
+        #[arg(long)]
         stat: bool,
     },
     /// Bring a VM's changes into your folder. Asks where you both changed the same thing.
@@ -1642,11 +1642,11 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
         Cmd::Diff {
             pocket,
             commits: false,
-            uncommitted: false,
-            stat: false,
+            uncommitted: _,
+            stat,
         } => {
             let p = resolve_pocket(c, &pocket)?;
-            review::diff(c, &p, j)
+            review::diff(c, &p, stat, j)
         }
         Cmd::Diff {
             pocket,

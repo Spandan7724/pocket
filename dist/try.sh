@@ -77,9 +77,17 @@ say "setup"
 vm 'pocket doctor'
 vm 'time pocket setup --yes --agents none --memory 1G' 2>&1 | tail -40
 say "use"
-vm 'mkdir -p app && cd app && echo one > a.txt && pocket run "cat a.txt; head -1 /etc/os-release; id -un; curl -sSo /dev/null -w \"%{http_code}\n\" https://example.com"'
+vm 'mkdir -p app && cd app && echo one > a.txt && pocket run "cat a.txt; head -1 /etc/os-release; id -un; curl --max-time 20 --retry 3 --retry-all-errors -sSo /dev/null -w \"%{http_code}\n\" https://example.com"'
 vm 'cd app && pocket new box --folder . --detach && pocket exec box -- sh -c "echo two >> a.txt" &&
     pocket diff box | cat && pocket apply box --yes && cat a.txt && pocket hibernate box && pocket exec box -- cat a.txt'
+if [ -s "$tmp/said" ]; then
+  say "the install script again, as for an update"
+  # The VM has to have a network afterwards without another command of pocket.
+  vm 'cd app && pocket start box >/dev/null && before=$(pgrep -x pocketd) &&
+      curl -fsSL http://10.0.2.2:8123/install.sh | sh >/dev/null && pocket daemon status &&
+      test "$(pgrep -x pocketd)" != "$before" &&
+      pocket exec box -- sh -c "cat a.txt; curl --max-time 20 --retry 3 --retry-all-errors -sSo /dev/null -w \"%{http_code}\n\" https://example.com"'
+fi
 say "logging out"
 # systemd ends what is the user's 10 s after the last login is over.
 vm 'cd app && pocket start box >/dev/null && pocket exec box -- sh -c "echo kept > last.txt" && loginctl show-user me -p Linger'

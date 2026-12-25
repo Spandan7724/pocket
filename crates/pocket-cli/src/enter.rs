@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use pocket_proto::rpc::{
-    Entered, FolderReview, PocketInfo, PocketKind, Request, Response, ReviewOf,
+    Entered, FolderReview, Pick, PocketInfo, PocketKind, PocketState, Request, Response, ReviewOf,
 };
 
 use crate::attach::{self, Left};
@@ -155,17 +155,24 @@ fn bring_in(c: &mut Client, name: &str, running: &[String]) -> Result<()> {
         eprintln!("· nothing brought in; `pocket sync` asks again");
         return Ok(());
     };
-    review::write(c, name, &r, ReviewOf::Sync, picks)?;
-    let first: Vec<&str> = r.changes.iter().take(3).map(|c| c.path.as_str()).collect();
-    let more = if r.changes.len() > 3 { ", …" } else { "" };
+    let taken = r.conflicts.iter().zip(&picks);
+    let taken = taken.filter(|(_, p)| **p != Pick::Vm).map(|(c, _)| &c.path);
+    let all: Vec<&str> = r
+        .changes
+        .iter()
+        .map(|c| &c.path)
+        .chain(taken)
+        .map(|p| &**p)
+        .collect();
+    review::write(c, name, &r, ReviewOf::Sync, picks.clone())?;
+    if all.is_empty() {
+        return Ok(());
+    }
+    let more = if all.len() > 3 { ", …" } else { "" };
     eprintln!(
         "· brought in {} you changed since: {}{more}",
-        files(n),
-        if first.is_empty() {
-            r.conflicts[0].path.clone()
-        } else {
-            first.join(", ")
-        }
+        files(all.len()),
+        all[..all.len().min(3)].join(", ")
     );
     Ok(())
 }
@@ -182,7 +189,21 @@ pub fn leave(c: &mut Client, name: &str, end: &Left) -> Result<()> {
     if p.repo_path.is_none() || p.kind == PocketKind::Legacy {
         return Ok(());
     }
+    // A hangup, or an error below: perhaps somebody stopped the VM. Asking it would start it.
+    let stopped = || {
+        let is = attach::ended_as(name) == Some(PocketState::Stopped);
+        if is {
+            eprintln!("[{name} was stopped · its files are kept, `pocket` here starts it again]");
+        }
+        is
+    };
+    if end.code > 128 && stopped() {
+        return Ok(());
+    }
     if let Err(e) = questions(c, &p) {
+        if e.code != "invalid_state" && stopped() {
+            return Ok(());
+        }
         eprintln!("· {}", e.message);
         if let Some(h) = e.hint {
             eprintln!("  {h}");

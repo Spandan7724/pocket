@@ -42,17 +42,21 @@ pub fn of(c: &mut Client, pocket: &str, want: ReviewOf) -> Result<FolderReview> 
     }
 }
 
-pub fn diff(c: &mut Client, pocket: &str, json: bool) -> Result<u8> {
+pub fn diff(c: &mut Client, pocket: &str, stat: bool, json: bool) -> Result<u8> {
     let r = of(c, pocket, ReviewOf::Diff)?;
     if json {
         println!("{}", serde_json::to_string(&r).unwrap());
         return Ok(0);
     }
-    print_diff(r.diff.as_deref().unwrap_or_default());
+    if stat {
+        list(&r);
+    } else {
+        print_diff(r.diff.as_deref().unwrap_or_default());
+    }
     if r.changes.is_empty() && r.conflicts.is_empty() {
         println!("no changes");
     }
-    if !r.conflicts.is_empty() {
+    if !stat && !r.conflicts.is_empty() {
         println!("\nYou both changed these; `pocket apply {pocket}` asks which to keep:");
         for c in &r.conflicts {
             println!("  {}  {}", c.path, c.why);

@@ -121,6 +121,17 @@ fn refused(what: &str) -> pocket_proto::rpc::RpcError {
     .hint("try again later; or build it here with `url = \"off\"` under [downloads] in config.toml")
 }
 
+/// Without the address, which is already named.
+fn short(e: &pocket_image::oci::ImageError) -> String {
+    match e {
+        pocket_image::oci::ImageError::Http { msg, .. } if msg == "timeout: connect" => {
+            "it does not answer".into()
+        }
+        pocket_image::oci::ImageError::Http { msg, .. } => msg.clone(),
+        e => e.to_string(),
+    }
+}
+
 /// The manifest, if it is signed and for what was asked.
 fn checked(m: &[u8], sig: &[u8], key: &[u8], name: &str, version: &str, arch: &str) -> R<Manifest> {
     if !signed(m, sig, key) {
@@ -159,6 +170,9 @@ pub async fn get(
         let url = format!("{dir}/{file}");
         tokio::task::spawn_blocking(move || download::small(&url, MAX_MANIFEST))
     };
+    let host = at.url.split("://").nth(1).unwrap_or(&at.url);
+    let host = host.split('/').next().unwrap_or(host);
+    progress(&format!("downloading the base system from {host}"));
     let (m, sig) = tokio::join!(small("manifest.json"), small("manifest.json.sig"));
     let gone = |e: tokio::task::JoinError| err(ErrorCode::Internal, e.to_string());
     let (m, sig) = match (m.map_err(gone)?, sig.map_err(gone)?) {
@@ -170,7 +184,8 @@ pub async fn get(
         (Ok(_), Ok(None)) => return Err(refused("its description has no signature")),
         (Err(e), _) | (_, Err(e)) => {
             progress(&format!(
-                "note: the base system cannot be downloaded ({e}); building it here"
+                "note: the base system cannot be downloaded from {host} ({}); building it here",
+                short(&e)
             ));
             return Ok(false);
         }

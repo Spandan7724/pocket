@@ -44,6 +44,7 @@ pub struct VmArgs {
     /// Copy the folder without asking, even if it is very large.
     #[arg(long, short)]
     yes: bool,
+    /// The most CPUs it uses.
     #[arg(long)]
     cpus: Option<u8>,
     /// Memory, e.g. 4G or 2048M.

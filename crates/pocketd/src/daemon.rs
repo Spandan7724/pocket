@@ -140,7 +140,7 @@ pub struct Daemon {
     /// Host-side traffic per pocket id (proxy streams, port forwards): idle detection.
     activity: Mutex<HashMap<String, Arc<Activity>>>,
     /// Images are built one at a time: two commands wanting the same one build it once.
-    pub builds: tokio::sync::Mutex<()>,
+    pub builds: presets::Builds,
     pub holds: Arc<presets::Holds>,
     pub pool: crate::pool::Pool,
     pub room: crate::memory::Room,
@@ -2548,11 +2548,15 @@ pub fn names_a_site(rule: &str) -> bool {
 /// Environment for every guest process. Unless everything `direct` works anyway, HTTP(S) goes
 /// through the in-guest proxy, which can say why something was blocked.
 fn guest_env(direct: bool) -> Vec<(String, String)> {
+    let mut v = vec![
+        ("POCKET".to_string(), "1".to_string()),
+        // The project is a mount of its own: uv cannot link to it, and warns at every install.
+        ("UV_LINK_MODE".into(), "copy".into()),
+    ];
     if direct {
-        return vec![("POCKET".into(), "1".into())];
+        return v;
     }
     let url = format!("http://127.0.0.1:{GUEST_PROXY_PORT}");
-    let mut v = vec![];
     for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
         v.push((k.to_string(), url.clone()));
     }
@@ -2565,7 +2569,6 @@ fn guest_env(direct: bool) -> Vec<(String, String)> {
         "NODE_OPTIONS".into(),
         "--disable-warning=UNDICI-EHPA".into(),
     ));
-    v.push(("POCKET".into(), "1".into()));
     v
 }
 

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use pocket_proto::frame::{recv, send};
 use pocket_proto::guest::{AttachIn, AttachOut, ExitStatus, MAX_CHUNK, PtySize, StreamOpen};
-use pocket_proto::rpc::{Request, Response};
+use pocket_proto::rpc::{PocketState, Request, Response};
 
 use crate::client::Client;
 use crate::error::{CliError, Result};
@@ -735,6 +735,18 @@ pub fn attach_to(
             }
             End::Lost(why) => {
                 drop(guard);
+                if ended_as(pocket) == Some(PocketState::Hibernated) {
+                    let back = if folder {
+                        "`pocket` here".into()
+                    } else {
+                        format!("`pocket attach {pocket}:{name}`")
+                    };
+                    eprintln!("[{pocket} was put to sleep · {back} wakes it and brings you back]");
+                    return Ok(Left {
+                        code: 0,
+                        exited: false,
+                    });
+                }
                 return Err(
                     CliError::new("guest", 8, format!("lost the session: {why}")).hint(format!(
                         "check `pocket ls`; reattach with `pocket attach {pocket}:{name}`"
@@ -743,6 +755,25 @@ pub fn attach_to(
             }
         }
     }
+}
+
+/// What became of the VM, if that is why a session ended. pocketd notes it a moment after the
+/// session is gone. `None` if it still runs, or is no more.
+pub fn ended_as(pocket: &str) -> Option<PocketState> {
+    for _ in 0..30 {
+        let mut c = Client::connect_existing()?;
+        let Ok(Response::Pockets(all)) = c.request(Request::List) else {
+            return None;
+        };
+        let now = all
+            .into_iter()
+            .find(|p| p.name == pocket || p.id == pocket)?;
+        if now.state != PocketState::Running {
+            return Some(now.state);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    None
 }
 
 fn leave_guest_screen() {

@@ -195,12 +195,12 @@ fn tree(f: &mut Frame, app: &mut App, area: Rect) {
     let t = app.theme;
     let title = if app.filtering || !app.filter.is_empty() {
         Line::from(vec![
-            Span::styled(" POCKETS ", t.title()),
+            Span::styled(" VMS ", t.title()),
             Span::styled(format!("/{}", app.filter), t.accent()),
             Span::raw(if app.filtering { "▏ " } else { " " }),
         ])
     } else {
-        Line::styled(" POCKETS ", t.title())
+        Line::styled(" VMS ", t.title())
     };
     let b = block(&t, title, !app.interact);
     let inner = b.inner(area);

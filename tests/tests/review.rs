@@ -229,9 +229,9 @@ fn review_loop_escape_tests_guardrails_and_ssh_rewrite() {
         d.contains("+two") && d.contains("b.txt") && !d.contains("c.txt"),
         "{d}"
     );
-    let st = env.ok(&["diff", &n, "--stat"]);
+    let st = env.ok(&["diff", &n, "--commits", "--stat"]);
     assert!(st.contains("b.txt") && st.contains("changed"), "{st}");
-    let du = env.ok(&["diff", &n, "--uncommitted"]);
+    let du = env.ok(&["diff", &n, "--commits", "--uncommitted"]);
     assert!(
         du.contains("c.txt") && du.contains("+changed") && du.contains("b.txt"),
         "{du}"
