@@ -738,7 +738,7 @@ pub async fn snapshot_pocket(
     }
     .await;
     let resumed = d.backend.resume(&live.vm).await;
-    let mut m = Daemon::meta(&d.find(&rec.info.name)?);
+    let mut m = Daemon::meta(&d.again(rec)?);
     m.restore_generation += 1;
     let mid = m.machine_id.clone().unwrap_or_else(|| "0".repeat(32));
     let hook = crate::daemon::restore_hook(

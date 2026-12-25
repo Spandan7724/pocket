@@ -502,7 +502,6 @@ impl Daemon {
         Ok(())
     }
 
-    /// Exact name, else a unique prefix.
     /// The VM with exactly this name or id. Programs must not reach another one by accident.
     pub fn find_exact(&self, name: &str) -> R<PocketRecord> {
         if let Some(r) = self.db(|s| s.pocket(name))? {
@@ -522,7 +521,7 @@ impl Daemon {
         let all = self.db(|s| s.pockets())?;
         let m: Vec<_> = all
             .into_iter()
-            .filter(|r| r.info.name.starts_with(name))
+            .filter(|r| !name.is_empty() && r.info.name.starts_with(name))
             .collect();
         match m.len() {
             1 => Ok(m.into_iter().next().unwrap()),
@@ -540,6 +539,45 @@ impl Daemon {
             )
             .hint("type more of the name")),
         }
+    }
+
+    /// The same VM after waiting, for its lock or for an answer. Its name may belong to another
+    /// one by now, or be the beginning of another one's.
+    pub fn again(&self, rec: &PocketRecord) -> R<PocketRecord> {
+        let all = self.db(|s| s.pockets())?;
+        all.into_iter()
+            .find(|r| r.info.id == rec.info.id)
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::NotFound,
+                    format!("VM {} was removed meanwhile", rec.info.name),
+                )
+            })
+    }
+
+    /// Deleting takes the whole name.
+    fn find_whole(&self, name: &str) -> R<PocketRecord> {
+        let e = match self.find_exact(name) {
+            Err(e) if e.code == ErrorCode::NotFound => e,
+            r => return r,
+        };
+        let all = self.db(|s| s.pockets())?;
+        let like: Vec<_> = all
+            .iter()
+            .map(|r| r.info.name.as_str())
+            .filter(|n| !name.is_empty() && n.starts_with(name))
+            .collect();
+        Err(match like[..] {
+            [] => e.hint("`pocket ls` lists VMs"),
+            _ => err(
+                ErrorCode::NotFound,
+                format!(
+                    "no VM named {name:?}, only {}; nothing was removed",
+                    like.join(", ")
+                ),
+            )
+            .hint("type the whole name to remove a VM"),
+        })
     }
 
     pub(crate) fn info(&self, mut r: PocketRecord) -> PocketInfo {
@@ -965,7 +1003,7 @@ impl Daemon {
             if pooled.is_none() {
                 progress(if restored { "restoring" } else { "booting" });
             }
-            let rec = self.find(&name)?;
+            let rec = self.again(&rec)?;
             let launch = match (pooled.take(), &snap) {
                 (Some(p), _) => {
                     crate::pool::claimed(self, &p.id);
@@ -1032,7 +1070,7 @@ impl Daemon {
                 run_setup(&live, setup).await?;
             }
             if setup.is_some() || (tools.worth_keeping() && !from_template) {
-                let copied = Self::meta(&self.find(&name)?).copied_in();
+                let copied = Self::meta(&self.again(&rec)?).copied_in();
                 if let (Some(what), Some(_), Some(_)) = (&copied, template, setup) {
                     progress(&format!(
                         "note: the next VM of this project runs setup again: this one holds {what}, \
@@ -1079,8 +1117,7 @@ impl Daemon {
                     crate::templates::ensure_background(self, &preset, &layers, shape, account);
                 }
                 self.pool.kick();
-                let r = self.find(&name)?;
-                Ok(self.info(r))
+                Ok(self.info(self.again(&rec)?))
             }
             Err(e) => {
                 tracing::warn!("{name}: creation failed: {}", e.message);
@@ -1097,7 +1134,7 @@ impl Daemon {
                         let end = text.get(from..).unwrap_or_default();
                         tracing::warn!("{name}: the end of its VM's log:\n{end}");
                     }
-                    if let Err(e) = self.remove_locked(&self.find(&name)?).await {
+                    if let Err(e) = self.remove_locked(&self.again(&rec)?).await {
                         tracing::warn!("{name}: remove what is left of it: {}", e.message);
                     }
                     return Err(e);
@@ -1537,7 +1574,7 @@ impl Daemon {
             let unfinished = rec.info.state == PocketState::Creating
                 && matches!(rec.info.kind, PocketKind::Folder);
             if unfinished || crate::lease::is_over(&rec) {
-                if let Err(e) = self.remove(&rec.info.name).await {
+                if let Err(e) = self.remove(&rec.info.id).await {
                     tracing::warn!("{}: remove: {}", rec.info.name, e.message);
                 }
                 continue;
@@ -1643,14 +1680,14 @@ impl Daemon {
         )
         .await?;
         if let Some((pkey, shape, layers, preset)) = snapshot {
-            let rec = self.find(&live.name)?;
+            let rec = self.find_exact(&live.id)?;
             match crate::templates::snapshot_pocket(
                 self, live, &rec, pkey, shape, layers, preset, "project", None, of,
             )
             .await
             {
                 Ok(()) => {
-                    let mut m = Self::meta(&self.find(&live.name)?);
+                    let mut m = Self::meta(&self.find_exact(&live.id)?);
                     m.snapshot_template = Some(pkey.to_string());
                     m.template = Some(key.to_string());
                     let _ = self.save_meta(&live.id, &m);
@@ -1675,7 +1712,7 @@ impl Daemon {
             .resume(&live.vm)
             .await
             .map_err(|e| err(ErrorCode::Vmm, e.to_string()))?;
-        let logins = Self::meta(&self.find(&live.name)?).stand_ins();
+        let logins = Self::meta(&self.find_exact(&live.id)?).stand_ins();
         let saved = copied.map_err(|e| e.to_string()).and_then(|m| {
             crate::templates::publish_disk(&tmp, tpl, &logins, of.incomplete)
                 .map(|()| m)
@@ -1846,18 +1883,17 @@ impl Daemon {
         let rec = self.find_exact(&id)?;
         if self.live(&id).is_some() || rec.info.state == PocketState::Hibernated {
             drop(_g);
-            return self.resume(&rec.info.name).await;
+            return self.resume(&id).await;
         }
-        self.start_locked(&rec.info.name, Some(t)).await
+        self.start_locked(rec, Some(t)).await
     }
 
     /// `first`: the terminal of its first session, if there is to be one at all.
     pub(crate) async fn start_locked(
         self: &Arc<Self>,
-        name: &str,
+        rec: PocketRecord,
         first: Option<Option<&Terminal>>,
     ) -> R<PocketInfo> {
-        let rec = self.find(name)?;
         let layers = presets::layers_of(self, &rec.info)?;
         self.end_leftover(&rec).await?;
         let rec = self.with_wanted(rec)?;
@@ -1868,7 +1904,7 @@ impl Daemon {
             self.first_session(&rec, &live, t).await?;
         }
         self.set_state(&rec, PocketState::Running)?;
-        Ok(self.info(self.find(&rec.info.name)?))
+        Ok(self.info(self.again(&rec)?))
     }
 
     pub async fn first_session(
@@ -1929,9 +1965,10 @@ impl Daemon {
         reset: bool,
     ) -> R<PocketInfo> {
         crate::setup::check_size(cpus, memory_mib)?;
-        let lock = self.op_lock(&self.find(name)?.info.id);
-        let _g = lock.lock().await;
         let rec = self.find(name)?;
+        let lock = self.op_lock(&rec.info.id);
+        let _g = lock.lock().await;
+        let rec = self.again(&rec)?;
         let mut meta = Self::meta(&rec);
         if reset {
             (meta.own_cpus, meta.own_memory_mib) = (None, None);
@@ -1943,7 +1980,8 @@ impl Daemon {
                 return Err(err(
                     ErrorCode::BadRequest,
                     format!(
-                        "{name} has a disk of {}, and a disk can only grow",
+                        "{} has a disk of {}, and a disk can only grow",
+                        rec.info.name,
                         crate::setup::size(now)
                     ),
                 )
@@ -1963,7 +2001,7 @@ impl Daemon {
         meta.own_cpus = cpus.or(meta.own_cpus);
         meta.own_memory_mib = memory_mib.or(meta.own_memory_mib);
         self.save_meta(&rec.info.id, &meta)?;
-        Ok(self.info(self.find(&rec.info.name)?))
+        Ok(self.info(self.again(&rec)?))
     }
 
     /// Tells a VM which host port answers inside (V34). Whether it does is decided on the
@@ -2033,7 +2071,7 @@ impl Daemon {
         let rec = self.find(name)?;
         let lock = self.op_lock(&rec.info.id);
         let _g = lock.lock().await;
-        self.stop_locked(&self.find(&rec.info.name)?).await
+        self.stop_locked(&self.again(&rec)?).await
     }
 
     pub(crate) async fn stop_locked(self: &Arc<Self>, rec: &PocketRecord) -> R<PocketInfo> {
@@ -2051,14 +2089,14 @@ impl Daemon {
         self.save_meta(&rec.info.id, &m)?;
         self.set_state(rec, PocketState::Stopped)?;
         crate::images::spawn_auto(self);
-        Ok(self.info(self.find(&rec.info.name)?))
+        Ok(self.info(self.again(rec)?))
     }
 
     pub async fn remove(self: &Arc<Self>, name: &str) -> R<()> {
-        let rec = self.find(name)?;
+        let rec = self.find_whole(name)?;
         let lock = self.op_lock(&rec.info.id);
         let _g = lock.lock().await;
-        self.remove_locked(&rec).await
+        self.remove_locked(&self.again(&rec)?).await
     }
 
     pub(crate) async fn remove_locked(self: &Arc<Self>, rec: &PocketRecord) -> R<()> {
@@ -2149,7 +2187,7 @@ impl Daemon {
     /// Where a folder of the host is inside; the project's top for one outside of it. An empty
     /// folder is not part of the project's files, so it may have to be made.
     pub async fn dir_inside(&self, live: &Live, at: Option<&Path>) -> R<String> {
-        let rec = self.find(&live.name)?;
+        let rec = self.find_exact(&live.id)?;
         let below = match (&rec.info.repo_path, at) {
             (Some(top), Some(at)) => at
                 .canonicalize()

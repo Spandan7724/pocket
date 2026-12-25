@@ -589,12 +589,18 @@ fn include(c: &mut Client, paths: Vec<PathBuf>, remove: bool, j: bool) -> Result
     Ok(0)
 }
 
-/// `.` = the VM of the current folder, or else the newest one with a copy of it.
+/// `.` = the VM of the current folder, or else the newest one with a copy of it. The beginning of a
+/// name becomes the whole one, and the user reads which VM that is.
 fn resolve_pocket(c: &mut Client, p: &str) -> Result<String> {
+    let list = pockets(c)?;
     if p != "." {
+        if let [only] = begins_with(&list, p)[..] {
+            eprintln!("note: {p} is the VM {}", only.name);
+            return Ok(only.name.clone());
+        }
+        // Whole, or pocketd says what is wrong with it.
         return Ok(p.to_string());
     }
-    let list = pockets(c)?;
     let root = project_folder(&list)?;
     list.into_iter()
         .filter(|p| p.repo_path.as_deref() == Some(root.as_path()))
@@ -604,6 +610,40 @@ fn resolve_pocket(c: &mut Client, p: &str) -> Result<String> {
             CliError::new("not_found", 3, format!("no VM for {}", root.display()))
                 .hint("`pocket` makes one; `pocket ls` lists those you have")
         })
+}
+
+/// VMs that `p` is only the beginning of; none if there is one it names.
+fn begins_with<'a>(list: &'a [PocketInfo], p: &str) -> Vec<&'a PocketInfo> {
+    if p.is_empty() || list.iter().any(|v| v.name == p || v.id == p) {
+        return vec![];
+    }
+    list.iter().filter(|v| v.name.starts_with(p)).collect()
+}
+
+/// For deleting, where the beginning of a name is not enough.
+fn whole_pocket(c: &mut Client, p: &str) -> Result<PocketInfo> {
+    let p = match p {
+        "." => resolve_pocket(c, p)?,
+        _ => p.to_string(),
+    };
+    let list = pockets(c)?;
+    let like: Vec<_> = begins_with(&list, &p)
+        .iter()
+        .map(|v| v.name.as_str())
+        .collect();
+    let e = match like[..] {
+        [] => CliError::new("not_found", 3, format!("no VM named {p:?}"))
+            .hint("`pocket ls` lists VMs"),
+        _ => CliError::new(
+            "not_found",
+            3,
+            format!("no VM named {p:?}, only {}", like.join(", ")),
+        )
+        .hint("type the whole name to remove a VM"),
+    };
+    let by_name = list.iter().position(|v| v.name == p);
+    let i = by_name.or_else(|| list.iter().position(|v| v.id == p));
+    i.map(|i| list[i].clone()).ok_or(e)
 }
 
 fn json<T: serde::Serialize>(v: &T) {
@@ -1564,7 +1604,8 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
         }
         Cmd::Rm { pockets, force } => {
             for p in pockets {
-                let p = resolve_pocket(c, &p)?;
+                let vm = whole_pocket(c, &p)?;
+                let p = vm.name;
                 if !force {
                     let q = format!(
                         "remove {p}? Its disk, sessions and any work not applied to the host are lost"
@@ -1574,7 +1615,7 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
                             .hint("confirm interactively, or pass --force"));
                     }
                 }
-                c.request(Request::Remove { pocket: p.clone() })?;
+                c.request(Request::Remove { pocket: vm.id })?;
                 if !j {
                     println!("removed {p}");
                 }

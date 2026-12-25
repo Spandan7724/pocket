@@ -602,3 +602,25 @@ fn sleep_saves_what_programs_need_and_not_the_cache() {
         "{after}"
     );
 }
+
+/// The beginning of a name is enough to use a VM, which is then named, but never to delete one.
+#[test]
+fn only_a_whole_name_deletes_a_vm() {
+    let Some(env) = env("names", "") else { return };
+    for n in ["app", "app-1"] {
+        assert!(new(&env, n).status.success());
+    }
+    env.ok(&["rm", "-f", "app"]);
+    let o = env.pocket(&["rm", "-f", "app"]);
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(3), "{said}");
+    assert!(said.contains("app-1"), "{said}");
+    let o = env.pocket(&["exec", "ap", "--", "echo", "here"]);
+    assert_eq!(o.stdout, b"here\n");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("app-1"));
+    let o = env.pocket(&["kill", "ap:shell"]);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("app-1:shell"));
+    let id = env.json(&["ls"])[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(env.ok(&["rm", "-f", &id]), "removed app-1\n");
+    assert_eq!(env.json(&["ls"]).as_array().unwrap().len(), 0);
+}

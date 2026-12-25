@@ -207,6 +207,45 @@ async fn connection(
     Ok(())
 }
 
+/// The VM a request is about, as somebody typed it.
+fn vm_of(req: &mut Request) -> Option<&mut String> {
+    match req {
+        Request::ProjectTools { pocket, .. }
+        | Request::Busy { pocket }
+        | Request::Resize { pocket, .. }
+        | Request::Stop { pocket }
+        | Request::Start { pocket }
+        | Request::Exec { pocket, .. }
+        | Request::SessionCreate { pocket, .. }
+        | Request::SessionList { pocket, .. }
+        | Request::SessionKill { pocket, .. }
+        | Request::AttachAuthorize { pocket, .. }
+        | Request::NetLog { pocket, .. }
+        | Request::ConfigPull { pocket, .. }
+        | Request::Diff { pocket, .. }
+        | Request::Apply { pocket, .. }
+        | Request::Review { pocket, .. }
+        | Request::ApplyFiles { pocket, .. }
+        | Request::Undo { pocket }
+        | Request::Pr { pocket, .. }
+        | Request::Sync { pocket, .. }
+        | Request::NetAllow { pocket, .. }
+        | Request::NetDeny { pocket, .. }
+        | Request::Ports { pocket }
+        | Request::PortAdd { pocket, .. }
+        | Request::PasteImage { pocket, .. }
+        | Request::Pause { pocket }
+        | Request::Resume { pocket }
+        | Request::Hibernate { pocket }
+        | Request::CopyIn { pocket, .. }
+        | Request::CopyOut { pocket, .. }
+        | Request::Save { pocket, .. }
+        | Request::SshPrepare { pocket, .. } => Some(pocket),
+        // `Remove` takes a whole name only.
+        _ => None,
+    }
+}
+
 /// Requests that need the pocket's guest resume a paused or hibernated pocket first.
 fn wakes(req: &Request) -> Option<&str> {
     match req {
@@ -241,7 +280,7 @@ fn wakes(req: &Request) -> Option<&str> {
 
 async fn handle(
     d: &Arc<Daemon>,
-    req: Request,
+    mut req: Request,
     lease: &Lease,
     progress: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<Response, RpcError> {
@@ -250,6 +289,10 @@ async fn handle(
         Request::NewPocket(_) | Request::Enter { .. } | Request::Start { .. }
     ) {
         d.say_old_chatgpt(progress);
+    }
+    if let Some(vm) = vm_of(&mut req) {
+        // Looked up once: later the same letters could lead to another VM.
+        *vm = d.find(vm)?.info.id;
     }
     if let Some(p) = wakes(&req)
         && !d.wake(p).await?

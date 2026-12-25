@@ -101,6 +101,7 @@ async fn guest_test_dir(live: &crate::daemon::Live, p: &str) -> R<bool> {
 pub async fn copy_in(d: &Arc<Daemon>, pocket: &str, src: &Path, dst: &str) -> R<String> {
     let rec = d.find(pocket)?;
     let live = d.running(&rec)?;
+    let pocket = &rec.info.name;
     let src = src
         .canonicalize()
         .map_err(io_err(format!("{}", src.display())))?;
@@ -220,6 +221,7 @@ pub async fn stream_stdin(
 pub async fn copy_out(d: &Arc<Daemon>, pocket: &str, src: &str, dst: &Path) -> R<String> {
     let rec = d.find(pocket)?;
     let live = d.running(&rec)?;
+    let pocket = &rec.info.name;
     let src = guest_path(&live.dir, src)?;
     let (parent, base) = split(&src);
     if base.is_empty() {

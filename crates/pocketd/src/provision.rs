@@ -289,7 +289,7 @@ pub async fn provision(
 /// made before, for its other VMs may not be meant to have them.
 /// Answers with what the user should know about them.
 pub async fn settings(d: &Arc<Daemon>, live: &crate::daemon::Live) -> R<Vec<String>> {
-    let rec = d.find(&live.name)?;
+    let rec = d.find_exact(&live.id)?;
     let mut meta = Daemon::meta(&rec);
     let mut notes = vec![];
     if meta.provisioned {

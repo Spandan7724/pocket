@@ -275,12 +275,9 @@ async fn sleep(
     }
     progress(&format!("note: {} sleeps to make room", rec.info.name));
     tracing::info!("{}: idle; sleeps to make room", rec.info.name);
-    let rec = d.find(&rec.info.name)?;
+    let rec = d.again(rec)?;
     d.hibernate_now(&rec, turn).await?;
-    Ok(matches!(
-        d.find(&rec.info.name)?.info.state,
-        PocketState::Hibernated
-    ))
+    Ok(matches!(d.again(&rec)?.info.state, PocketState::Hibernated))
 }
 
 #[cfg(test)]

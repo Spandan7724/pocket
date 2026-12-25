@@ -64,7 +64,7 @@ impl Lease {
         }
         s.vms.push(p.id.clone());
         drop(s);
-        if let Ok(rec) = d.find(&p.name) {
+        if let Ok(rec) = d.find_exact(&p.id) {
             watch(d, &rec);
         }
     }
@@ -111,7 +111,7 @@ fn remove(d: &Arc<Daemon>, id: String, why: &'static str) {
             return;
         }
         tracing::info!("{}: {why}", rec.info.name);
-        if let Err(e) = d.remove(&rec.info.name).await {
+        if let Err(e) = d.remove(&rec.info.id).await {
             tracing::warn!("{}: remove: {}", rec.info.name, e.message);
         }
     });
@@ -182,7 +182,7 @@ fn end_at(d: &Arc<Daemon>, id: String, at: u64) {
             return;
         };
         tracing::info!("{}: its time is up", rec.info.name);
-        if let Err(e) = d.remove(&rec.info.name).await {
+        if let Err(e) = d.remove(&rec.info.id).await {
             tracing::warn!("{}: remove: {}", rec.info.name, e.message);
         }
     });

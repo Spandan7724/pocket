@@ -32,7 +32,7 @@ impl Daemon {
             live.paused.store(true, Ordering::SeqCst);
             self.set_state(&rec, PocketState::Paused)?;
         }
-        Ok(self.info(self.find(&rec.info.name)?))
+        Ok(self.info(self.again(&rec)?))
     }
 
     /// Resumes a paused or hibernated pocket (no-op when running).
@@ -40,9 +40,8 @@ impl Daemon {
         let rec = self.find(name)?;
         let lock = self.op_lock(&rec.info.id);
         let _g = lock.lock().await;
-        self.resume_locked(&self.find(&rec.info.name)?, Some(None))
-            .await?;
-        Ok(self.info(self.find(&rec.info.name)?))
+        self.resume_locked(&self.again(&rec)?, Some(None)).await?;
+        Ok(self.info(self.again(&rec)?))
     }
 
     /// Makes a pocket runnable for a request that needs its guest (attach, exec, diff…).
@@ -72,8 +71,7 @@ impl Daemon {
             }
             let lock = self.op_lock(&rec.info.id);
             let _g = lock.lock().await;
-            self.resume_locked(&self.find(&rec.info.name)?, Some(t))
-                .await
+            self.resume_locked(&self.again(&rec)?, Some(t)).await
         })
     }
 
@@ -204,7 +202,7 @@ impl Daemon {
         let Ok(_g) = lock.try_lock() else {
             return Ok(());
         };
-        let rec = self.find_exact(&rec.info.id)?;
+        let rec = self.again(rec)?;
         if rec.info.state == PocketState::Paused && can_sleep(self, &rec).await? {
             self.hibernate_now(&rec, turn).await?;
         }
@@ -215,7 +213,7 @@ impl Daemon {
         let rec = self.find(name)?;
         let lock = self.op_lock(&rec.info.id);
         let _g = lock.lock().await;
-        self.hibernate_locked(&self.find(&rec.info.name)?).await
+        self.hibernate_locked(&self.again(&rec)?).await
     }
 
     pub async fn hibernate_locked(self: &Arc<Self>, rec: &PocketRecord) -> R<PocketInfo> {
@@ -299,7 +297,7 @@ impl Daemon {
             started.elapsed(),
             crate::templates::du(&dir) >> 20
         );
-        Ok(self.info(self.find(&rec.info.name)?))
+        Ok(self.info(self.again(&rec)?))
     }
 }
 
@@ -453,7 +451,7 @@ impl Drop for Reserved<'_> {
 const QUIET_TICKS: u32 = 5;
 
 pub async fn can_sleep(d: &Daemon, rec: &PocketRecord) -> R<bool> {
-    let rec = d.find(&rec.info.name)?;
+    let rec = d.again(rec)?;
     if rec.info.state == PocketState::Paused {
         return Ok(d.activity(&rec.info.id).open.load(Ordering::SeqCst) == 0);
     }
@@ -494,7 +492,7 @@ pub fn spawn_idle_manager(d: &Arc<Daemon>) {
                         let (s, idle) = signals(&d, rec, &live).await;
                         if !s.active() && pause_ms > 0 && idle >= Duration::from_millis(pause_ms) {
                             tracing::info!("{}: idle for {:.0?}; pausing", rec.info.name, idle);
-                            if let Err(e) = d.pause(&rec.info.name).await {
+                            if let Err(e) = d.pause(&rec.info.id).await {
                                 tracing::warn!("{}: idle pause: {}", rec.info.name, e.message);
                             }
                         }

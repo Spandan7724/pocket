@@ -79,7 +79,7 @@ async fn look(d: &Arc<Daemon>, old: &PocketRecord) -> R<()> {
     let (id, name) = (&old.info.id, &old.info.name);
     let lock = d.op_lock(id);
     let _guard = lock.lock().await;
-    let rec = d.find(name)?;
+    let rec = d.again(old)?;
     if (&rec.info.state, rec.info.last_active_at) != (&old.info.state, old.info.last_active_at) {
         return Ok(());
     }
@@ -90,16 +90,16 @@ async fn look(d: &Arc<Daemon>, old: &PocketRecord) -> R<()> {
     let _reserved = crate::lifecycle::Reserved::new(d, id);
     // Without a first session: what the project starts on its own is for its user.
     let whole = match rec.info.state {
-        PocketState::Stopped => d.start_locked(name, None).await.map(|_| false)?,
+        PocketState::Stopped => d.start_locked(rec.clone(), None).await.map(|_| false)?,
         _ => d.resume_locked(&rec, None).await?,
     };
-    let work = crate::project::unapplied(d, name).await;
+    let work = crate::project::unapplied(d, id).await;
     // Tests come back in the middle of a look, which may take less than a tenth of a second.
     let hold = std::env::var("POCKETD_TEST_LOOK").ok();
     if let Some(ms) = hold.and_then(|v| pocket_proto::rpc::parse_duration_ms(&v)) {
         tokio::time::sleep(Duration::from_millis(ms)).await;
     }
-    let now = d.find(name)?;
+    let now = d.again(&rec)?;
     if matches!(work, Ok(None)) {
         tracing::info!("{name}: unused for long and without unapplied changes; removed");
         return d.remove_locked(&now).await;
@@ -113,7 +113,7 @@ async fn look(d: &Arc<Daemon>, old: &PocketRecord) -> R<()> {
     back?;
     if let Some(why) = work? {
         tracing::info!("{name}: unused for long, but kept: {why}");
-        let mut meta = Daemon::meta(&d.find(name)?);
+        let mut meta = Daemon::meta(&d.again(&rec)?);
         meta.kept_since = Some(rec.info.last_active_at);
         d.save_meta(id, &meta)?;
     }

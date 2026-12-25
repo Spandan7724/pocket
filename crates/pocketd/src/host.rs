@@ -132,15 +132,17 @@ impl Daemon {
         let uds = live.vm.vsock_uds.clone();
         let activity = self.activity(&live.id);
         let (d, name) = (Arc::downgrade(self), live.name.clone());
+        let id = live.id.clone();
         let task = tokio::spawn(async move {
             while let Ok((tcp, _)) = l.accept().await {
                 let busy = activity.begin();
                 let (uds, d, name) = (uds.clone(), d.clone(), name.clone());
+                let id = id.clone();
                 tokio::spawn(async move {
                     let _busy = busy;
                     // A connection to a paused pocket's port resumes it.
                     if let Some(d) = d.upgrade()
-                        && let Err(e) = d.wake(&name).await
+                        && let Err(e) = d.wake(&id).await
                     {
                         tracing::warn!("{name}: resume for port {guest}: {}", e.message);
                     }
@@ -405,10 +407,11 @@ impl Daemon {
             })?;
             q.remove(i)
         };
-        if decision != Decision::Deny {
+        let vm = match decision {
+            Decision::Deny => String::new(),
             // Else the beginning of another VM's name would do.
-            self.find_exact(&p.info.pocket)?;
-        }
+            _ => self.find_exact(&p.info.pocket)?.info.id,
+        };
         if let ApprovalWhat::Network { host, port, .. } = &p.info.what
             && decision != Decision::Deny
         {
@@ -416,13 +419,13 @@ impl Daemon {
                 Some(p) if *p != 443 && *p != 80 => format!("{host}:{p}"),
                 _ => host.clone(),
             };
-            self.net_allow(&p.info.pocket, &[rule], decision == Decision::Once)
+            self.net_allow(&vm, &[rule], decision == Decision::Once)
                 .await?;
         }
         if let ApprovalWhat::File { path } = &p.info.what
             && decision != Decision::Deny
         {
-            self.copy_file_in(&p.info.pocket, path).await?;
+            self.copy_file_in(&vm, path).await?;
         }
         if let Some(w) = p.waiter {
             let _ = w.send(decision);

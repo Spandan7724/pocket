@@ -56,24 +56,24 @@ pub async fn enter(
     }
     let created = found.is_none();
     let mut fresh = created;
-    let name = match (found, new) {
+    let id = match (found, new) {
         (Some(r), _) => {
             match r.info.state {
                 PocketState::Running => {}
                 PocketState::Paused | PocketState::Hibernated => {
                     progress("waking the VM");
-                    if !d.wake_in(&r.info.name, Some(&t)).await? {
+                    if !d.wake_in(&r.info.id, Some(&t)).await? {
                         fresh = true;
                         progress(STARTED_AGAIN);
                     }
                 }
                 _ => {
                     progress("starting the VM");
-                    d.start_in(&r.info.name, Some(&t)).await?;
+                    d.start_in(&r.info.id, Some(&t)).await?;
                     fresh = true;
                 }
             }
-            r.info.name
+            r.info.id
         }
         (None, Some(n)) => {
             let n = NewPocket {
@@ -83,7 +83,7 @@ pub async fn enter(
                 start_in: Some(t.at.clone()),
                 ..*n
             };
-            d.new_pocket(n, None, progress).await?.name
+            d.new_pocket(n, None, progress).await?.id
         }
         (None, None) => {
             return Err(err(
@@ -93,7 +93,7 @@ pub async fn enter(
             .hint("run `pocket` in the folder"));
         }
     };
-    let rec = d.find(&name)?;
+    let rec = d.find_exact(&id)?;
     let live = d.running(&rec)?;
     // Before there is a session with the project's own command: that one has just begun.
     let running = if fresh {
@@ -104,7 +104,7 @@ pub async fn enter(
     let (session, old) = session(d, &rec, &live, &folder, &t, fresh).await?;
     lease.hand(d, &live.id, &session);
     Ok(Entered {
-        pocket: d.info(d.find(&name)?),
+        pocket: d.info(d.again(&rec)?),
         session,
         created,
         back: old && !fresh,
