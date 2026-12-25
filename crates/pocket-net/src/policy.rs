@@ -150,6 +150,11 @@ fn v4_in(ip: Ipv4Addr, base: [u8; 4], len: u8) -> bool {
     in_cidr(IpAddr::V4(ip), IpAddr::V4(Ipv4Addr::from(base)), len)
 }
 
+/// Whether a refusal with this reason stays one, whatever else is allowed.
+pub fn is_final(why: &str) -> bool {
+    why.contains("always denied") || why.contains("denied by rule")
+}
+
 /// Why `ip` may never be reached from a pocket, if so. Applied to every resolved address,
 /// independent of the rules (an allowlisted name resolving here is still denied).
 pub fn forbidden_ip(ip: IpAddr) -> Option<&'static str> {

@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use pocket_net::policy::{Pattern, Rule, forbidden_ip};
 use pocket_proto::guest::{ApprovalKind, GuestEvent, STREAM_PORT, StreamAck, StreamOpen};
 use pocket_proto::rpc::{ApprovalInfo, ApprovalWhat, Decision, ErrorCode, Event, PortInfo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -438,10 +439,16 @@ impl Daemon {
         let rec = self.find(pocket)?;
         let mut rules = vec![];
         for h in hosts {
-            rules.push(
-                pocket_net::policy::Rule::parse(h)
-                    .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?,
-            );
+            let rule = Rule::parse(h).map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+            if let Pattern::Cidr(ip, 32 | 128) = rule.pattern
+                && let Some(why) = forbidden_ip(ip)
+            {
+                return Err(err(
+                    ErrorCode::BadRequest,
+                    format!("{ip} is {why}: no VM can reach it, whatever is allowed"),
+                ));
+            }
+            rules.push(rule);
         }
         if let Some(live) = self.live(&rec.info.id) {
             live.proxy
@@ -510,10 +517,7 @@ impl Daemon {
         let rec = self.find(pocket)?;
         let mut rules = vec![];
         for h in hosts {
-            rules.push(
-                pocket_net::policy::Rule::parse(h)
-                    .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?,
-            );
+            rules.push(Rule::parse(h).map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?);
         }
         if let Some(live) = self.live(&rec.info.id) {
             let mut p = live.proxy.policy.write().unwrap();

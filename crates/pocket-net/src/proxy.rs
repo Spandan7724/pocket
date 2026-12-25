@@ -492,7 +492,7 @@ where
         Ok(s) => s,
         Err(why) => {
             o.entry.reason = why.clone();
-            let code = if why.contains("always denied") || why.contains("denied by rule") {
+            let code = if crate::policy::is_final(&why) {
                 403
             } else {
                 502
@@ -1253,7 +1253,7 @@ where
                 })
             }
             Err(why) => {
-                let code = if why.contains("always denied") || why.contains("denied by rule") {
+                let code = if crate::policy::is_final(&why) {
                     403
                 } else {
                     502

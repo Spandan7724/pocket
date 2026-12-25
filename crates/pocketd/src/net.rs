@@ -1,15 +1,16 @@
 //! Per-pocket host listeners for guest-initiated vsock streams: the egress proxy
 //! (port 1026) and the read-only git transport (port 1027).
 
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 
 use pocket_net::mitm::Mitm;
-use pocket_net::policy::{Policy, Rule};
+use pocket_net::policy::{Policy, Rule, is_final};
 use pocket_net::proxy::{
     Connector, DIRECT, FROM_CONTAINER, ProxyCtx, Resolver, SystemResolver, TcpConnector,
 };
@@ -147,8 +148,23 @@ pub fn proxy_ctx(
         on_block: {
             let d3 = d.clone();
             let name = rec.info.name.clone();
+            let told = Mutex::new(HashSet::new());
             Some(Box::new(move |host: &str, port: u16, why: &str| {
-                d3.request_network_approval(&name, host, Some(port), why);
+                if !is_final(why) {
+                    d3.request_network_approval(&name, host, Some(port), why);
+                    return;
+                }
+                // No answer would open it. Said once, and not for ever new names.
+                let mut told = told.lock().unwrap();
+                if told.len() < 64 && told.insert(host.to_owned()) {
+                    d3.emit(Event::Notice {
+                        pocket: name.clone(),
+                        session: None,
+                        kind: "blocked".into(),
+                        title: format!("blocked {host}"),
+                        body: why.chars().take(256).collect(),
+                    });
+                }
             }))
         },
     }))

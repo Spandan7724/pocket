@@ -328,6 +328,27 @@ fn a_request_goes_with_its_vm() {
 }
 
 #[test]
+fn what_no_answer_can_open_is_not_asked_about() {
+    let Some(a) = kvm_or_skip() else { return };
+    let env = Env::new("final", a.system.parent().unwrap());
+    let vm = format!("final-{}", std::process::id());
+    new(&env, &vm, ("--preset", "test"), &["--net", "strict"]);
+    for host in ["192.168.1.1", "169.254.169.254", "example.com"] {
+        env.pocket(&["exec", &vm, "--", "sh", "-c", &get(host, 80)]);
+    }
+    let asked = env.json(&["approvals"]);
+    let asked: Vec<_> = asked.as_array().unwrap().iter().collect();
+    assert_eq!(asked.len(), 1, "{asked:#?}");
+    assert_eq!(asked[0]["what"]["Network"]["host"], "example.com");
+    for to in ["192.168.1.1", "192.168.1.1:8080"] {
+        let o = env.pocket(&["allow", &vm, to]);
+        assert!(!o.status.success());
+        let said = String::from_utf8_lossy(&o.stderr);
+        assert!(said.contains("no VM can reach it"), "{said}");
+    }
+}
+
+#[test]
 fn a_port_check_does_not_keep_the_vm_awake() {
     let Some(a) = kvm_or_skip() else { return };
     // Accepts, says nothing and never hangs up.

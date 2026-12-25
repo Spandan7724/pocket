@@ -124,6 +124,8 @@ fn events(up: Sender<Update>, cmds: Sender<Cmd>) {
                 } => {
                     let msg = if kind == "url" {
                         format!("{pocket}: opened {body}")
+                    } else if kind == "blocked" {
+                        format!("{pocket}: {title}: {body}")
                     } else {
                         format!("{title}: {body}")
                     };

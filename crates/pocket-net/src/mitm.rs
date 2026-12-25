@@ -156,7 +156,7 @@ where
     let tcp = match connect_checked(ctx, host, port, &mut o).await {
         Ok(s) => s,
         Err(why) => {
-            let code = if why.contains("always denied") || why.contains("denied by rule") {
+            let code = if crate::policy::is_final(&why) {
                 403
             } else {
                 502
