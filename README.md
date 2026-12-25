@@ -93,9 +93,9 @@ It does not protect from everything:
 
 ## Update and remove
 
-After an update run `pocket daemon stop`; running VMs go on, and the next command starts the new
-version. `loginctl enable-linger` keeps VMs running after you log out; without it they are shut down
-cleanly.
+After an update run `pocket daemon restart` (the install script does it itself). Running VMs go on;
+connections they have open at that moment are cut. `loginctl enable-linger` keeps VMs running after
+you log out; without it they are shut down cleanly.
 
 To remove pocket, delete your VMs with `pocket rm`, then the programs, `~/.local/share/pocket`,
 `~/.local/state/pocket` and `~/.config/pocket`.

@@ -85,13 +85,9 @@ pub async fn renew(
     id: String,
     seen: String,
 ) -> Result<Account, Failed> {
-    let held = crate::finish::first();
-    tokio::spawn(async move {
-        let _held = held;
-        locked(logins, net, agent, &id, &seen).await
-    })
-    .await
-    .map_err(now)?
+    tokio::spawn(async move { locked(logins, net, agent, &id, &seen).await })
+        .await
+        .map_err(now)?
 }
 
 async fn blocking<T: Send + 'static>(
@@ -148,6 +144,7 @@ async fn locked(
         logins.forget(agent);
         return Ok((**old).clone());
     };
+    let _held = crate::finish::first().map_err(|e| now(e.message))?;
     let r = match net.renew(old).await {
         Ok(r) => r,
         Err(why) => {

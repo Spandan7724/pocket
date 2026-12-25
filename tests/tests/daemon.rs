@@ -265,7 +265,14 @@ fn a_pocketd_from_before_an_update_is_named() {
     let said = String::from_utf8_lossy(&o.stderr).into_owned();
     assert!(o.status.success());
     assert!(said.contains("pocketd 0.0.0-old still runs"), "{said}");
-    assert!(said.contains("pocket daemon stop"), "{said}");
+    assert!(said.contains("pocket daemon restart"), "{said}");
+    let before = env.daemon_pid();
+    let said = env.ok(&["daemon", "restart"]);
+    assert!(said.contains("running"), "{said}");
+    assert_ne!(env.daemon_pid(), before);
+    env.ok(&["daemon", "stop"]);
+    let said = env.ok(&["daemon", "restart"]);
+    assert!(said.contains("not running"), "{said}");
 }
 
 #[test]

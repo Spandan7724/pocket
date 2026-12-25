@@ -49,7 +49,12 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 fn lock(paths: &paths::Paths) -> std::io::Result<std::fs::File> {
-    let f = std::fs::File::create(paths.runtime.join("pocketd.lock"))?;
+    // What another pocketd says in it stays.
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(paths.runtime.join("pocketd.lock"))?;
     // SAFETY: flock on an open descriptor.
     if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err(std::io::Error::new(
@@ -57,6 +62,7 @@ fn lock(paths: &paths::Paths) -> std::io::Result<std::fs::File> {
             "another pocketd is running for this user",
         ));
     }
+    f.set_len(0)?;
     Ok(f)
 }
 
@@ -170,7 +176,7 @@ fn main() -> ExitCode {
             .with_writer(std::io::stderr)
             .init(),
     }
-    let _lock = match lock(&paths) {
+    let lock = match lock(&paths) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("pocketd: {e}");
@@ -181,7 +187,7 @@ fn main() -> ExitCode {
         .enable_all()
         .build()
         .expect("tokio runtime");
-    let code = rt.block_on(run(paths));
+    let code = rt.block_on(run(paths, &lock));
     // What writes files of the user has ended (`finish.rs`); a download would not for long.
     rt.shutdown_timeout(std::time::Duration::from_secs(4));
     code
@@ -193,7 +199,7 @@ async fn session_ends() -> bool {
     test || ends.await.unwrap_or(false)
 }
 
-async fn run(paths: paths::Paths) -> ExitCode {
+async fn run(paths: paths::Paths, lock: &std::fs::File) -> ExitCode {
     let store = match pocket_store::Store::open(&paths.db()) {
         Ok(s) => s,
         Err(e) => {
@@ -261,7 +267,7 @@ async fn run(paths: paths::Paths) -> ExitCode {
     d.detach_all();
     let _ = std::fs::remove_file(&sock);
     let _ = std::fs::remove_file(&api_sock);
-    finish::all_done().await;
+    finish::all_done(lock).await;
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     ExitCode::SUCCESS
 }

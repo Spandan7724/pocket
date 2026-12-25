@@ -299,7 +299,7 @@ fn two_vms_share_one_tools_layer_and_update_apart() {
         .find(|i| i["preset"] == "tools")
         .unwrap()["used_by"]
         .clone();
-    assert_eq!(used, serde_json::json!(["pocket one", "pocket two"]));
+    assert_eq!(used, serde_json::json!(["VM one", "VM two"]));
 
     let versions = "mu --version; pi --version";
     let old = inside(&env, "one", versions);

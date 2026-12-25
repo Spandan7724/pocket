@@ -89,9 +89,9 @@ main() {
   [ -x "$prefix/bin/pocket" ] || fail "could not install to $prefix"
   say "pocket $VERSION is in $prefix/bin"
   # A pocketd that runs is still the old one, and the kernel and system it starts VMs with are
-  # new now. VMs go on without it.
-  "$prefix/bin/pocket" daemon stop >/dev/null ||
-    say "the old version still runs; stop it: $prefix/bin/pocket daemon stop"
+  # new now. VMs go on, but have no network until the next one runs.
+  "$prefix/bin/pocket" daemon restart >/dev/null ||
+    say "the old version still runs; switch with: $prefix/bin/pocket daemon restart"
 
   todo=$(packages; kvm)
   case ":$PATH:" in

@@ -120,7 +120,7 @@ impl Client {
         c.notes = true;
         if c.daemon_version != env!("CARGO_PKG_VERSION") {
             eprintln!(
-                "note: pocketd {} still runs; `pocket daemon stop` switches to {} (VMs keep running)",
+                "note: pocketd {} still runs; `pocket daemon restart` switches to {} (VMs keep running)",
                 c.daemon_version,
                 env!("CARGO_PKG_VERSION")
             );
@@ -136,7 +136,9 @@ impl Client {
             return Client::handshake(s);
         }
         let bin = pocketd_binary();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut deadline = Instant::now() + Duration::from_secs(10);
+        let give_up = Instant::now() + Duration::from_secs(600);
+        let mut told = false;
         let mut child: Option<std::process::Child> = None;
         loop {
             if let Ok(s) = UnixStream::connect(&sock) {
@@ -175,6 +177,14 @@ impl Client {
                     );
                 }
             }
+            if child.is_none() && Client::ending() && Instant::now() < give_up {
+                if !told {
+                    eprintln!("waiting for the last pocketd: it finishes writing files");
+                    told = true;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+                deadline = Instant::now() + Duration::from_secs(10);
+            }
             if Instant::now() > deadline {
                 return Err(CliError::daemon("pocketd did not start within 10 s")
                     .hint("check $XDG_STATE_HOME/pocket/pocketd.log"));
@@ -183,19 +193,30 @@ impl Client {
         }
     }
 
+    /// What the pocketd that holds the lock wrote into it; `None` if there is none.
+    fn lock_held() -> Option<Vec<u8>> {
+        use std::os::fd::AsRawFd;
+        let mut f = std::fs::File::open(runtime_dir().join("pocketd.lock")).ok()?;
+        // SAFETY: flock on an open descriptor; released when `f` drops. Shared, for another
+        // command may look at the same moment.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+            return None;
+        }
+        let mut said = vec![];
+        let _ = io::Read::read_to_end(&mut f, &mut said);
+        Some(said)
+    }
+
+    /// Whether a pocketd was told to stop and still writes files. Nothing listens then.
+    pub fn ending() -> bool {
+        Client::lock_held().is_some_and(|s| s == rpc::ENDING)
+    }
+
     /// Waits until the pocketd with `pid` is gone. Another command may start the next one at once.
     pub fn wait_daemon_gone(pid: Option<i32>, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
-        let path = runtime_dir().join("pocketd.lock");
         loop {
-            let free = match std::fs::File::open(&path) {
-                Ok(f) => {
-                    use std::os::fd::AsRawFd;
-                    // SAFETY: flock on an open descriptor; released when `f` drops.
-                    unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
-                }
-                Err(_) => true,
-            };
+            let free = Client::lock_held().is_none();
             let next = pid.is_some() && Client::listener_pid().is_some_and(|p| Some(p) != pid);
             if free || next {
                 return true;

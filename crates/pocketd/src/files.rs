@@ -288,7 +288,7 @@ pub async fn copy_out(d: &Arc<Daemon>, pocket: &str, src: &str, dst: &Path) -> R
         return Err(e);
     }
     let (t2, i2, n2, b2) = (tmp.clone(), into.clone(), name.clone(), base.clone());
-    let held = crate::finish::first();
+    let held = crate::finish::first()?;
     let report = tokio::task::spawn_blocking(move || {
         let _held = held;
         unpack(&t2, &i2, &b2, &n2)

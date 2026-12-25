@@ -423,6 +423,7 @@ async fn locked(d: &Arc<Daemon>, rec: &PocketRecord) -> R<Locked> {
     // Set when the pocket was made; a `git init` since does not change what was agreed on.
     let project = open(d, &folder, rec.info.branch.is_some())?;
     tokio::task::spawn_blocking(move || {
+        let _held = crate::finish::first()?;
         let saved = project.recover().map_err(write_err)?;
         Ok(Locked {
             project,
@@ -886,7 +887,7 @@ pub async fn apply(
         .unwrap_or_else(|| format!("pocket/{}", rec.info.name));
     let head = format!("{}{branch}", pocket_git::pocket_ns(&rec.info.name));
     let (info, wanted) = (rec.info.clone(), wanted.to_string());
-    let finish = crate::finish::first();
+    let finish = crate::finish::first()?;
     let held = finish.clone();
     let done = tokio::task::spawn_blocking(move || {
         let _held = held;
@@ -1026,7 +1027,7 @@ fn commits_from(d: &Daemon, id: &str, base: Option<&str>) -> R<()> {
 pub async fn undo(d: &Arc<Daemon>, pocket: &str) -> R<String> {
     let rec = d.find(pocket)?;
     let l = locked(d, &rec).await?;
-    let finish = crate::finish::first();
+    let finish = crate::finish::first()?;
     let held = finish.clone();
     let (u, folder, saved) = tokio::task::spawn_blocking(move || {
         let _held = held;

@@ -145,7 +145,7 @@ async fn connection(
                     ErrorCode::VersionMismatch,
                     format!("pocket speaks RPC version {proto_version}, pocketd speaks {RPC_VERSION}"),
                 )
-                .hint("restart the daemon after upgrading: `pocket daemon stop`, then rerun your command")),
+                .hint("restart the daemon after upgrading: `pocket daemon restart`, then rerun your command")),
             });
             drop(tx);
             let _ = writer.await;

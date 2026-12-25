@@ -183,7 +183,7 @@ pub async fn apply(
     let rec = d.find(pocket)?;
     let f = fetch(d, &rec, uncommitted).await?;
     let name = rec.info.name.clone();
-    let held = crate::finish::first();
+    let held = crate::finish::first()?;
     tokio::task::spawn_blocking(move || {
         let _held = held;
         let g = |args: &[&str]| pocket_git::user_git(&f.repo, args);

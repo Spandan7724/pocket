@@ -39,22 +39,34 @@ fn ignores_sigterm(pid: i32) -> bool {
         .is_some_and(|m| m & (1 << (libc::SIGTERM - 1)) != 0)
 }
 
-/// The fields of `/proc/PID/stat` after the name: state, parent, group, session, terminal, …
+/// The fields of `/proc/PID/stat` after the name: state, parent, group, session, terminal, the
+/// terminal's foreground group, …
 fn stat(pid: i32) -> Option<Vec<String>> {
     let all = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let rest = all.get(all.rfind(')')? + 2..)?;
     Some(rest.split_whitespace().map(String::from).collect())
 }
 
-/// Whether it leads a session on a terminal and none of `all` was started by it.
-fn at_prompt(pid: i32, all: &[i32]) -> bool {
+fn runs_one_of(pid: i32, programs: &[&str]) -> bool {
+    fs::read_link(format!("/proc/{pid}/exe"))
+        .is_ok_and(|p| programs.iter().any(|s| p.file_name() == Some(s.as_ref())))
+}
+
+/// Whether it is a shell that its terminal belongs to now.
+fn in_front(pid: i32) -> bool {
+    stat(pid).is_some_and(|f| f.len() > 5 && f[4] != "0" && f[2] == f[5])
+        && runs_one_of(pid, &["bash", "zsh", "fish", "dash", "sh", "ksh"])
+}
+
+/// `sudo.ws` and `sudo-rs` are what Ubuntu's `sudo` leads to. They pass SIGTERM on and stay for as long as the shell they started, which ignores it.
+fn waits_for_shell(pid: i32, all: &[i32]) -> bool {
+    runs_one_of(pid, &["sudo", "sudo.ws", "sudo-rs", "su"]) && has_child(pid, all)
+}
+
+fn has_child(pid: i32, all: &[i32]) -> bool {
     let me = pid.to_string();
-    let leads =
-        stat(pid).is_some_and(|f| f.get(3) == Some(&me) && f.get(4).is_some_and(|tty| tty != "0"));
-    leads
-        && !all
-            .iter()
-            .any(|&p| stat(p).is_some_and(|f| f.get(1) == Some(&me)))
+    all.iter()
+        .any(|&p| stat(p).is_some_and(|f| f.get(1) == Some(&me)))
 }
 
 fn wait_gone(deadline: Instant) -> bool {
@@ -68,20 +80,26 @@ fn wait_gone(deadline: Instant) -> bool {
         }
         // Not before the others are done: a shell passes the hangup on to its jobs, and one
         // still saving its work after SIGTERM would die of it.
-        if hung_up.is_none() && left.iter().all(|&p| ignores_sigterm(p)) {
+        if hung_up.is_none()
+            && left
+                .iter()
+                .all(|&p| ignores_sigterm(p) || waits_for_shell(p, &left))
+        {
+            // Asked before: a shell inside another loses its terminal when the outer one ends.
+            let front = left.iter().copied().filter(|&p| in_front(p)).collect();
             for &p in &left {
                 let _ = sys::kill(p, libc::SIGHUP);
             }
-            hung_up = Some((Instant::now(), left.clone()));
+            hung_up = Some((Instant::now(), front));
         }
         // bash misses it now and then, when it comes just before the prompt. Only a shell that
         // sits there gets it again: to anyone else it would mean to stop saving, or to begin
         // that anew.
-        if let Some((at, first)) = &mut hung_up
+        if let Some((at, front)) = &mut hung_up
             && at.elapsed() > Duration::from_millis(200)
         {
-            for p in std::mem::take(first) {
-                if left.contains(&p) && at_prompt(p, &left) {
+            for p in std::mem::take(front) {
+                if left.contains(&p) && !has_child(p, &left) {
                     let _ = sys::kill(p, libc::SIGHUP);
                 }
             }

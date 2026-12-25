@@ -140,18 +140,42 @@ fn bash_keeps_its_history_and_lets_its_program_save() {
 #[test]
 fn a_shell_that_misses_the_first_hangup_still_saves() {
     let Some(a) = kvm_or_skip() else { return };
-    let env = Env::new("hangup", a.system.parent().unwrap());
+    let system = a.system.parent().unwrap();
+    assert_eq!(misses_the_first(system, "hangup", |shell| shell.into()), 2);
+}
+
+/// Here the outer shell and the kernel send more of them, but those can arrive as one.
+#[test]
+fn a_shell_inside_a_shell_that_misses_the_first_hangup_still_saves() {
+    let Some(a) = kvm_or_skip() else { return };
+    let system = a.system.parent().unwrap();
+    let quoted = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+    let n = misses_the_first(system, "nested", |shell| {
+        let inner = format!("bash -c {}; true", quoted(shell));
+        format!("exec bash --norc -ic {}", quoted(&inner))
+    });
+    assert!(n >= 2, "{n}");
+    let n = misses_the_first(system, "sudo", |shell| {
+        let inner = format!("HOME=/home/$SUDO_USER; {shell}");
+        format!("sudo bash -c {}; true", quoted(&inner))
+    });
+    assert!(n >= 2, "{n}");
+}
+
+/// How many it got when it saved.
+fn misses_the_first(system: &Path, name: &str, start: impl Fn(&str) -> String) -> u32 {
+    let env = Env::new(name, system);
     env.ok(&["new", "h", "--no-repo", "--detach"]);
     // Waits at its terminal, as at a prompt.
     let shell = "trap '' TERM; n=0; trap 'n=$((n+1)); [ $n -lt 2 ] || { echo $n > ~/saved; exit; }' HUP; \
                  echo up > ~/up; while :; do read -t 0.01; done";
-    env.ok(&["run-in", "h", "--", "bash", "-c", shell]);
+    env.ok(&["run-in", "h", "--", "bash", "-c", &start(shell)]);
     let ready = "until [ -e ~/up ]; do sleep 0.05; done";
     env.ok(&["exec", "h", "--", "bash", "-c", ready]);
     env.ok(&["stop", "h"]);
     env.ok(&["start", "h"]);
-    let read = "cat ~/saved";
-    assert_eq!(env.ok(&["exec", "h", "--", "sh", "-c", read]), "2\n");
+    let n = env.ok(&["exec", "h", "--", "sh", "-c", "cat ~/saved"]);
+    n.trim().parse().unwrap()
 }
 
 /// What a program starts to save its work does not get the second hangup.
@@ -172,6 +196,26 @@ fn a_program_that_saves_after_the_hangup_gets_to_its_end() {
         env.ok(&["exec", "h", "--", "sh", "-c", "cat ~/saved"]),
         "all\n"
     );
+}
+
+/// Nor does an editor or an agent in the foreground of a terminal.
+#[test]
+fn a_program_on_a_terminal_gets_one_hangup() {
+    let Some(a) = kvm_or_skip() else { return };
+    let env = Env::new("one", a.system.parent().unwrap());
+    env.ok(&["new", "h", "--no-repo", "--detach"]);
+    let program = "$SIG{TERM} = 'IGNORE'; $n = 0; $SIG{HUP} = sub { $n++ }; \
+                   open F, '>', \"$ENV{HOME}/up\"; close F; \
+                   select undef, undef, undef, 0.01 until $n; \
+                   $end = time + 2; select undef, undef, undef, 0.01 while time < $end; \
+                   open F, '>', \"$ENV{HOME}/saved\"; print F \"$n\\n\"; close F;";
+    env.ok(&["run-in", "h", "--", "perl", "-e", program]);
+    let ready = "until [ -e ~/up ]; do sleep 0.05; done";
+    env.ok(&["exec", "h", "--", "bash", "-c", ready]);
+    env.ok(&["stop", "h"]);
+    env.ok(&["start", "h"]);
+    let saved = env.ok(&["exec", "h", "--", "sh", "-c", "cat ~/saved"]);
+    assert_eq!(saved, "1\n");
 }
 
 /// At a logout, and when the computer goes down, systemd ends all that is the user's: pocketd

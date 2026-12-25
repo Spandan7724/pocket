@@ -13,6 +13,8 @@ use crate::guest::{ExitStatus, SessionInfo};
 
 /// Bump on every incompatible change to the types in this module.
 pub const RPC_VERSION: u32 = 12;
+/// In `pocketd.lock` while a pocketd that was told to stop finishes writing files.
+pub const ENDING: &[u8] = b"ending\n";
 pub const MAX_RPC_FRAME: usize = 16 << 20;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

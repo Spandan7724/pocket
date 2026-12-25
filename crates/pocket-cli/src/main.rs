@@ -450,8 +450,33 @@ enum DaemonCmd {
     Start,
     /// Stop pocketd. VMs go on running, and the next command finds them again.
     Stop,
+    /// Stop pocketd and start it again, as after an update. VMs go on running; connections they
+    /// have open at that moment are cut.
+    Restart,
     /// Show whether pocketd runs.
     Status,
+}
+
+/// Whether one ran.
+fn stop_daemon() -> Result<bool> {
+    let pid = Client::listener_pid();
+    if let Some(mut c) = Client::connect_existing() {
+        c.request(Request::DaemonStop)?;
+    } else if let Some(pid) = pid {
+        // A pocketd of another RPC version; SIGTERM is its clean shutdown too.
+        // SAFETY: plain kill(2) on a pid owned by our uid.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+    } else if !Client::ending() {
+        return Ok(false);
+    }
+    if !Client::wait_daemon_gone(pid, std::time::Duration::from_secs(10)) {
+        let mut e = CliError::daemon("pocketd has not ended after 10 s");
+        if Client::ending() {
+            e = e.hint("it finishes writing files, as for a large `pocket apply`, and then ends by itself; `pocket daemon status` shows whether it has");
+        }
+        return Err(e);
+    }
+    Ok(true)
 }
 
 fn parse_size_mib(s: &str) -> Result<u64> {
@@ -937,22 +962,23 @@ fn run(cli: Cli) -> Result<u8> {
                 Ok(0)
             }
             DaemonCmd::Stop => {
-                let pid = Client::listener_pid();
-                if let Some(mut c) = Client::connect_existing() {
-                    c.request(Request::DaemonStop)?;
-                } else if let Some(pid) = pid {
-                    // A pocketd of another RPC version; SIGTERM is its clean shutdown too.
-                    // SAFETY: plain kill(2) on a pid owned by our uid.
-                    unsafe { libc::kill(pid, libc::SIGTERM) };
+                println!(
+                    "pocketd {}",
+                    if stop_daemon()? {
+                        "stopped"
+                    } else {
+                        "is not running"
+                    }
+                );
+                Ok(0)
+            }
+            DaemonCmd::Restart => {
+                if stop_daemon()? {
+                    let c = Client::connect()?;
+                    println!("pocketd {} running", c.daemon_version);
                 } else {
-                    println!("pocketd is not running");
-                    return Ok(0);
+                    println!("pocketd is not running; the next command starts it");
                 }
-                if !Client::wait_daemon_gone(pid, std::time::Duration::from_secs(10)) {
-                    return Err(CliError::daemon("pocketd has not ended after 10 s")
-                        .hint("it first finishes writing files, as for a large `pocket apply`, and then ends by itself; `pocket daemon status` shows whether it has"));
-                }
-                println!("pocketd stopped");
                 Ok(0)
             }
             DaemonCmd::Status => match Client::connect_existing() {
@@ -968,8 +994,10 @@ fn run(cli: Cli) -> Result<u8> {
                     if let Some(pid) = Client::listener_pid() {
                         println!(
                             "pocketd running (pid {pid}) but speaks another RPC version; \
-                             restart it with `pocket daemon stop`"
+                             switch with `pocket daemon restart`"
                         );
+                    } else if Client::ending() {
+                        println!("pocketd is ending: it finishes writing files");
                     } else {
                         println!("pocketd is not running");
                     }

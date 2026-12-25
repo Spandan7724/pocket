@@ -256,7 +256,8 @@ pub async fn refresh(live: &Live, info: &RepoInfo) -> R<String> {
             "-c",
             "set -e; cd \"$3\"; \
              git remote get-url host >/dev/null 2>&1 || git remote add host pocket://host; \
-             git remote remove origin 2>/dev/null || true; \
+             for r in $(git remote); do [ \"$r\" = host ] || git remote remove \"$r\"; done; \
+             git config --unset-all remote.pushDefault || true; \
              [ -z \"$4\" ] || git remote add origin \"$4\"; \
              git fetch --quiet host; git -c filter.lfs.smudge= -c filter.lfs.process= -c filter.lfs.required=false checkout --quiet -f -B \"$1\" \"$2\"; \
              for b in $(git for-each-ref --format='%(refname:short)' refs/heads/pocket/); do \

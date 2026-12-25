@@ -370,7 +370,8 @@ fn a_saved_template_without_a_project_starts_in_its_files() {
     sh(
         &env,
         &vm,
-        "git remote add origin https://github.com/me/public-demo",
+        "git remote add origin https://github.com/me/public-demo; \
+         git remote add fork https://github.com/me/public-fork; git config remote.pushDefault fork",
     );
     env.ok(&["save", &vm, "--as", "demo"]);
     new(&env, &id("savedir5"), &repo, &["--template", "demo"]);
@@ -382,21 +383,26 @@ fn a_saved_template_without_a_project_starts_in_its_files() {
     new(&env, &id("savedir6"), &repo, &["--template", "demo"]);
     let url = sh(&env, &id("savedir6"), "git remote get-url origin");
     assert_eq!(url, "https://github.com/me/secret.git\n");
+    let left = "git remote; git config remote.pushDefault || echo none";
+    let left = sh(&env, &id("savedir6"), left);
+    assert_eq!(left, "host\norigin\nnone\n");
 }
 
 /// `pocket daemon stop` and a logout end pocketd, and an update replaces its file.
 #[test]
 fn an_apply_gets_to_its_end_and_an_update_does_not_break_it() {
     let Some(a) = kvm_or_skip() else { return };
-    let env = Env::new("finish", a.system.parent().unwrap()).set("POCKETD_TEST_WRITING", "7");
+    let env = Env::new("finish", a.system.parent().unwrap()).set("POCKETD_TEST_WRITING", "15");
     let own = env.root.join("pocketd");
     let built = env.cmd("pocketd").get_program().to_owned();
     std::fs::copy(&built, &own).unwrap();
     let env = env.set("POCKETD", own.to_str().unwrap());
     let dir = project(&env, "app", true);
-    let vm = id("finish");
+    let (vm, next) = (id("finish"), id("finish2"));
     new(&env, &vm, &dir, &[]);
+    new(&env, &next, &dir, &[]);
     sh(&env, &vm, "echo new > new.txt; echo changed > a.txt");
+    sh(&env, &next, "echo late > late.txt");
     let file = |n: &str| std::fs::read_to_string(dir.join(n)).unwrap_or_default();
 
     std::fs::remove_file(&own).unwrap();
@@ -409,8 +415,31 @@ fn an_apply_gets_to_its_end_and_an_update_does_not_break_it() {
     std::thread::sleep(std::time::Duration::from_secs(2));
     assert!(apply.try_wait().unwrap().is_none());
     assert_eq!(file("new.txt"), "", "not written yet");
-    env.ok(&["daemon", "stop"]);
+    // This one waits for the first, and must not begin when nobody waits for it any more.
+    let mut waits = env
+        .cmd("pocket")
+        .args(["apply", &next, "-y"])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let o = env.pocket(&["daemon", "stop"]);
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(
+        !o.status.success() && said.contains("finishes writing"),
+        "{said}"
+    );
+    let o = env.pocket(&["daemon", "status"]);
+    let said = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(said.contains("pocketd is ending"), "{said}");
+    let o = env.pocket(&["ls"]);
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(
+        o.status.success() && said.contains("waiting for the last pocketd"),
+        "{said}"
+    );
     let _ = apply.wait();
+    assert!(!waits.wait().unwrap().success());
+    assert_eq!(file("late.txt"), "", "begun while pocketd ended");
     assert_eq!((&*file("new.txt"), &*file("a.txt")), ("new\n", "changed\n"));
     assert_eq!(
         env.ok(&["diff", &vm]).trim(),

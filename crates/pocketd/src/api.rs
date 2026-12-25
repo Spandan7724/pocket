@@ -212,7 +212,7 @@ async fn handle(c: &Arc<Conn>, id: u64, op: Op) -> R<Value> {
             )
             .hint(
                 "update pocket and the `pocketvm` package to the same version, then run \
-                 `pocket daemon stop`",
+                 `pocket daemon restart`",
             ));
         }
         Op::Create { options } => create(c, id, *options).await?,
