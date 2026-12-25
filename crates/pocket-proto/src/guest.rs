@@ -29,6 +29,8 @@ pub const HOST_PORT: u32 = 1029;
 /// Longest notification title / body.
 pub const MAX_NOTIFY_TITLE: usize = 256;
 pub const MAX_NOTIFY_BODY: usize = 1024;
+/// Longest name of the program that listens on a port.
+pub const MAX_PORT_PROCESS: usize = 256;
 
 pub const RNG_SEED_LEN: usize = 64;
 /// `/etc/machine-id` format: 32 lowercase hex digits.
@@ -339,16 +341,16 @@ pub struct GuestError {
     pub message: String,
 }
 
+/// Shortens `s` to at most `max` bytes, between two characters.
+pub fn cut(s: &mut String, max: usize) {
+    s.truncate(s.floor_char_boundary(max));
+}
+
 impl GuestError {
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
         let mut message = message.into();
-        if message.len() > MAX_ERROR_MESSAGE {
-            let mut cut = MAX_ERROR_MESSAGE;
-            while !message.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            message.truncate(cut);
-        }
+        message.retain(|c| c != '\0');
+        cut(&mut message, MAX_ERROR_MESSAGE);
         GuestError { kind, message }
     }
 }
@@ -715,6 +717,36 @@ impl Validate for HostMsg {
     }
 }
 
+impl GuestEvent {
+    /// Shortens the texts that programs in the VM choose to what the host accepts.
+    pub fn fit(&mut self) {
+        match self {
+            GuestEvent::Notify { title, body, .. } => {
+                for (text, max) in [(title, MAX_NOTIFY_TITLE), (body, MAX_NOTIFY_BODY)] {
+                    text.retain(|c| !c.is_control() || c == '\n');
+                    cut(text, max);
+                }
+            }
+            GuestEvent::PortOpened {
+                process: Some(p), ..
+            } => {
+                p.retain(|c| c != '\0');
+                cut(p, MAX_PORT_PROCESS);
+            }
+            // A shorter address, host or path would be another one.
+            _ => {}
+        }
+    }
+}
+
+/// The number of the request that `payload` answers, also if the answer itself is not valid.
+pub fn answers(payload: &[u8]) -> Option<u64> {
+    /// The place of `Reply` in `GuestMsg`.
+    const REPLY: u32 = 2;
+    let ((variant, id), _) = postcard::take_from_bytes::<(u32, u64)>(payload).ok()?;
+    (variant == REPLY).then_some(id)
+}
+
 fn valid_program(n: &str) -> bool {
     !n.is_empty() && n.len() <= MAX_PROGRAM && !n.chars().any(char::is_control)
 }
@@ -802,9 +834,9 @@ impl Validate for GuestEvent {
             }
             GuestEvent::PortOpened { port, process, .. } => {
                 check(*port != 0, "port 0")?;
-                process
-                    .as_deref()
-                    .map_or(Ok(()), |p| text(p, 256, "process name too long"))
+                process.as_deref().map_or(Ok(()), |p| {
+                    text(p, MAX_PORT_PROCESS, "process name too long")
+                })
             }
             GuestEvent::PortClosed { port, .. } => check(*port != 0, "port 0"),
             GuestEvent::OpenUrl { url } => check(
@@ -972,6 +1004,57 @@ mod tests {
 
     fn seed64() -> Vec<u8> {
         (0..64).collect()
+    }
+
+    #[test]
+    fn events_are_shortened_to_what_the_host_accepts() {
+        let long = [
+            "x".repeat(5000),
+            "क".repeat(5000),
+            "漢🎉\0\x1b".repeat(5000),
+        ];
+        for text in &long {
+            for mut e in [
+                GuestEvent::Notify {
+                    session: None,
+                    title: text.clone(),
+                    body: text.clone(),
+                },
+                GuestEvent::PortOpened {
+                    port: 1,
+                    proto: Proto::Tcp,
+                    process: Some(text.clone()),
+                },
+            ] {
+                assert!(e.validate().is_err());
+                e.fit();
+                e.validate().unwrap();
+                roundtrip(GuestMsg::Event(e));
+            }
+            let e = GuestError::new(ErrorKind::Io, text.clone());
+            assert!(e.message.len() > MAX_ERROR_MESSAGE - 4);
+            roundtrip(StreamAck(Err(e)));
+        }
+    }
+
+    #[test]
+    fn the_number_of_an_invalid_answer_is_known() {
+        let bad = GuestMsg::Reply {
+            id: 300,
+            result: Ok(Reply::Running(vec!["\n".into()])),
+        };
+        let frame = encode(&bad).unwrap();
+        assert!(decode::<GuestMsg>(&frame[4..]).is_err());
+        assert_eq!(answers(&frame[4..]), Some(300));
+        // One that this version does not know.
+        assert_eq!(answers(&[2, 7, 0, 99]), Some(7));
+        let event = GuestMsg::Event(GuestEvent::PortClosed {
+            port: 7,
+            proto: Proto::Tcp,
+        });
+        assert_eq!(answers(&encode(&event).unwrap()[4..]), None);
+        assert_eq!(answers(&[]), None);
+        assert_eq!(answers(&[2]), None);
     }
 
     #[test]

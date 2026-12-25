@@ -3,19 +3,21 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
-use pocket_proto::frame::{MAX_FRAME, decode, encode};
+use pocket_proto::frame::{MAX_FRAME, Validate, decode, encode};
 use pocket_proto::guest::{
-    CONTROL_PORT, GuestError, GuestEvent, GuestMsg, HostMsg, HostReq, PROTO_VERSION, Reply,
+    CONTROL_PORT, GuestError, GuestEvent, GuestMsg, HostMsg, HostReq, PROTO_VERSION, Reply, answers,
 };
 use pocket_vmm::vsock;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tokio::net::unix::OwnedReadHalf;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{Mutex, mpsc, oneshot};
+
+use crate::limits::Seldom;
 
 #[derive(Debug, thiserror::Error)]
 pub enum GuestConnError {
@@ -35,18 +37,30 @@ pub enum GuestConnError {
     Guest(GuestError),
 }
 
-type Pending = Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Reply, GuestError>>>>>;
+type Pending = std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Reply, GuestConnError>>>>;
 
 pub struct GuestConn {
-    writer: Mutex<tokio::net::unix::OwnedWriteHalf>,
+    /// `None` once the connection has ended. Held while a new one is made, so that requests wait
+    /// for it.
+    writer: Mutex<Option<OwnedWriteHalf>>,
     pending: Pending,
     next_id: AtomicU64,
+    /// The VM was told to shut down.
+    ending: AtomicBool,
     pub vsock_uds: PathBuf,
     pub init_version: String,
     pub boot_ns: u64,
 }
 
 pub async fn read_msg(r: &mut OwnedReadHalf) -> Result<Option<GuestMsg>, GuestConnError> {
+    let payload = read_payload(r).await?;
+    Ok(payload.map(|p| decode(&p)).transpose()?)
+}
+
+/// One intact frame, whatever it holds.
+async fn read_payload(
+    r: &mut (impl AsyncReadExt + Unpin),
+) -> Result<Option<Vec<u8>>, GuestConnError> {
     let mut len = [0u8; 4];
     match r.read_exact(&mut len).await {
         Ok(_) => {}
@@ -63,7 +77,7 @@ pub async fn read_msg(r: &mut OwnedReadHalf) -> Result<Option<GuestMsg>, GuestCo
     }
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf).await?;
-    Ok(Some(decode(&buf)?))
+    Ok(Some(buf))
 }
 
 /// Debug builds are a pocketd of another version while the file in `POCKETD_TEST_OTHER_PROTO`
@@ -93,6 +107,103 @@ fn ask_to_shut_down(mut frame: Vec<u8>, proto_version: u32) -> Vec<u8> {
     frame
 }
 
+async fn handshake(
+    s: UnixStream,
+) -> Result<(OwnedReadHalf, OwnedWriteHalf, String, u64), GuestConnError> {
+    let (mut r, mut w) = s.into_split();
+    let hs = async {
+        let init_version = match read_msg(&mut r).await? {
+            Some(GuestMsg::Hello {
+                proto_version,
+                init_version,
+            }) if proto_version == version() => init_version,
+            Some(GuestMsg::Hello { proto_version, .. }) => {
+                return Err(GuestConnError::Version(proto_version));
+            }
+            other => return Err(GuestConnError::Handshake(format!("{other:?}"))),
+        };
+        match read_msg(&mut r).await? {
+            Some(GuestMsg::Ready {
+                boot_ns_since_kernel_start,
+                ..
+            }) => Ok((init_version, boot_ns_since_kernel_start)),
+            other => Err(GuestConnError::Handshake(format!("{other:?}"))),
+        }
+    };
+    let (init_version, boot_ns) = tokio::time::timeout(Duration::from_secs(10), hs)
+        .await
+        .map_err(|_| GuestConnError::Timeout(Duration::from_secs(10)))??;
+    let hello = HostMsg::Hello {
+        proto_version: PROTO_VERSION,
+    };
+    w.write_all(&encode(&hello)?).await?;
+    Ok((r, w, init_version, boot_ns))
+}
+
+/// Hands out what the guest says until its connection, or `guest`, is gone for good.
+async fn listen(
+    guest: Weak<GuestConn>,
+    mut r: OwnedReadHalf,
+    events: mpsc::UnboundedSender<GuestEvent>,
+) {
+    /// One that ends sooner is made anew with a pause: a VM may break it for ever.
+    const SETTLED: Duration = Duration::from_secs(10);
+    let [skipped, broken, lost] = [(); 3].map(|()| Seldom::default());
+    let mut since = Instant::now();
+    loop {
+        let end = loop {
+            let payload = match read_payload(&mut r).await {
+                Ok(Some(p)) => p,
+                Ok(None) => break None,
+                Err(e) => break Some(e),
+            };
+            let Some(g) = guest.upgrade() else { return };
+            match decode(&payload) {
+                Ok(GuestMsg::Reply { id, result }) => {
+                    g.answer(id, result.map_err(GuestConnError::Guest));
+                }
+                Ok(GuestMsg::Event(e)) => {
+                    let _ = events.send(e);
+                }
+                other => {
+                    if let Some(n) = skipped.now() {
+                        let what = match &other {
+                            Ok(m) => format!("unexpected {m:?}"),
+                            Err(e) => e.to_string(),
+                        };
+                        tracing::warn!("guest control connection: skipped {n} messages: {what}");
+                    }
+                    if let (Err(e), Some(id)) = (other, answers(&payload)) {
+                        g.answer(id, Err(e.into()));
+                    }
+                }
+            }
+        };
+        if let Some(e) = end
+            && let Some(n) = broken.now()
+        {
+            tracing::warn!("guest control connection: broken {n} times: {e}");
+        }
+        let Some(g) = guest.upgrade() else { return };
+        let mut writer = g.writer.lock().await;
+        *writer = None;
+        // Whoever waits for an answer learns that there will be none.
+        g.pending.lock().unwrap().clear();
+        drop(r);
+        if since.elapsed() < SETTLED {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let Some((r2, w)) = g.again(&events).await else {
+            return;
+        };
+        (r, since) = (r2, Instant::now());
+        *writer = Some(w);
+        if let Some(n) = lost.now() {
+            tracing::warn!("guest control connection: lost {n} times, and there again");
+        }
+    }
+}
+
 impl GuestConn {
     /// Connects (retrying until `timeout`), does the Hello/Ready handshake and starts the
     /// reader task. Guest events go to `events`; the channel closes when the guest does.
@@ -102,68 +213,18 @@ impl GuestConn {
         events: mpsc::UnboundedSender<GuestEvent>,
     ) -> Result<Arc<GuestConn>, GuestConnError> {
         let s: UnixStream = vsock::connect_retry_async(vsock_uds, CONTROL_PORT, timeout).await?;
-        let (mut r, mut w) = s.into_split();
-        let hs = async {
-            let (init_version, boot_ns) = match read_msg(&mut r).await? {
-                Some(GuestMsg::Hello {
-                    proto_version,
-                    init_version,
-                }) if proto_version == version() => {
-                    let boot = match read_msg(&mut r).await? {
-                        Some(GuestMsg::Ready {
-                            boot_ns_since_kernel_start,
-                            ..
-                        }) => boot_ns_since_kernel_start,
-                        other => return Err(GuestConnError::Handshake(format!("{other:?}"))),
-                    };
-                    (init_version, boot)
-                }
-                Some(GuestMsg::Hello { proto_version, .. }) => {
-                    return Err(GuestConnError::Version(proto_version));
-                }
-                other => return Err(GuestConnError::Handshake(format!("{other:?}"))),
-            };
-            Ok::<_, GuestConnError>((init_version, boot_ns))
-        };
-        let (init_version, boot_ns) = tokio::time::timeout(Duration::from_secs(10), hs)
-            .await
-            .map_err(|_| GuestConnError::Timeout(Duration::from_secs(10)))??;
-        w.write_all(&encode(&HostMsg::Hello {
-            proto_version: PROTO_VERSION,
-        })?)
-        .await?;
-        let pending: Pending = Default::default();
-        let p2 = pending.clone();
-        tokio::spawn(async move {
-            loop {
-                match read_msg(&mut r).await {
-                    Ok(Some(GuestMsg::Reply { id, result })) => {
-                        if let Some(tx) = p2.lock().unwrap().remove(&id) {
-                            let _ = tx.send(result);
-                        }
-                    }
-                    Ok(Some(GuestMsg::Event(e))) => {
-                        let _ = events.send(e);
-                    }
-                    Ok(Some(other)) => tracing::warn!("unexpected guest message {other:?}"),
-                    Ok(None) => break,
-                    Err(e) => {
-                        tracing::warn!("guest control connection: {e}");
-                        break;
-                    }
-                }
-            }
-            // Fail every waiter; senders dropped → receivers error.
-            p2.lock().unwrap().clear();
-        });
-        Ok(Arc::new(GuestConn {
-            writer: Mutex::new(w),
-            pending,
+        let (r, w, init_version, boot_ns) = handshake(s).await?;
+        let g = Arc::new(GuestConn {
+            writer: Mutex::new(Some(w)),
+            pending: Default::default(),
             next_id: AtomicU64::new(1),
+            ending: AtomicBool::new(false),
             vsock_uds: vsock_uds.to_path_buf(),
             init_version,
             boot_ns,
-        }))
+        });
+        tokio::spawn(listen(Arc::downgrade(&g), r, events));
+        Ok(g)
     }
 
     /// Asks a VM of any pocket version to save its files and power off, in its own protocol.
@@ -210,22 +271,68 @@ impl GuestConn {
         timeout: Duration,
     ) -> Result<(u64, Reply), GuestConnError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let ends = matches!(req, HostReq::Shutdown { .. });
+        let msg = HostMsg::Request { id, req };
+        // The guest would end the connection over it.
+        msg.validate()?;
+        let frame = encode(&msg)?;
+        let late = |_| GuestConnError::Timeout(timeout);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, tx);
-        let frame = encode(&HostMsg::Request { id, req })?;
-        if let Err(e) = self.writer.lock().await.write_all(&frame).await {
-            self.pending.lock().unwrap().remove(&id);
-            return Err(e.into());
+        {
+            let writer = tokio::time::timeout(timeout, self.writer.lock());
+            let mut writer = writer.await.map_err(late)?;
+            let w = writer.as_mut().ok_or(GuestConnError::Closed)?;
+            self.pending.lock().unwrap().insert(id, tx);
+            self.ending.fetch_or(ends, Ordering::SeqCst);
+            let sent = tokio::time::timeout(timeout, w.write_all(&frame)).await;
+            if !matches!(sent, Ok(Ok(()))) {
+                // Part of the frame may be out: nothing can follow it.
+                *writer = None;
+                self.pending.lock().unwrap().remove(&id);
+                sent.map_err(late)??;
+            }
         }
         match tokio::time::timeout(timeout, rx).await {
-            Err(_) => {
+            Err(e) => {
                 self.pending.lock().unwrap().remove(&id);
-                Err(GuestConnError::Timeout(timeout))
+                Err(late(e))
             }
             Ok(Err(_)) => Err(GuestConnError::Closed),
-            Ok(Ok(Err(e))) => Err(GuestConnError::Guest(e)),
-            Ok(Ok(Ok(r))) => Ok((id, r)),
+            Ok(Ok(r)) => r.map(|r| (id, r)),
         }
+    }
+
+    fn answer(&self, id: u64, result: Result<Reply, GuestConnError>) {
+        if let Some(tx) = self.pending.lock().unwrap().remove(&id) {
+            let _ = tx.send(result);
+        }
+    }
+
+    /// A new connection to the same VM, if it still runs.
+    async fn again(
+        &self,
+        events: &mpsc::UnboundedSender<GuestEvent>,
+    ) -> Option<(OwnedReadHalf, OwnedWriteHalf)> {
+        for wait in [0, 100, 200, 400, 800, 1600] {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            // Another VM may be behind the socket by now.
+            if self.ending.load(Ordering::SeqCst) || events.is_closed() {
+                return None;
+            }
+            let new = async {
+                let s = vsock::connect_async(&self.vsock_uds, CONTROL_PORT).await?;
+                handshake(s).await
+            };
+            match tokio::time::timeout(Duration::from_secs(5), new).await {
+                Ok(Ok((r, w, version, boot_ns))) => {
+                    let same = version == self.init_version && boot_ns == self.boot_ns;
+                    return same.then_some((r, w));
+                }
+                Ok(Err(GuestConnError::Version(_))) => return None,
+                _ => {}
+            }
+        }
+        None
     }
 
     pub async fn request(&self, req: HostReq) -> Result<Reply, GuestConnError> {
@@ -263,23 +370,8 @@ pub struct ExecReq<'a> {
 async fn read_frame<T: serde::de::DeserializeOwned + pocket_proto::frame::Validate>(
     r: &mut (impl AsyncReadExt + Unpin),
 ) -> Result<Option<T>, GuestConnError> {
-    let mut len = [0u8; 4];
-    match r.read_exact(&mut len).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e.into()),
-    }
-    let len = u32::from_be_bytes(len) as usize;
-    if len > MAX_FRAME {
-        return Err(pocket_proto::ProtoError::FrameTooLarge {
-            len,
-            max: MAX_FRAME,
-        }
-        .into());
-    }
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf).await?;
-    Ok(Some(decode(&buf)?))
+    let payload = read_payload(r).await?;
+    Ok(payload.map(|p| decode(&p)).transpose()?)
 }
 
 /// Next frame of an exec stream (guest output: validated like every guest frame).
@@ -464,6 +556,126 @@ impl GuestConn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::UnixListener;
+
+    /// Plays a VM behind its socket, up to where requests begin.
+    async fn vm(l: &UnixListener, boot_ns: u64) -> UnixStream {
+        let (mut s, _) = l.accept().await.unwrap();
+        while s.read_u8().await.unwrap() != b'\n' {}
+        s.write_all(b"OK 1\n").await.unwrap();
+        let hello = GuestMsg::Hello {
+            proto_version: PROTO_VERSION,
+            init_version: "1".into(),
+        };
+        let ready = GuestMsg::Ready {
+            boot_ns_since_kernel_start: boot_ns,
+            init_ns: 0,
+        };
+        for m in [hello, ready] {
+            s.write_all(&encode(&m).unwrap()).await.unwrap();
+        }
+        let said = read_frame::<HostMsg>(&mut s).await.unwrap().unwrap();
+        assert!(matches!(said, HostMsg::Hello { .. }));
+        s
+    }
+
+    async fn asked(s: &mut UnixStream) -> u64 {
+        match read_frame(s).await.unwrap() {
+            Some(HostMsg::Request { id, .. }) => id,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn say(s: &mut UnixStream, m: GuestMsg) {
+        s.write_all(&encode(&m).unwrap()).await.unwrap();
+    }
+
+    fn notify(title: &str) -> GuestMsg {
+        GuestMsg::Event(GuestEvent::Notify {
+            session: None,
+            title: title.into(),
+            body: String::new(),
+        })
+    }
+
+    type Events = mpsc::UnboundedReceiver<GuestEvent>;
+
+    async fn connected(name: &str) -> (UnixListener, UnixStream, Arc<GuestConn>, Events) {
+        let path = std::env::temp_dir().join(format!("pocket-g-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let l = UnixListener::bind(&path).unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let wait = Duration::from_secs(10);
+        let (s, g) = tokio::join!(vm(&l, 5), GuestConn::connect(&path, wait, tx));
+        (l, s, g.unwrap(), rx)
+    }
+
+    #[tokio::test]
+    async fn one_invalid_message_costs_only_itself() {
+        let (_l, mut s, g, mut events) = connected("skip").await;
+        // Too long, of a kind nobody knows, with something behind it, empty.
+        say(&mut s, notify(&"x".repeat(300))).await;
+        for frame in [&[0, 0, 0, 2, 3, 99][..], &[0, 0, 0, 3, 2, 1, 9], &[0; 4]] {
+            s.write_all(frame).await.unwrap();
+        }
+        say(&mut s, notify("good")).await;
+        let GuestMsg::Event(good) = notify("good") else {
+            unreachable!()
+        };
+        assert_eq!(events.recv().await, Some(good));
+
+        let t = Instant::now();
+        let (r, ()) = tokio::join!(g.request(HostReq::Running), async {
+            let result = Ok(Reply::Running(vec!["\x1b".into()]));
+            let id = asked(&mut s).await;
+            say(&mut s, GuestMsg::Reply { id, result }).await;
+        });
+        assert!(matches!(r, Err(GuestConnError::Proto(_))), "{r:?}");
+        assert!(t.elapsed() < Duration::from_secs(10));
+        let (r, ()) = tokio::join!(g.request(HostReq::Running), async {
+            let result = Ok(Reply::Done);
+            let id = asked(&mut s).await;
+            say(&mut s, GuestMsg::Reply { id, result }).await;
+        });
+        assert_eq!(r.unwrap(), Reply::Done);
+    }
+
+    #[tokio::test]
+    async fn a_broken_connection_is_made_again_to_the_same_vm_only() {
+        let (l, mut s, g, mut events) = connected("again").await;
+        let (lost, mut s) = tokio::join!(g.request(HostReq::Running), async {
+            asked(&mut s).await;
+            s.write_all(&u32::MAX.to_be_bytes()).await.unwrap();
+            vm(&l, 5).await
+        });
+        assert!(matches!(lost, Err(GuestConnError::Closed)), "{lost:?}");
+        say(&mut s, notify("later")).await;
+        assert!(events.recv().await.is_some());
+        let (r, ()) = tokio::join!(g.request(HostReq::Running), async {
+            let result = Ok(Reply::Done);
+            let id = asked(&mut s).await;
+            say(&mut s, GuestMsg::Reply { id, result }).await;
+        });
+        assert_eq!(r.unwrap(), Reply::Done);
+
+        drop(s);
+        let _other = vm(&l, 6).await;
+        let r = g.request(HostReq::Running).await;
+        assert!(matches!(r, Err(GuestConnError::Closed)), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn a_request_the_vm_would_refuse_is_not_sent() {
+        let (_l, mut s, g, _events) = connected("refuse").await;
+        let r = g.request(HostReq::Listens { port: 0 }).await;
+        assert!(matches!(r, Err(GuestConnError::Proto(_))), "{r:?}");
+        let (r, ()) = tokio::join!(g.request(HostReq::Running), async {
+            let result = Ok(Reply::Done);
+            let id = asked(&mut s).await;
+            say(&mut s, GuestMsg::Reply { id, result }).await;
+        });
+        assert_eq!(r.unwrap(), Reply::Done);
+    }
 
     #[test]
     fn protocol_9_is_asked_with_its_own_number() {

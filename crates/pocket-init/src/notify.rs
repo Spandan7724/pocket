@@ -4,6 +4,8 @@
 
 use std::time::{Duration, Instant};
 
+use pocket_proto::guest::{MAX_NOTIFY_BODY, MAX_NOTIFY_TITLE, cut};
+
 const MAX_OSC: usize = 2048;
 const MIN_GAP: Duration = Duration::from_secs(1);
 
@@ -35,16 +37,19 @@ enum St {
     StrEsc,
 }
 
-fn clean(b: &[u8]) -> String {
-    String::from_utf8_lossy(b)
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(1024)
-        .collect()
+fn clean(s: &str, max: usize) -> String {
+    let mut s: String = s.chars().filter(|c| !c.is_control()).collect();
+    cut(&mut s, max);
+    s
 }
 
 fn parse_osc(osc: &[u8]) -> Option<Found> {
-    let text = std::str::from_utf8(osc).ok()?;
+    let text = match std::str::from_utf8(osc) {
+        Ok(t) => t,
+        // `MAX_OSC` can end within a character.
+        Err(e) if e.error_len().is_none() => std::str::from_utf8(&osc[..e.valid_up_to()]).ok()?,
+        Err(_) => return None,
+    };
     if let Some(rest) = text.strip_prefix("9;") {
         // `9;4;…` is a progress report (ConEmu/Windows Terminal), not a notification.
         if rest.starts_with("4;") {
@@ -52,14 +57,14 @@ fn parse_osc(osc: &[u8]) -> Option<Found> {
         }
         return Some(Found::Notify {
             title: String::new(),
-            body: clean(rest.as_bytes()),
+            body: clean(rest, MAX_NOTIFY_BODY),
         });
     }
     let rest = text.strip_prefix("777;notify;")?;
     let (title, body) = rest.split_once(';').unwrap_or((rest, ""));
     Some(Found::Notify {
-        title: clean(title.as_bytes()),
-        body: clean(body.as_bytes()),
+        title: clean(title, MAX_NOTIFY_TITLE),
+        body: clean(body, MAX_NOTIFY_BODY),
     })
 }
 
@@ -142,6 +147,29 @@ impl Scanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_notifications_are_cut_by_bytes_between_characters() {
+        for c in ["x", "é", "क", "🎉"] {
+            for text in (0..5).map(|n| "y".repeat(n) + &c.repeat(3000)) {
+                for osc in [format!("9;{text}"), format!("777;notify;{text};{text}")] {
+                    let mut s = Scanner::default();
+                    let found = s.feed(format!("\x1b]{osc}\x07").as_bytes());
+                    let [Found::Notify { title, body }] = &found[..] else {
+                        panic!("{found:?}");
+                    };
+                    assert!(title.len() <= 256 && body.len() <= 1024);
+                    let longest = if title.is_empty() {
+                        (body, 1024)
+                    } else {
+                        (title, 256)
+                    };
+                    assert!(longest.0.len() > longest.1 - 4 && text.starts_with(longest.0));
+                }
+            }
+        }
+        assert_eq!(Scanner::default().feed(b"\x1b]9;\xff\xfe\x07"), vec![]);
+    }
 
     #[test]
     fn bells_and_osc_notifications() {

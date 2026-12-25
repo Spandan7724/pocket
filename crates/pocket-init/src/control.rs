@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use pocket_proto::frame::{recv, send};
+use pocket_proto::frame::{Validate, encode, recv, send};
 use pocket_proto::guest::{
     ErrorKind, FALLBACK_USER, GuestError, GuestEvent, GuestMsg, HostMsg, HostReq, MAX_FILE,
     PROTO_VERSION, Reply, StreamAck, StreamOpen,
@@ -29,8 +29,29 @@ fn write(conn: &Conn, msg: &GuestMsg) -> bool {
     send(&mut &*f, msg).is_ok()
 }
 
+/// An answer that the host would not accept becomes an error, which it does.
+fn reply(conn: &Conn, id: u64, result: Result<Reply, GuestError>) -> bool {
+    let msg = GuestMsg::Reply { id, result };
+    match msg.validate().and_then(|()| encode(&msg)) {
+        Ok(frame) => {
+            let f = conn.lock().unwrap_or_else(|e| e.into_inner());
+            (&*f).write_all(&frame).is_ok()
+        }
+        Err(e) => {
+            log!("control: answer {id}: {e}");
+            let result = Err(GuestError::new(ErrorKind::Io, format!("the answer: {e}")));
+            write(conn, &GuestMsg::Reply { id, result })
+        }
+    }
+}
+
 /// Sends an event to every connected host; drops connections that fail.
-pub fn broadcast(event: GuestEvent) {
+pub fn broadcast(mut event: GuestEvent) {
+    event.fit();
+    if let Err(e) = event.validate() {
+        log!("control: event not sent: {e}");
+        return;
+    }
     let conns: Vec<(u64, Conn)> = CONNS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let msg = GuestMsg::Event(event);
     for (id, c) in conns {
@@ -87,11 +108,11 @@ pub fn serve_control(conn: File, ready: &ReadyInfo) {
             let result = shutdown::shutdown(timeout_ms)
                 .map(|()| Reply::Done)
                 .map_err(|e| GuestError::new(ErrorKind::Io, e));
-            write(&w, &GuestMsg::Reply { id: rid, result });
+            reply(&w, rid, result);
             sys::poweroff();
         }
         let result = handle(rid, req);
-        if !write(&w, &GuestMsg::Reply { id: rid, result }) {
+        if !reply(&w, rid, result) {
             break;
         }
     }

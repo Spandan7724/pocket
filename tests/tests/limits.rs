@@ -31,6 +31,40 @@ fn recorder(env: &mut Env) -> std::path::PathBuf {
     log
 }
 
+#[test]
+fn a_long_notification_does_not_cut_the_vm_off() {
+    let Some(a) = kvm_or_skip() else { return };
+    let mut env = Env::new("longnote", a.system.parent().unwrap());
+    let log = recorder(&mut env);
+    let vm = format!("longnote-{}", std::process::id());
+    let (title, hindi, chinese) = ("T".repeat(300), "क".repeat(500), "漢".repeat(900));
+    let say = format!(
+        "sleep 1; printf '\\033]777;notify;{title};one\\007'; sleep 2; \
+         printf '\\033]9;{hindi}\\007'; sleep 2; printf '\\033]9;{chinese}\\007'; exec sh"
+    );
+    let args = ["new", &vm, "--preset", "test", "--no-repo", "--detach"];
+    env.ok(&[&args[..], &["--", "sh", "-c", &say]].concat());
+    for (what, text) in [
+        ("the title", "T".repeat(200)),
+        ("Hindi", "क".repeat(300)),
+        ("Chinese", "漢".repeat(300)),
+    ] {
+        until(what, || {
+            let said = std::fs::read_to_string(&log).unwrap_or_default();
+            said.contains(&text).then_some(())
+        });
+    }
+    let t = Instant::now();
+    assert_eq!(env.ok(&["exec", &vm, "--", "echo", "here"]).trim(), "here");
+    env.ok(&["stop", &vm]);
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+    let log = env.log();
+    assert!(
+        !log.contains("guest control connection") && !log.contains("not stopped cleanly"),
+        "{log}"
+    );
+}
+
 /// The soft limit of open files of this process, which pocketd begins with.
 fn soft_limit(n: u64) -> u64 {
     // SAFETY: both calls get a valid struct.

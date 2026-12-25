@@ -11,7 +11,7 @@ use std::process::ExitCode;
 
 mod project;
 
-use pocket_proto::frame::send;
+use pocket_proto::frame::{Validate, send};
 use pocket_proto::guest::{ApprovalKind, GIT_PORT, GitOpen, GitService, GuestEvent};
 
 const GUEST_SOCK: &str = "/run/pocket/guest.sock";
@@ -140,7 +140,9 @@ fn pipe(host: File) -> io::Result<()> {
     Ok(())
 }
 
-fn to_host(ev: GuestEvent) -> io::Result<()> {
+fn to_host(mut ev: GuestEvent) -> io::Result<()> {
+    ev.fit();
+    ev.validate().map_err(io::Error::other)?;
     let s = std::os::unix::net::UnixStream::connect(GUEST_SOCK)
         .map_err(|e| io::Error::new(e.kind(), format!("{GUEST_SOCK}: {e}")))?;
     send(&mut &s, &ev).map_err(io::Error::other)
