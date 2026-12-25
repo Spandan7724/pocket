@@ -258,6 +258,15 @@ pub fn set_send_timeout(f: &File, after: std::time::Duration) -> io::Result<()> 
     .map(drop)
 }
 
+/// Can be read once the process has ended.
+pub fn pidfd_open(pid: u32) -> Option<File> {
+    // SAFETY: a new descriptor, owned by the File.
+    unsafe {
+        let fd = libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0);
+        (fd >= 0).then(|| File::from_raw_fd(fd as RawFd))
+    }
+}
+
 pub fn shutdown_both(f: &File) {
     // SAFETY: shutdown on an open socket.
     unsafe { libc::shutdown(f.as_raw_fd(), libc::SHUT_RDWR) };

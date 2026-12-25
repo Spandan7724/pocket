@@ -334,3 +334,53 @@ fn a_program_waits_for_a_slow_terminal_but_not_for_one_that_is_stuck() {
     let mut again = attach(&mut ctl, &vm, "s", true);
     again.wait_for("2000000\r\nfinished", 0, T);
 }
+
+#[test]
+fn a_session_ends_with_its_shell_and_not_with_what_that_left_behind() {
+    let Some(a) = kvm_or_skip() else { return };
+    let vm = TestVm::boot(&a, "ends", VmOpts::default());
+    let u = &vm.vsock_uds;
+    let mut ctl = Control::connect(u, T);
+    let mut run = |name: &str, script: &str| {
+        create(&mut ctl, name, &["/bin/sh"]).unwrap();
+        let mut at = attach(&mut ctl, &vm, name, true);
+        at.type_str(script);
+        let start = std::time::Instant::now();
+        let st = to_the_end(&mut at);
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "{name}: {:?}",
+            start.elapsed()
+        );
+        let ev = ctl.wait_event(T, |e| matches!(e, GuestEvent::SessionExited { .. }));
+        let (name, status) = (name.to_string(), st.unwrap());
+        assert_eq!(ev, GuestEvent::SessionExited { name, status });
+        (status, String::from_utf8_lossy(&at.seen).into_owned())
+    };
+    let (st, _) = run("quiet", "sleep 1000 &\nexit 5\n");
+    assert_eq!(st, ExitStatus::Code(5));
+    // All of the shell's own output is there.
+    let (st, out) = run("last", "sleep 1001 & seq 1 100000; echo by''e; exit 6\n");
+    assert_eq!(st, ExitStatus::Code(6));
+    assert!(out.contains("100000\r\nbye"), "{}", &out[out.len() - 200..]);
+    // One that never stops writing.
+    let (st, _) = run("loud", "yes &\nexit 7\n");
+    assert_eq!(st, ExitStatus::Code(7));
+    let (st, _) = run("killed", "sleep 1002 & kill -9 $$\n");
+    assert_eq!(st, ExitStatus::Signal(libc::SIGKILL));
+
+    assert!(
+        list(&mut ctl)
+            .iter()
+            .all(|s| s.exited.is_some() && s.attached == 0)
+    );
+    // As when a window closes: the jobs have no terminal any more, and one that writes ends.
+    let r = pocket_tests::guest::sh(
+        &mut ctl,
+        u,
+        "sleep 0.3; pgrep -x yes || echo no yes; for p in $(pgrep -x sleep); do readlink /proc/$p/fd/1; done; ls /dev/pts",
+    );
+    assert!(r.starts_with("no yes\n"), "{r}");
+    assert!(r.ends_with("\nptmx\n"), "a terminal is still there: {r}");
+    eprintln!("{r}");
+}

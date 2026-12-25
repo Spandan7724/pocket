@@ -26,6 +26,8 @@ const CLIENT_QUEUE: usize = 32;
 /// A client that takes nothing for this long, or twice as long if a part of a frame got through
 /// before, is dropped, so that the program and the other clients can go on.
 const STUCK: Duration = Duration::from_secs(3);
+/// The most that is read after the first program ended: more than a pty holds.
+const LAST_OUTPUT: usize = 64 * 1024;
 
 struct State {
     scrollback: VecDeque<u8>,
@@ -149,21 +151,58 @@ pub fn create(
     Ok(pid)
 }
 
-/// Reads the pty until every slave fd is closed, then reports the exit status.
+/// Hands out the output until the first program ends, or nobody has the terminal open. What it
+/// left in the background may keep it open for ever; it loses the terminal then, as it does when
+/// a window closes.
 fn pump(s: Arc<Session>, status: Receiver<ExitStatus>) {
     let Some(master) = s.master() else { return };
+    // None if it has ended already, or no descriptor is free.
+    let program = sys::pidfd_open(s.pid);
     let mut scan = crate::notify::Scanner::default();
     let mut buf = vec![0u8; CHUNK];
-    loop {
-        sys::readable([master.as_raw_fd(), -1], -1);
+    let mut ended = None;
+    let mut rest = LAST_OUTPUT;
+    while rest > 0 {
+        let fds = [
+            master.as_raw_fd(),
+            program.as_ref().map_or(-1, |p| p.as_raw_fd()),
+        ];
+        let (output, exit) = match (&ended, &program) {
+            (None, Some(_)) => sys::readable(fds, -1),
+            (None, None) => sys::readable(fds, 50),
+            (Some(_), _) => sys::readable([fds[0], -1], 0),
+        };
+        if ended.is_none() {
+            ended = if exit {
+                Some(status.recv().unwrap_or(ExitStatus::Code(0)))
+            } else {
+                status.try_recv().ok()
+            };
+            if ended.is_none() && !output {
+                continue;
+            }
+        }
+        if ended.is_some() && s.state().exited.is_none() {
+            // From here on nobody is sent into this session.
+            s.state().exited = ended;
+            continue;
+        }
+        if !output {
+            break;
+        }
         match (&*master).read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => hand_out(&s, &master, &mut scan, &buf[..n]),
+            Ok(n) => {
+                hand_out(&s, &master, &mut scan, &buf[..n]);
+                if ended.is_some() {
+                    rest = rest.saturating_sub(n);
+                }
+            }
             Err(e) if retry(&e) => {}
             Err(_) => break, // EIO: no slave left open
         }
     }
-    let st = status.recv().unwrap_or(ExitStatus::Code(0));
+    let st = ended.unwrap_or_else(|| status.recv().unwrap_or(ExitStatus::Code(0)));
     s.master.lock().unwrap_or_else(|e| e.into_inner()).take();
     drop(master);
     let clients = {

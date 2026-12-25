@@ -893,3 +893,43 @@ fn help_shows_eight_commands_and_all_of_them_on_request() {
     p.write(b"q");
     assert!(p.wait_exit(T).success());
 }
+
+/// The shell is what a session is for: what it leaves in the background does not hold it.
+#[test]
+fn leaving_ends_the_session_although_a_job_still_runs() {
+    let Some(env) = env("jobs") else { return };
+    let dir = project(&env, "jobs");
+    let mut a = terminal(&env, &dir, &[]);
+    line(&mut a, "sleep 987 & echo did $((1 + 1))", "did 2");
+    let start = Instant::now();
+    a.write(b"exit 5\r");
+    assert_eq!(a.wait_exit(T).code(), Some(5));
+    assert!(start.elapsed() < Duration::from_secs(10));
+    // The job goes on, and the next terminal gets a shell that answers.
+    env.ok(&["exec", "jobs", "--", "pgrep", "-f", "^sleep 987"]);
+    let mut b = terminal(&env, &dir, &[]);
+    at_prompt(&mut b);
+    b.write(b"exit\r");
+    assert_eq!(b.wait_exit(T).code(), Some(0));
+
+    // zsh and fish ask first, and end their jobs.
+    for shell in ["bash", "zsh", "fish"] {
+        let name = format!("jobs-{shell}");
+        env.ok(&["new", &name, "--no-repo", "--detach", "--", shell]);
+        let mut p = terminal(&env, &dir, &["attach", &name]);
+        p.wait_screen(|s| s.trim_end().ends_with(['$', '%', '>']), T);
+        p.write(b"sleep 988 &\r");
+        std::thread::sleep(Duration::from_millis(300));
+        p.write(b"exit 6\r");
+        std::thread::sleep(Duration::from_millis(700));
+        if p.child.try_wait().unwrap().is_none() {
+            p.write(b"exit 6\r");
+        }
+        assert_eq!(
+            p.wait_exit(Duration::from_secs(10)).code(),
+            Some(6),
+            "{shell}"
+        );
+        env.ok(&["rm", "-f", &name]);
+    }
+}
