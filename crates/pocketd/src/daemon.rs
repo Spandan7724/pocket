@@ -1012,7 +1012,7 @@ impl Daemon {
                 progress("note: this image has no git: the files come without their history");
             }
             if let Some(info) = repo.as_ref().filter(|_| !bare) {
-                let branch = if from_template {
+                let branch = if from_template && workspace::has_repo(&live).await? {
                     progress("updating the template's repository");
                     workspace::refresh(&live, info).await?
                 } else {

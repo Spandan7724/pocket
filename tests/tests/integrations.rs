@@ -135,6 +135,11 @@ fn ports_urls_notifications_approvals_and_project_config() {
         .local_addr()
         .unwrap()
         .port();
+    // A host port that is taken costs nothing: the one pocket picked goes on.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let want = format!("8765:{}", taken.local_addr().unwrap().port());
+    assert!(!env.pocket(&["port", &n, &want]).status.success());
+    assert!(http_get(hp, "/").contains("hello-from-pocket"));
     env.ok(&["port", &n, &format!("8766:{free}")]);
     until("fixed forward", || {
         http_get(free, "/")

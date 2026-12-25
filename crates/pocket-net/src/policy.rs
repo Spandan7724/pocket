@@ -334,6 +334,13 @@ const DEV_EXTRA: &[&str] = &[
     "dl.deno.land",
     "classic.yarnpkg.com",
     "cache.ruby-lang.org",
+    // Docker Hub's images, from its mirror or from where the Hub itself sends downloads.
+    "mirror.gcr.io",
+    "registry-1.docker.io",
+    "auth.docker.io",
+    "production.cloudflare.docker.com",
+    "production.cloudfront.docker.com",
+    "docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com",
     // Signatures of what comes from GitHub.
     "tuf-repo-cdn.sigstore.dev",
     "proxy.golang.org",

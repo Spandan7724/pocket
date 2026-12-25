@@ -615,6 +615,17 @@ impl MitmHooks for PocketHooks {
                     .is_some_and(|g| g.covers(host)))
     }
 
+    /// Only where the guard of protected branches is all that holds back a real login: one that
+    /// was copied into the VM. Without that, whoever says to be a container just gets no login.
+    fn intercepts_container(&self, host: &str, port: u16) -> bool {
+        let guarded = |g: &crate::guard::PushGuard| g.covers(host);
+        let copied =
+            |i: &Item| i.meta.copy_in && i.info.hosts.iter().any(|h| host_matches(h, host));
+        port == 443
+            && self.guard.read().unwrap().as_ref().is_some_and(guarded)
+            && self.items.read().unwrap().iter().any(copied)
+    }
+
     fn body_needed(&self, host: &str, req: &ReqHead) -> usize {
         if Self::is_refresh(host, req) && self.bound(host) {
             return 64 * 1024;

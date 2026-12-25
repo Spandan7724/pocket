@@ -55,7 +55,8 @@ printf 'HTTP/1.0 200 OK\r\n\r\nsum=%s\n' "$(psql -h db -U postgres -Atc 'select 
 #[test]
 fn hello_world_and_a_compose_project_with_a_database() {
     let Some(a) = kvm_or_skip() else { return };
-    let env = with_docker("docker", a.system.parent().unwrap());
+    let env = empty("docker", a.system.parent().unwrap()).with_templates(0);
+    let env = set_up(pocket_tests::downloads::cached(env));
     let vm = "dock";
     env.ok(&["new", vm, "--no-repo", "--detach"]);
     let sh = |s: &str| sh(&env, vm, s);
@@ -111,6 +112,26 @@ fn hello_world_and_a_compose_project_with_a_database() {
     );
     sh("cd ~/shop && docker compose up -d --wait 2>&1");
     assert_eq!(sh(ask), "sum=5050\n");
+    // Killed, or in a copy of the VM, whose processes do not go on, it starts again by itself.
+    let database = |vm: &str, but: &str| {
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            let now = self::sh(&env, vm, "pgrep -xo postgres; true");
+            if !now.trim().is_empty() && now != but {
+                return now;
+            }
+            assert!(Instant::now() < end, "{vm}: no database");
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    };
+    let before = database(vm, "");
+    sh("sudo pkill -9 dockerd; sudo pkill -9 containerd; sudo pkill -9 postgres; true");
+    database(vm, &before);
+    sh("cd ~/shop && docker compose up -d --wait 2>&1");
+    env.ok(&["save", vm, "--as", "shop"]);
+    env.ok(&["new", "copy", "--template", "shop", "--no-repo", "--detach"]);
+    database("copy", "");
+    env.ok(&["rm", "copy", "--force"]);
     sh("cd ~/shop && docker compose down -v 2>&1");
     assert_eq!(sh("docker ps -q | wc -l"), "0\n");
 }
@@ -164,6 +185,17 @@ fn containers_reach_sites_that_pocket_looks_into() {
             .any(|e| e["host"] == "gitlab.com" && e["kind"] == kind)
     };
     assert!(of("container"), "{l:#?}");
+
+    // Where pocket's proxy is the only way out, images come through that.
+    std::fs::write(
+        dir.join("pocket.toml"),
+        "version = 1\n[network]\nmode = \"proxy\"\n",
+    )
+    .unwrap();
+    let folder = dir.to_str().unwrap();
+    env.ok(&["new", "proxied", "--folder", folder, "--detach"]);
+    let said = sh(&env, "proxied", "docker run --rm hello-world");
+    assert!(said.contains("Hello from Docker!"), "{said}");
 }
 
 fn service(addr: &str) -> (u16, Arc<AtomicUsize>) {
@@ -222,6 +254,14 @@ fn containers_have_the_network_rules_of_their_vm() {
             std::thread::sleep(Duration::from_millis(200));
         }
     };
+    // The profile of common sources has Docker's own images.
+    env.ok(&["new", "dev", "--no-repo", "--detach", "--net", "dev"]);
+    sh(
+        &env,
+        "dev",
+        "docker run --rm hello-world | grep 'Hello from Docker!'",
+    );
+    env.ok(&["stop", "dev"]);
     let gateways = "$(ip route | awk '/default/ {print $3}')";
     // The usual network of a container, one of a project's own, and the VM's itself.
     for net in ["bridge", "mine", "host"] {

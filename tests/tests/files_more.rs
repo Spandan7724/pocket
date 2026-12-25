@@ -350,6 +350,21 @@ fn a_saved_template_without_a_project_starts_in_its_files() {
     env.ok(&["stop", &copy]);
     env.ok(&["start", &copy]);
     assert_eq!(sh(&env, &copy, "pwd; cat a.txt"), want);
+
+    // For a project with git, the template has no repository to update, or one of its own.
+    let repo = project(&env, "repo", true);
+    let log = "git log --format=%s -1; git status --porcelain | wc -l; git remote";
+    new(&env, &id("savedir3"), &repo, &["--template", "tpl"]);
+    let first = sh(&env, &id("savedir3"), log);
+    sh(
+        &env,
+        &vm,
+        "git init -q . && git add . && git -c user.name=T -c user.email=t@example.com commit -qm own",
+    );
+    env.ok(&["save", &vm, "--as", "own"]);
+    new(&env, &id("savedir4"), &repo, &["--template", "own"]);
+    assert_eq!(sh(&env, &id("savedir4"), log), first);
+    assert!(first.ends_with("\n0\nhost\n"), "{first}");
 }
 
 #[test]

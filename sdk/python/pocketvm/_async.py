@@ -47,7 +47,7 @@ class _Conn:
     async def message(self) -> Dict[str, Any]:
         try:
             return wire.parse(await self.reader.readline())
-        except ConnectionResetError as e:
+        except (BrokenPipeError, ConnectionResetError) as e:
             raise wire.lost() from e
 
     async def answer(self, id: int, event: Optional[Callable[[str], None]] = None) -> Any:
@@ -65,7 +65,7 @@ class _Conn:
     async def exactly(self, n: int) -> bytes:
         try:
             return await self.reader.readexactly(n)
-        except (asyncio.IncompleteReadError, ConnectionResetError) as e:
+        except (asyncio.IncompleteReadError, BrokenPipeError, ConnectionResetError) as e:
             raise wire.lost() from e
 
     async def rest(self) -> bytes:

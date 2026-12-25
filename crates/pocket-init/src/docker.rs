@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use pocket_proto::guest::ExitStatus;
 
 use crate::boot::DISK;
+use crate::process::GLOBAL_ENV;
 use crate::{log, reaper, sys, users};
 
 /// From `guest/tools/docker.sh`. Docker that the user installed on their own is theirs to run.
@@ -51,20 +52,24 @@ pub fn start(user: Option<&str>) -> io::Result<()> {
 }
 
 fn serve(listener: &UnixListener) {
-    let mut now = wants_to_run();
+    let mut failed = false;
     loop {
-        if !now {
+        // Also after it was killed, as when a copy of the VM starts without its processes.
+        if failed || !wants_to_run() {
             wait(listener);
         }
-        now = false;
         let since = Instant::now();
-        let ended = match run(listener) {
-            Ok(Some(status)) => format!("{status:?}"),
+        let ended = run(listener);
+        let killed = matches!(ended, Ok(Some(ExitStatus::Signal(_))));
+        match ended {
+            Ok(Some(status)) => log!("dockerd ended: {status:?}; see {LOG}"),
             Ok(None) => return,
-            Err(e) => e.to_string(),
-        };
-        log!("dockerd ended: {ended}; see {LOG}");
-        if since.elapsed() < Duration::from_secs(20) {
+            Err(e) => log!("dockerd does not run: {e}"),
+        }
+        failed = !killed && since.elapsed() < Duration::from_secs(20);
+        if killed {
+            std::thread::sleep(Duration::from_secs(1));
+        } else if failed {
             // Whoever waits for an answer gets none; otherwise they would wait forever.
             hang_up(listener);
             std::thread::sleep(Duration::from_secs(1));
@@ -98,6 +103,15 @@ pub fn stop(limit: Duration) {
         reaper::reap_all();
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// In a VM whose only way out is pocket's proxy, `docker pull` needs it like anyone else.
+fn proxy() -> Vec<(String, String)> {
+    let all = GLOBAL_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    all.iter()
+        .filter(|(k, _)| k.to_ascii_lowercase().ends_with("_proxy"))
+        .cloned()
+        .collect()
 }
 
 fn pid() -> MutexGuard<'static, Option<i32>> {
@@ -137,6 +151,7 @@ fn run(listener: &UnixListener) -> io::Result<Option<ExitStatus>> {
         )
         .env("HOME", "/root")
         .env("LISTEN_FDS", "1")
+        .envs(proxy())
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(out.try_clone()?)

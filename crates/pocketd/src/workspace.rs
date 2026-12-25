@@ -150,9 +150,22 @@ const NO_LFS: [&str; 6] = [
 ];
 
 pub async fn has_git(live: &Live) -> R<bool> {
+    succeeds(live, &["/bin/sh", "-c", "command -v git"]).await
+}
+
+/// A template may have been saved from a VM without one.
+pub async fn has_repo(live: &Live) -> R<bool> {
+    succeeds(
+        live,
+        &["/bin/sh", "-c", "test -e \"$1/.git\"", "sh", &live.dir],
+    )
+    .await
+}
+
+async fn succeeds(live: &Live, argv: &[&str]) -> R<bool> {
     let look = live.guest.exec(
         ExecReq {
-            argv: &["/bin/sh", "-c", "command -v git"],
+            argv,
             env: vec![],
             cwd: "/",
             user: live.user.as_deref(),
@@ -238,7 +251,9 @@ pub async fn refresh(live: &Live, info: &RepoInfo) -> R<String> {
         &[
             "/bin/sh",
             "-c",
-            "set -e; cd \"$3\"; git fetch --quiet host; git -c filter.lfs.smudge= -c filter.lfs.process= -c filter.lfs.required=false checkout --quiet -f -B \"$1\" \"$2\"; \
+            "set -e; cd \"$3\"; \
+             git remote get-url host >/dev/null 2>&1 || git remote add host pocket://host; \
+             git fetch --quiet host; git -c filter.lfs.smudge= -c filter.lfs.process= -c filter.lfs.required=false checkout --quiet -f -B \"$1\" \"$2\"; \
              for b in $(git for-each-ref --format='%(refname:short)' refs/heads/pocket/); do \
                [ \"$b\" = \"$1\" ] || git branch --quiet -D \"$b\"; done",
             "sh",

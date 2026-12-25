@@ -72,6 +72,10 @@ pub type HookFut<'a> = Pin<Box<dyn Future<Output = Action> + Send + 'a>>;
 pub trait MitmHooks: Send + Sync {
     /// Whether connections to `host:port` are terminated at all.
     fn intercepts(&self, host: &str, port: u16) -> bool;
+    /// The same for a container in the VM, which does not trust our certificate.
+    fn intercepts_container(&self, _host: &str, _port: u16) -> bool {
+        false
+    }
     /// Bytes of request body to read before [`MitmHooks::request`] decides (0 = none,
     /// capped at [`MAX_BODY_PEEK`]).
     fn body_needed(&self, _host: &str, _req: &ReqHead) -> usize {

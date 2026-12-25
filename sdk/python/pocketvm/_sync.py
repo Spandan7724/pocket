@@ -51,7 +51,7 @@ class _Conn:
     def message(self) -> Dict[str, Any]:
         try:
             return wire.parse(self.file.readline())
-        except ConnectionResetError as e:
+        except (BrokenPipeError, ConnectionResetError) as e:
             raise wire.lost() from e
 
     def answer(self, id: int, event: Optional[Callable[[str], None]] = None) -> Any:
@@ -67,7 +67,10 @@ class _Conn:
                 event(m["data"])
 
     def exactly(self, n: int) -> bytes:
-        data = self.file.read(n)
+        try:
+            data = self.file.read(n)
+        except (BrokenPipeError, ConnectionResetError) as e:
+            raise wire.lost() from e
         if len(data) < n:
             raise wire.lost()
         return data

@@ -4,12 +4,13 @@
 //! every resolved address is checked against the always-denied ranges, and we connect to
 //! exactly the address we checked (no second resolution → no DNS rebinding window).
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pocket_proto::rpc::{NetEntry, Verdict};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -33,9 +34,62 @@ pub struct SystemResolver;
 impl Resolver for SystemResolver {
     fn resolve<'a>(&'a self, host: &'a str) -> ResolveFut<'a> {
         Box::pin(async move {
-            let addrs = tokio::net::lookup_host((host, 0)).await?;
-            Ok(addrs.map(|a| a.ip()).collect())
+            if let Some(known) = LOOKUPS.lock().unwrap().get(host)
+                && known.0.elapsed() < KNOWN_FOR
+            {
+                return Ok(known.1.clone());
+            }
+            let host = host.to_string();
+            let found = hedged(ASK_AGAIN, || {
+                let host = host.clone();
+                async move {
+                    let addrs = tokio::net::lookup_host((host, 0)).await?;
+                    Ok(addrs.map(|a| a.ip()).collect::<Vec<_>>())
+                }
+            })
+            .await?;
+            let mut all = LOOKUPS.lock().unwrap();
+            all.retain(|_, (at, _)| at.elapsed() < KNOWN_FOR);
+            all.insert(host, (Instant::now(), found.clone()));
+            Ok(found)
         })
+    }
+}
+
+type Known = HashMap<String, (Instant, Vec<IpAddr>)>;
+/// A program asks for each name at least twice: in its own lookup, and when it connects.
+static LOOKUPS: LazyLock<Mutex<Known>> = LazyLock::new(Default::default);
+const KNOWN_FOR: Duration = Duration::from_secs(10);
+
+/// The host's resolver waits 5 s after one lost packet, by when many programs have given up.
+const ASK_AGAIN: Duration = Duration::from_millis(1200);
+
+/// Asks up to three times, `wait` apart, without giving up on the earlier ones. The first
+/// success counts, or the last error.
+async fn hedged<T, F>(wait: Duration, ask: impl Fn() -> F) -> io::Result<T>
+where
+    T: Send + 'static,
+    F: Future<Output = io::Result<T>> + Send + 'static,
+{
+    let mut running = tokio::task::JoinSet::new();
+    running.spawn(ask());
+    let mut more = 2;
+    loop {
+        let r = tokio::select! {
+            r = running.join_next() => r,
+            _ = tokio::time::sleep(wait), if more > 0 => {
+                more -= 1;
+                running.spawn(ask());
+                continue;
+            }
+        };
+        match r {
+            Some(Ok(Ok(v))) => return Ok(v),
+            Some(Ok(Err(e))) if running.is_empty() => return Err(e),
+            Some(Err(e)) if running.is_empty() => return Err(io::Error::other(e)),
+            Some(_) => {}
+            None => return Err(io::Error::other("nothing was asked")),
+        }
     }
 }
 
@@ -391,8 +445,10 @@ where
         return Some(o);
     }
     if let Some(m) = &ctx.mitm
-        && kind != FROM_CONTAINER
-        && m.hooks.intercepts(&host, port)
+        && match kind {
+            FROM_CONTAINER => m.hooks.intercepts_container(&host, port),
+            _ => m.hooks.intercepts(&host, port),
+        }
     {
         return crate::mitm::serve(guest, head, &host, port, ctx, m, o).await;
     }
@@ -637,8 +693,8 @@ pub const FROM_CONTAINER: &str = "container";
 /// policy, resolution and always-denied ranges, SNI check, interception, logging — with
 /// the proxy's HTTP replies swallowed, since the client never spoke to a proxy.
 ///
-/// From a container the same rules hold, but nothing is intercepted: it would not trust the
-/// certificate, and is not given logins.
+/// From a container the same rules hold, but next to nothing is intercepted: it would not trust
+/// the certificate. So it is not given logins either.
 pub async fn serve_direct<S>(
     guest: S,
     ctx: Arc<ProxyCtx>,
@@ -1332,6 +1388,48 @@ mod quiet_tests {
         p.deny
             .push(crate::policy::Rule::parse("api.anthropic.com").unwrap());
         assert!(p.decide_name("api.anthropic.com").is_err());
+    }
+}
+
+#[cfg(test)]
+mod lookups {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn one_lost_packet_does_not_make_a_lookup_slow() {
+        let ms = Duration::from_millis;
+        // How long each try takes, and whether it finds something.
+        let run = |tries: &'static [(u64, bool)]| async move {
+            let n = Arc::new(AtomicUsize::new(0));
+            let began = tokio::time::Instant::now();
+            let r = hedged(ms(1200), || {
+                let (wait, ok) = tries[n.fetch_add(1, Ordering::SeqCst)];
+                async move {
+                    tokio::time::sleep(ms(wait)).await;
+                    if ok {
+                        Ok(wait)
+                    } else {
+                        Err(io::Error::other("no such name"))
+                    }
+                }
+            });
+            (
+                r.await.ok(),
+                began.elapsed().as_millis() / 10 * 10,
+                n.load(Ordering::SeqCst),
+            )
+        };
+        assert_eq!(run(&[(50, true)]).await, (Some(50), 50, 1));
+        assert_eq!(run(&[(50, false)]).await, (None, 50, 1));
+        assert_eq!(run(&[(5000, true), (50, true)]).await, (Some(50), 1250, 2));
+        assert_eq!(
+            run(&[(1300, false), (400, true)]).await,
+            (Some(400), 1600, 2)
+        );
+        let slow = &[(5000, true), (5000, true), (5000, true)];
+        assert_eq!(run(slow).await, (Some(5000), 5000, 3));
     }
 }
 

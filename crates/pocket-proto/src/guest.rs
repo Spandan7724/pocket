@@ -473,7 +473,8 @@ pub enum ProxyOpen {
         port: u16,
         sni: Option<String>,
         /// It comes from a container in the VM, which does not know pocket's certificate. The
-        /// host may believe it: who is left out of the interception gets no login either.
+        /// host may believe it: who is left out of the interception gets no login either, and
+        /// where a real one was copied into the VM, nobody is left out.
         container: bool,
     },
     /// Transparent mode: may the guest resolve `name`? The host checks the policy, logs,

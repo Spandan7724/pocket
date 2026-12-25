@@ -1402,3 +1402,47 @@ async fn a_login_goes_to_its_own_provider_and_nowhere_else() {
     let (_, a) = ask("auth.openai.com", "POST", "/oauth/token", &[], &body).await;
     assert!(matches!(a, Action::Respond(r) if r.status == 401));
 }
+
+/// Whoever says to be a container gets no login, so it may go past the interception, except
+/// where a real token was copied into the VM and only the guard holds a push back.
+#[test]
+fn a_container_does_not_get_past_the_guard_with_a_copied_token() {
+    let home = Home::new("container-guard");
+    let item = |copy_in: bool| crate::inject::Item {
+        info: pocket_proto::rpc::SecretInfo {
+            name: "gh".into(),
+            provider: "github".into(),
+            kind: "token".into(),
+            hosts: vec!["github.com".into(), "*.github.com".into()],
+            env: vec![],
+            header: None,
+            storage: "file".into(),
+            created_at: 0,
+        },
+        real: "real".into(),
+        meta: crate::inject::InjectedSecret {
+            name: "gh".into(),
+            placeholder: "ph".into(),
+            copy_in,
+            ..Default::default()
+        },
+        chat: None,
+        old_access: vec![],
+    };
+    let h = hooks(vec![], Arc::new(Logins::at(&home.0)));
+    let guard = crate::guard::PushGuard {
+        hosts: vec!["github.com".into()],
+        allow: vec![],
+        protected: vec!["main".into()],
+        created: Default::default(),
+    };
+    *h.items.write().unwrap() = vec![item(false)];
+    *h.guard.write().unwrap() = Some(guard);
+    assert!(h.intercepts("github.com", 443));
+    assert!(!h.intercepts_container("github.com", 443));
+    *h.items.write().unwrap() = vec![item(true)];
+    assert!(h.intercepts_container("github.com", 443));
+    assert!(!h.intercepts_container("example.com", 443));
+    *h.guard.write().unwrap() = None;
+    assert!(!h.intercepts_container("github.com", 443));
+}

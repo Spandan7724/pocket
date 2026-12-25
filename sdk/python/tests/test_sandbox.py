@@ -20,6 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import pocketvm
+from pocketvm import _wire as wire
 from pocketvm import (
     AsyncSandbox,
     CommandFailed,
@@ -492,6 +493,36 @@ class Cancelled(unittest.IsolatedAsyncioTestCase):
             q = box.start("echo a; sleep 0.2; echo b", on_stdout=slow)
             self.assertEqual(q.wait(30).exit_code, 0)
             self.assertEqual("".join(late), "a\nb\n")
+
+    async def test_a_connection_that_breaks_off_is_a_pocket_error(self):
+        from pocketvm import _async, _sync
+
+        async def refuse(reader, writer):
+            await reader.readline()
+            writer.write(b'{"id":0,"result":{}}\n')
+            await reader.readline()
+            writer.transport.abort()
+
+        with tempfile.TemporaryDirectory() as t:
+            server = await asyncio.start_unix_server(refuse, f"{t}/s")
+            before, wire.socket_path = wire.socket_path, lambda: f"{t}/s"
+            try:
+                data = os.urandom(30 << 20)
+                box = _async.AsyncSandbox()
+                box._opened, box._lease, box._id = True, object(), "x"
+                for call in (lambda: box.write("f", data), lambda: box.read("f")):
+                    with self.assertRaises(PocketError):
+                        await call()
+                box._lease = None
+                same = _sync.Sandbox.__new__(_sync.Sandbox)
+                same._lease, same._id = object(), "x"
+                for call in (lambda: same.write("f", data), lambda: same.read("f")):
+                    with self.assertRaises(PocketError):
+                        await asyncio.to_thread(call)
+                same._lease = None
+            finally:
+                wire.socket_path = before
+                server.close()
 
     async def test_not_started(self):
         box = AsyncSandbox()

@@ -110,10 +110,8 @@ impl Daemon {
                     ),
                 ));
             }
-            // pocket had picked that one by itself. What is connected goes on.
-            if let Some(f) = live.host.ports.lock().unwrap().remove(&guest) {
-                f.task.abort();
-            }
+            // pocket had picked that one by itself. It makes room once the other is open; what
+            // is connected goes on.
         }
         let want = host.unwrap_or(guest);
         let l = match TcpListener::bind(("127.0.0.1", want)).await {
@@ -155,13 +153,18 @@ impl Daemon {
             process,
             auto,
         };
-        live.host.ports.lock().unwrap().insert(
-            guest,
-            Forward {
-                info: info.clone(),
-                task,
-            },
-        );
+        let it = Forward {
+            info: info.clone(),
+            task,
+        };
+        let old = live.host.ports.lock().unwrap().insert(guest, it);
+        if let Some(old) = old {
+            self.emit(Event::Port {
+                pocket: live.name.clone(),
+                port: old.info.clone(),
+                open: false,
+            });
+        }
         tracing::info!("{}: forwarding 127.0.0.1:{hp} → guest :{guest}", live.name);
         self.emit(Event::Port {
             pocket: live.name.clone(),
