@@ -200,15 +200,62 @@ pub fn accept(listener: &File) -> io::Result<File> {
     }
 }
 
-/// Whether a write to `fd` would go through right now.
-pub fn writable(fd: RawFd) -> bool {
+/// Which of two descriptors can be read or have ended (-1: neither); waits up to `ms` for one.
+pub fn readable(fds: [RawFd; 2], ms: libc::c_int) -> (bool, bool) {
+    let mut p = fds.map(|fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    // SAFETY: two valid pollfds.
+    let n = unsafe { libc::poll(p.as_mut_ptr(), 2, ms) };
+    if n < 0 {
+        // A signal; reading finds out.
+        return (true, false);
+    }
+    (p[0].revents != 0, p[1].revents != 0)
+}
+
+pub fn wait_writable(fd: RawFd, ms: libc::c_int) {
     let mut p = libc::pollfd {
         fd,
         events: libc::POLLOUT,
         revents: 0,
     };
-    // SAFETY: one valid pollfd, no waiting.
-    unsafe { libc::poll(&mut p, 1, 0) == 1 && p.revents & libc::POLLOUT != 0 }
+    // SAFETY: one valid pollfd.
+    unsafe { libc::poll(&mut p, 1, ms) };
+}
+
+pub fn set_nonblocking(f: &File) -> io::Result<()> {
+    // SAFETY: plain calls on an open descriptor.
+    unsafe {
+        let old = cvt(libc::fcntl(f.as_raw_fd(), libc::F_GETFL))?;
+        cvt(libc::fcntl(
+            f.as_raw_fd(),
+            libc::F_SETFL,
+            old | libc::O_NONBLOCK,
+        ))
+        .map(drop)
+    }
+}
+
+/// A write that gets nothing through for this long fails.
+pub fn set_send_timeout(f: &File, after: std::time::Duration) -> io::Result<()> {
+    let t = libc::timeval {
+        tv_sec: after.as_secs() as libc::time_t,
+        tv_usec: 0,
+    };
+    // SAFETY: the kernel reads a local timeval of the size given.
+    cvt(unsafe {
+        libc::setsockopt(
+            f.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDTIMEO,
+            (&t as *const libc::timeval).cast(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        )
+    })
+    .map(drop)
 }
 
 pub fn shutdown_both(f: &File) {

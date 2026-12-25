@@ -74,9 +74,26 @@ struct Shared {
     clip: Mutex<Option<Vec<u8>>>,
     notices: std::sync::mpsc::Sender<String>,
     notice_wake: i32,
+    /// When the terminal last kept its output waiting for long.
+    behind: Mutex<Option<Instant>>,
 }
 
 impl Shared {
+    /// To the terminal, which can stop taking output: Ctrl-S, a selection, a slow connection.
+    fn show(&self, d: &[u8]) {
+        let start = Instant::now();
+        out(d);
+        if start.elapsed() > Duration::from_secs(1) {
+            *self.behind.lock().unwrap() = Some(Instant::now());
+        }
+    }
+
+    /// The VM drops a terminal that takes nothing for some seconds, so that its programs go on.
+    fn fell_behind(&self) -> bool {
+        let at = *self.behind.lock().unwrap();
+        at.is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+    }
+
     fn notify(&self, text: String) {
         if self.notices.send(text).is_ok() {
             // SAFETY: write(2) on our own pipe.
@@ -122,6 +139,7 @@ impl Session {
             clip: Mutex::new(None),
             notices,
             notice_wake,
+            behind: Mutex::new(None),
         });
         let mut clip = crate::notice::Osc52::new(crate::notice::clipboard_policy());
         let mut rd = stream.try_clone().map_err(|e| CliError::io("attach", e))?;
@@ -156,7 +174,7 @@ impl Session {
                             Some(buf) => buf.extend_from_slice(&d),
                             None => {
                                 drop(held);
-                                out(&d);
+                                shared2.show(&d);
                             }
                         }
                     }
@@ -658,6 +676,7 @@ pub fn attach_to(
     unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
     let (notice_r, notice_w) = (fds[0], fds[1]);
     crate::notice::subscribe(pocket.to_string(), ntx.clone(), notice_w);
+    let mut back: Option<Instant> = None;
     loop {
         let Response::Attach {
             session: name,
@@ -679,6 +698,7 @@ pub fn attach_to(
             guard = Some(RawGuard::enter().map_err(|e| CliError::io("set raw mode", e))?);
         }
         let end = run(&mut s, client, pocket, &name, &nrx, notice_r);
+        let shared = s.shared.clone();
         drop(s);
         match end {
             End::Switch(next) => {
@@ -734,8 +754,18 @@ pub fn attach_to(
                 });
             }
             End::Lost(why) => {
+                let behind = shared.fell_behind() && runs(client, pocket);
+                let now = if behind { None } else { ended_as(pocket) };
+                let again = back.is_none_or(|t: Instant| t.elapsed() > Duration::from_secs(10));
+                if now.is_none() && (behind || again && runs(client, pocket)) {
+                    leave_guest_screen();
+                    out(b"\x1b[2m[your terminal was too far behind; this is the session again]\x1b[0m\r\n");
+                    back = Some(Instant::now());
+                    session = Some(name);
+                    continue;
+                }
                 drop(guard);
-                if ended_as(pocket) == Some(PocketState::Hibernated) {
+                if now == Some(PocketState::Hibernated) {
                     let back = if folder {
                         "`pocket` here".into()
                     } else {
@@ -755,6 +785,14 @@ pub fn attach_to(
             }
         }
     }
+}
+
+fn runs(client: &mut Client, pocket: &str) -> bool {
+    let Ok(Response::Pockets(all)) = client.request(Request::List) else {
+        return false;
+    };
+    all.iter()
+        .any(|p| (p.name == pocket || p.id == pocket) && p.state == PocketState::Running)
 }
 
 /// What became of the VM, if that is why a session ended. pocketd notes it a moment after the

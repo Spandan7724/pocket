@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use pocket_proto::guest::{ErrorKind, ExitStatus, GuestEvent, HostReq, PtySize, Reply};
+use pocket_proto::ProtoError;
+use pocket_proto::frame::recv;
+use pocket_proto::guest::{AttachOut, ErrorKind, ExitStatus, GuestEvent, HostReq, PtySize, Reply};
 use pocket_tests::guest::{Attach, Control, argv, new_token};
 use pocket_tests::{TestVm, VmOpts, kvm_or_skip};
 
@@ -243,4 +245,92 @@ fn a_detached_session_answers_the_device_attributes_query() {
     let mut late = Attach::open(&mut ctl, u, "alone", SIZE, true).unwrap();
     late.wait_for("asked", 0, T);
     assert!(!late.seen.windows(3).any(|w| w == b"\x1b[c"));
+}
+
+/// Reads to the end of the stream; the exit status, if it came.
+fn to_the_end(at: &mut Attach) -> Option<ExitStatus> {
+    at.stream.set_read_timeout(Some(T)).unwrap();
+    loop {
+        match recv::<_, AttachOut>(&mut at.stream) {
+            Ok(Some(AttachOut::Data(d))) => at.seen.extend(d),
+            Ok(Some(AttachOut::Exited(st))) => return Some(st),
+            Ok(None) | Err(ProtoError::Truncated) => return None,
+            Err(e) => panic!("the stream stays open and silent: {e}"),
+        }
+    }
+}
+
+/// As `wait_for`, for much output.
+fn read_until(at: &mut Attach, needle: &str) {
+    at.stream.set_read_timeout(Some(T)).unwrap();
+    let mut from = at.seen.len();
+    while !at.seen[from..]
+        .windows(needle.len())
+        .any(|w| w == needle.as_bytes())
+    {
+        from = at.seen.len().saturating_sub(needle.len()).max(from);
+        match recv::<_, AttachOut>(&mut at.stream) {
+            Ok(Some(AttachOut::Data(d))) => at.seen.extend(d),
+            other => panic!(
+                "after {} bytes, before {needle:?}: {other:?}",
+                at.seen.len()
+            ),
+        }
+    }
+}
+
+fn attach(ctl: &mut Control, vm: &TestVm, name: &str, replay: bool) -> Attach {
+    Attach::open(ctl, &vm.vsock_uds, name, SIZE, replay).unwrap()
+}
+
+#[test]
+fn a_program_waits_for_a_slow_terminal_but_not_for_one_that_is_stuck() {
+    let Some(a) = kvm_or_skip() else { return };
+    let vm = TestVm::boot(&a, "slow", VmOpts::default());
+    let mut ctl = Control::connect(&vm.vsock_uds, T);
+    create(&mut ctl, "s", &["/bin/sh"]).unwrap();
+
+    // Slower than the program, with pauses: nothing is missing.
+    let mut slow = attach(&mut ctl, &vm, "s", true);
+    slow.type_str("seq 1 400000; echo do''ne\n");
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(700));
+        read_until(&mut slow, "\n");
+    }
+    read_until(&mut slow, "done");
+    let text = String::from_utf8_lossy(&slow.seen).into_owned();
+    let lines = text.lines().filter_map(|l| l.parse::<u32>().ok());
+    assert!(lines.eq(1..=400_000), "output is missing");
+
+    // Ctrl-C and a new size get through while the output waits.
+    slow.type_str("yes\n");
+    std::thread::sleep(Duration::from_millis(500));
+    slow.resize(PtySize { rows: 41, cols: 99 });
+    slow.type_str("\x03");
+    std::thread::sleep(Duration::from_millis(200));
+    let mark = slow.seen.len();
+    slow.type_str("stty size\n");
+    read_until(&mut slow, "41 99");
+    let rest = slow.seen.len() - mark;
+    assert!(rest < 2 << 20, "{rest} bytes after Ctrl-C");
+
+    // Two that take nothing any more: the third goes on after a while, and they are told.
+    let mut stuck = attach(&mut ctl, &vm, "s", false);
+    let start = std::time::Instant::now();
+    slow.type_str("seq 1 800000; echo all''s well\n");
+    read_until(&mut slow, "alls well");
+    eprintln!("with a stuck client: {:?}", start.elapsed());
+    assert_eq!(list(&mut ctl)[0].attached, 1);
+    assert_eq!(to_the_end(&mut stuck), None);
+
+    // With nobody else there the program goes on, too, and what comes last is kept.
+    slow.type_str("seq 1 2000000; echo fini''shed\n");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !list(&mut ctl)[0].tail.contains("$ ") || list(&mut ctl)[0].attached > 0 {
+        assert!(std::time::Instant::now() < deadline, "{:?}", list(&mut ctl));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(to_the_end(&mut slow), None);
+    let mut again = attach(&mut ctl, &vm, "s", true);
+    again.wait_for("2000000\r\nfinished", 0, T);
 }

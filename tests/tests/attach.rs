@@ -210,6 +210,55 @@ fn terminal_restored_on_crash_and_on_signals() {
     );
 }
 
+/// As with a window that shows a lot at once, or one that stops taking output.
+#[test]
+fn fast_output_arrives_and_a_terminal_that_stood_still_comes_back() {
+    let Some((env, name)) = setup("flood") else {
+        return;
+    };
+    env.ok(&["new", &name, "--preset", "test", "--no-repo", "--detach"]);
+    let mut p = attach_pty(&env, &name, 24, 80);
+    p.wait_for("# ", 0, T);
+    let m = p.mark();
+    p.write(b"seq 1 1000000; echo do''ne\r");
+    assert!(p.wait_bytes(b"\r\n1000000\r\ndone\r\n", m, 3 * T));
+
+    p.write(b"yes\r");
+    std::thread::sleep(Duration::from_millis(700));
+    let t = Instant::now();
+    p.write(b"\x03");
+    std::thread::sleep(Duration::from_millis(100));
+    let m = p.mark();
+    p.write(b"echo ba''ck\r");
+    assert!(p.wait_bytes(b"back", m, T));
+    eprintln!("Ctrl-C during `yes`: prompt after {:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(5));
+    p.write(b"\x1dd");
+    assert!(p.wait_exit(T).success());
+
+    // Nobody reads this one for a while; the program ends all the same.
+    let mut c = env.cmd("pocket");
+    c.args(["attach", &name]);
+    let (mut m, mut child) = spawn_on_pty(c);
+    drain_until(&mut m, b"back");
+    m.write_all(b"seq 1 900000; touch /tmp/through; echo en''d\r")
+        .unwrap();
+    let end = Instant::now() + 2 * T;
+    while !env
+        .pocket(&["exec", &name, "--", "test", "-e", "/tmp/through"])
+        .status
+        .success()
+    {
+        assert!(Instant::now() < end, "the program waits for ever");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    drain_until(&mut m, b"900000\r\nend\r\n");
+    m.write_all(b"echo li''ve\r").unwrap();
+    drain_until(&mut m, b"live\r\n");
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Clipboard questions (OSC 52) stay out of the user's terminal however they are spelled, also
 /// without a session, and what a program or file gets is the exact output.
 #[test]
@@ -303,7 +352,9 @@ fn drain_until(master: &mut std::fs::File, needle: &[u8]) {
     let mut seen = vec![];
     let mut b = [0u8; 4096];
     let deadline = Instant::now() + T;
-    while !seen.windows(needle.len()).any(|w| w == needle) {
+    let mut from = 0;
+    while !seen[from..].windows(needle.len()).any(|w| w == needle) {
+        from = seen.len().saturating_sub(needle.len()).max(from);
         assert!(
             Instant::now() < deadline,
             "never saw {needle:?}: {}",

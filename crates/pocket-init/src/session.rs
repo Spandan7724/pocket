@@ -5,8 +5,9 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use pocket_proto::frame::{recv, send};
 use pocket_proto::guest::{
@@ -19,8 +20,12 @@ use crate::{control, log, sys};
 
 const SCROLLBACK: usize = 1 << 20;
 const CHUNK: usize = 32 * 1024;
-/// Output chunks queued per client before a slow client is disconnected.
-const CLIENT_QUEUE: usize = 256;
+/// Output chunks queued per client before the program has to wait, as on any slow terminal. What
+/// is in here still appears after Ctrl-C.
+const CLIENT_QUEUE: usize = 32;
+/// A client that takes nothing for this long, or twice as long if a part of a frame got through
+/// before, is dropped, so that the program and the other clients can go on.
+const STUCK: Duration = Duration::from_secs(3);
 
 struct State {
     scrollback: VecDeque<u8>,
@@ -37,7 +42,8 @@ pub struct Session {
     pid: u32,
     argv: Vec<String>,
     created_unix_ms: u64,
-    master: File,
+    /// Gone after the end: closing it is what hangs up the terminal.
+    master: Mutex<Option<Arc<File>>>,
     state: Mutex<State>,
 }
 
@@ -46,12 +52,24 @@ impl Session {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn master(&self) -> Option<Arc<File>> {
+        let m = self.master.lock().unwrap_or_else(|e| e.into_inner());
+        m.clone()
+    }
+
+    fn resize(&self, size: PtySize) {
+        if let Some(m) = self.master() {
+            let _ = sys::set_winsize(m.as_raw_fd(), size);
+        }
+        self.state().size = size;
+    }
+
     /// The program in the foreground, unless it is the one the session began with.
     fn program(&self) -> Option<String> {
         if self.state().exited.is_some() {
             return None;
         }
-        sys::foreground(self.master.as_raw_fd())
+        sys::foreground(self.master()?.as_raw_fd())
             .filter(|g| *g != self.pid as i32)
             .map(crate::process::program)
     }
@@ -107,13 +125,14 @@ pub fn create(
     }
     let io = |e: std::io::Error| GuestError::new(ErrorKind::Io, format!("pty: {e}"));
     let (master, slave) = sys::openpty(size).map_err(io)?;
+    sys::set_nonblocking(&master).map_err(io)?;
     let (child, status) = spawn(argv, env, cwd, Stdio3::Pty(slave), user)?;
     let s = Arc::new(Session {
         name: name.into(),
         pid: child.id(),
         argv: argv.to_vec(),
         created_unix_ms: sys::unix_ms(),
-        master,
+        master: Mutex::new(Some(Arc::new(master))),
         state: Mutex::new(State {
             scrollback: VecDeque::new(),
             clients: Vec::new(),
@@ -132,59 +151,21 @@ pub fn create(
 
 /// Reads the pty until every slave fd is closed, then reports the exit status.
 fn pump(s: Arc<Session>, status: Receiver<ExitStatus>) {
-    let mut buf = vec![0u8; CHUNK];
-    let mut master = &s.master;
+    let Some(master) = s.master() else { return };
     let mut scan = crate::notify::Scanner::default();
+    let mut buf = vec![0u8; CHUNK];
     loop {
-        let n = match master.read(&mut buf) {
+        sys::readable([master.as_raw_fd(), -1], -1);
+        match (&*master).read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok(n) => hand_out(&s, &master, &mut scan, &buf[..n]),
+            Err(e) if retry(&e) => {}
             Err(_) => break, // EIO: no slave left open
-        };
-        let data = &buf[..n];
-        let found = scan.feed(data);
-        if !found.is_empty() {
-            s.state().last_bell_unix_ms = sys::unix_ms();
-        }
-        for f in found {
-            control::broadcast(match f {
-                crate::notify::Found::Bell => GuestEvent::SessionBell {
-                    name: s.name.clone(),
-                },
-                crate::notify::Found::Notify { title, body } => GuestEvent::Notify {
-                    session: Some(s.name.clone()),
-                    title,
-                    body,
-                },
-            });
-        }
-        let mut st = s.state();
-        st.last_output_unix_ms = sys::unix_ms();
-        let answer = scan.take_asked() && st.clients.is_empty();
-        st.tail.feed(data);
-        st.scrollback.extend(data);
-        let excess = st.scrollback.len().saturating_sub(SCROLLBACK);
-        st.scrollback.drain(..excess);
-        st.clients.retain(
-            |(id, tx)| match tx.try_send(AttachOut::Data(data.to_vec())) {
-                Ok(()) => true,
-                Err(TrySendError::Full(_)) => {
-                    log!("session {}: client {id} too slow, disconnected", s.name);
-                    false
-                }
-                Err(TrySendError::Disconnected(_)) => false,
-            },
-        );
-        drop(st);
-        // Nobody attached yet: answer for the terminal, as tmux does (VT100 with advanced
-        // video), or fish stalls for 2 s and prints a warning. Never block on a full input
-        // buffer, this thread also drains the output.
-        if answer && sys::writable(s.master.as_raw_fd()) {
-            let _ = master.write_all(b"\x1b[?1;2c");
         }
     }
     let st = status.recv().unwrap_or(ExitStatus::Code(0));
+    s.master.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(master);
     let clients = {
         let mut state = s.state();
         state.exited = Some(st);
@@ -204,6 +185,73 @@ fn pump(s: Arc<Session>, status: Receiver<ExitStatus>) {
         name: s.name.clone(),
         status: st,
     });
+}
+
+fn retry(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{Interrupted, WouldBlock};
+    matches!(e.kind(), Interrupted | WouldBlock)
+}
+
+fn hand_out(s: &Session, master: &File, scan: &mut crate::notify::Scanner, data: &[u8]) {
+    let found = scan.feed(data);
+    if !found.is_empty() {
+        s.state().last_bell_unix_ms = sys::unix_ms();
+    }
+    for f in found {
+        control::broadcast(match f {
+            crate::notify::Found::Bell => GuestEvent::SessionBell {
+                name: s.name.clone(),
+            },
+            crate::notify::Found::Notify { title, body } => GuestEvent::Notify {
+                session: Some(s.name.clone()),
+                title,
+                body,
+            },
+        });
+    }
+    let mut st = s.state();
+    st.last_output_unix_ms = sys::unix_ms();
+    let answer = scan.take_asked() && st.clients.is_empty();
+    st.tail.feed(data);
+    st.scrollback.extend(data);
+    let excess = st.scrollback.len().saturating_sub(SCROLLBACK);
+    st.scrollback.drain(..excess);
+    let clients = st.clients.clone();
+    drop(st);
+    // Waits while a client is behind, but never with the lock: input, new clients and
+    // questions about the session must get through meanwhile.
+    for (id, tx) in clients {
+        if tx.send(AttachOut::Data(data.to_vec())).is_err() {
+            detach(s, id);
+        }
+    }
+    // Nobody attached yet: answer for the terminal, as tmux does (VT100 with advanced
+    // video), or fish stalls for 2 s and prints a warning. Never wait on a full input
+    // buffer, this thread also drains the output.
+    if answer {
+        let _ = (&*master).write(b"\x1b[?1;2c");
+    }
+}
+
+/// Input for the session's programs. Waits for one that does not read, but not longer than the
+/// session or this client lasts. False if either is over.
+fn type_in(s: &Session, id: u64, mut data: &[u8]) -> bool {
+    while !data.is_empty() {
+        let Some(master) = s.master() else {
+            return false;
+        };
+        match (&*master).write(data) {
+            Ok(n) => data = &data[n..],
+            Err(e) if retry(&e) => {
+                sys::wait_writable(master.as_raw_fd(), 100);
+                if !s.state().clients.iter().any(|(c, _)| *c == id) {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 pub fn list() -> Vec<SessionInfo> {
@@ -341,7 +389,9 @@ pub fn attach(name: &str, size: PtySize, replay: bool, token: &[u8], conn: File)
             }
             None => {
                 if st.size != size {
-                    let _ = sys::set_winsize(s.master.as_raw_fd(), size);
+                    if let Some(m) = s.master() {
+                        let _ = sys::set_winsize(m.as_raw_fd(), size);
+                    }
                     st.size = size;
                 }
                 st.clients.push((id, tx));
@@ -353,11 +403,18 @@ pub fn attach(name: &str, size: PtySize, replay: bool, token: &[u8], conn: File)
         detach(&s, id);
         return;
     }
-    let Ok(out) = conn.try_clone() else { return };
+    let Ok(out) = conn.try_clone() else {
+        detach(&s, id);
+        return;
+    };
+    let _ = sys::set_send_timeout(&out, STUCK);
     let writer = std::thread::spawn(move || {
         for msg in rx {
             let exited = matches!(msg, AttachOut::Exited(_));
-            if send(&mut &out, &msg).is_err() {
+            if let Err(e) = send(&mut &out, &msg) {
+                log!("session client {id} dropped: {e}");
+                // It must learn of this, or it waits for ever and still types into the session.
+                sys::shutdown_both(&out);
                 break;
             }
             if exited {
@@ -369,13 +426,12 @@ pub fn attach(name: &str, size: PtySize, replay: bool, token: &[u8], conn: File)
     loop {
         match recv::<_, AttachIn>(&mut &conn) {
             Ok(Some(AttachIn::Data(d))) => {
-                if (&s.master).write_all(&d).is_err() {
+                if !type_in(&s, id, &d) {
                     break;
                 }
             }
             Ok(Some(AttachIn::Resize(sz))) => {
-                let _ = sys::set_winsize(s.master.as_raw_fd(), sz);
-                s.state().size = sz;
+                s.resize(sz);
             }
             Ok(None) => break,
             Err(e) => {
