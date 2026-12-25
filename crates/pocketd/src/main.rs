@@ -39,6 +39,7 @@ mod share;
 mod shellcfg;
 mod ssh;
 mod sshagent;
+mod strays;
 mod templates;
 mod tools;
 mod workspace;
@@ -235,6 +236,7 @@ async fn run(paths: paths::Paths, lock: &std::fs::File) -> ExitCode {
         d.backend.name(),
         d.backend.version()
     );
+    strays::end(&d).await;
     templates::drop_unfinished(&d);
     d.readopt().await;
     images::spawn_auto(&d);
@@ -264,6 +266,7 @@ async fn run(paths: paths::Paths, lock: &std::fs::File) -> ExitCode {
         tracing::info!("pocketd stopping; VMs keep running");
         pool::drain(&d).await;
     }
+    strays::end(&d).await;
     d.detach_all();
     let _ = std::fs::remove_file(&sock);
     let _ = std::fs::remove_file(&api_sock);

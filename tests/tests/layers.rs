@@ -340,6 +340,63 @@ fn two_vms_share_one_tools_layer_and_update_apart() {
     std::fs::remove_dir_all(cache).unwrap();
 }
 
+/// The VM that builds is no VM of the user, and nobody would ever end it.
+#[test]
+fn a_builder_ends_with_its_pocketd_and_other_vms_go_on() {
+    let Some(a) = kvm_or_skip() else { return };
+    let assets = a.vmm.parent().unwrap().parent().unwrap().to_path_buf();
+    let cache = own_cache(&assets, "stray");
+    let env = Env::new("stray", &assets)
+        .set("POCKET_PRESET_CACHE", cache.to_str().unwrap())
+        .with_templates(0);
+    let env = pocket_tests::downloads::cached(env);
+    env.ok(&["new", "stays", "--no-repo", "--detach"]);
+    env.ok(&["exec", "stays", "--", "sh", "-c", "echo here > /tmp/here"]);
+    let env = env.with_agents(&["mu@0.5.2"]);
+    let run = env.root.join("run/pocket").display().to_string();
+    let vms = || -> usize {
+        let all = std::fs::read_dir("/proc").unwrap().flatten();
+        all.filter_map(|p| std::fs::read(p.path().join("cmdline")).ok())
+            .filter(|c| {
+                let c = String::from_utf8_lossy(c);
+                c.contains("--api-socket") && c.contains(&run)
+            })
+            .count()
+    };
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    while vms() != 1 {
+        assert!(std::time::Instant::now() < end, "a template is still built");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for killed in [false, true] {
+        let mut first = env
+            .cmd("pocket")
+            .args(["new", "waits", "--no-repo", "--detach"])
+            .spawn()
+            .unwrap();
+        let end = std::time::Instant::now() + Duration::from_secs(60);
+        while vms() < 2 {
+            assert!(std::time::Instant::now() < end, "no builder VM was seen");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if killed {
+            // SAFETY: plain kill(2) on this environment's own daemon.
+            unsafe { libc::kill(env.daemon_pid(), libc::SIGKILL) };
+        } else {
+            env.ok(&["daemon", "stop"]);
+        }
+        let _ = first.wait();
+        if killed {
+            env.ok(&["daemon", "start"]);
+        }
+        assert_eq!(vms(), 1, "killed: {killed}");
+        assert_eq!(inside(&env, "stays", "cat /tmp/here"), "here");
+        let left = std::fs::read_dir(env.root.join("data/pocket/pockets")).unwrap();
+        assert_eq!(left.count(), 1, "killed: {killed}");
+    }
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
 #[test]
 fn a_vm_keeps_its_base_when_a_newer_one_arrives() {
     let Some(a) = kvm_or_skip() else { return };
