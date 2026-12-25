@@ -12,7 +12,7 @@ use crate::error::{CliError, Result};
 
 pub fn open(uds: &Path, open: &StreamOpen) -> Result<UnixStream> {
     let err =
-        |e: std::io::Error| CliError::io(&format!("connect to the pocket ({})", uds.display()), e);
+        |e: std::io::Error| CliError::io(&format!("connect to the VM ({})", uds.display()), e);
     let mut s = UnixStream::connect(uds).map_err(err)?;
     s.write_all(format!("CONNECT {STREAM_PORT}\n").as_bytes())
         .map_err(err)?;
@@ -20,7 +20,7 @@ pub fn open(uds: &Path, open: &StreamOpen) -> Result<UnixStream> {
     let mut b = [0u8; 1];
     loop {
         if s.read(&mut b).map_err(err)? == 0 || reply.len() > 32 {
-            return Err(CliError::new("guest", 8, "the pocket refused the stream"));
+            return Err(CliError::new("guest", 8, "the VM refused the stream"));
         }
         if b[0] == b'\n' {
             break;
@@ -28,13 +28,13 @@ pub fn open(uds: &Path, open: &StreamOpen) -> Result<UnixStream> {
         reply.push(b[0]);
     }
     if !reply.starts_with(b"OK ") {
-        return Err(CliError::new("guest", 8, "the pocket refused the stream"));
+        return Err(CliError::new("guest", 8, "the VM refused the stream"));
     }
     send(&mut s, open).map_err(|e| CliError::new("guest", 8, e.to_string()))?;
     match recv::<_, StreamAck>(&mut s) {
         Ok(Some(StreamAck(Ok(())))) => Ok(s),
         Ok(Some(StreamAck(Err(e)))) => Err(CliError::new("guest", 8, e.message)),
-        Ok(None) => Err(CliError::new("guest", 8, "the pocket closed the stream")),
+        Ok(None) => Err(CliError::new("guest", 8, "the VM closed the stream")),
         Err(e) => Err(CliError::new("guest", 8, e.to_string())),
     }
 }

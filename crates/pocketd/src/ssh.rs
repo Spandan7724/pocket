@@ -75,10 +75,7 @@ cut -d' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub"#;
     // The guest names its own host key; it is only pinned for this pocket's alias.
     let host_key = String::from_utf8_lossy(&o.stdout).trim().to_string();
     if !valid_key(&host_key) {
-        return Err(err(
-            ErrorCode::Guest,
-            "the pocket returned an invalid host key",
-        ));
+        return Err(err(ErrorCode::Guest, "the VM returned an invalid host key"));
     }
     Ok(Response::Ssh {
         vsock_uds: live.vm.vsock_uds.clone(),

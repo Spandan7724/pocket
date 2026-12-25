@@ -525,7 +525,7 @@ impl Daemon {
         let all = self.db(|s| s.pockets())?;
         all.into_iter()
             .find(|r| r.info.id == name)
-            .ok_or_else(|| err(ErrorCode::NotFound, format!("no pocket named {name:?}")))
+            .ok_or_else(|| err(ErrorCode::NotFound, format!("no VM named {name:?}")))
     }
 
     /// As people type it: the beginning of a name is enough if no other one has it.
@@ -540,14 +540,12 @@ impl Daemon {
             .collect();
         match m.len() {
             1 => Ok(m.into_iter().next().unwrap()),
-            0 => Err(
-                err(ErrorCode::NotFound, format!("no pocket named {name:?}"))
-                    .hint("`pocket ls` lists pockets"),
-            ),
+            0 => Err(err(ErrorCode::NotFound, format!("no VM named {name:?}"))
+                .hint("`pocket ls` lists VMs")),
             _ => Err(err(
                 ErrorCode::BadRequest,
                 format!(
-                    "{name:?} matches several pockets: {}",
+                    "{name:?} matches several VMs: {}",
                     m.iter()
                         .map(|r| r.info.name.as_str())
                         .collect::<Vec<_>>()
@@ -583,7 +581,7 @@ impl Daemon {
         self.live(&rec.info.id).ok_or_else(|| {
             err(
                 ErrorCode::InvalidState,
-                format!("pocket {} is {}", rec.info.name, rec.info.state.label()),
+                format!("VM {} is {}", rec.info.name, rec.info.state.label()),
             )
             .hint(format!("start it with `pocket start {}`", rec.info.name))
         })
@@ -593,15 +591,14 @@ impl Daemon {
         let taken = |n: &str| self.db(|s| s.pocket(n)).map(|r| r.is_some());
         if let Some(n) = &req.name {
             if !valid_pocket_name(n) {
-                return Err(err(ErrorCode::BadRequest, format!("invalid pocket name {n:?}"))
+                return Err(err(ErrorCode::BadRequest, format!("invalid VM name {n:?}"))
                     .hint("use 1–40 lowercase letters, digits and dashes, starting with a letter or digit"));
             }
             if taken(n)? {
-                return Err(err(
-                    ErrorCode::AlreadyExists,
-                    format!("a pocket named {n} exists"),
-                )
-                .hint("pick another name or `pocket rm` the old one"));
+                return Err(
+                    err(ErrorCode::AlreadyExists, format!("a VM named {n} exists"))
+                        .hint("pick another name or `pocket rm` the old one"),
+                );
             }
             return Ok(n.clone());
         }
@@ -702,7 +699,7 @@ impl Daemon {
                 &t.meta.image_digest,
                 t.meta.tools_digest.as_deref(),
             )
-            .map_err(|e| e.hint("save the template again from a pocket on the current image"))?,
+            .map_err(|e| e.hint("save the template again from a VM on the current image"))?,
             None => presets::current_layers(self, &preset, req.kind, progress).await?,
         };
         let account = (preset == presets::BASE)
@@ -953,7 +950,7 @@ impl Daemon {
                 self.save_meta(&id, &m)?;
                 let _ = self.db(|s| s.touch_template(&t.meta.key, now_ms()));
             } else if let Some((disk, logins)) = &saved_disk {
-                progress("the template's memory is from another pocket or kernel version: starting from its files");
+                progress("the template's memory is from another version of pocket or of the kernel: starting from its files");
                 pocket_image::disk::clone_disk(disk, &dir.join("disk.raw"))
                     .map_err(|e| err(ErrorCode::HostSetup, e.to_string()))?;
                 let mut m = Self::meta(&rec);
@@ -1563,7 +1560,7 @@ impl Daemon {
                     let _ = self.set_state(
                         &rec,
                         PocketState::Broken {
-                            reason: "pocketd stopped while the pocket was being created".into(),
+                            reason: "pocketd stopped while the VM was being created".into(),
                         },
                     );
                     continue;
@@ -1747,7 +1744,7 @@ impl Daemon {
                 s.placeholder = secrets::placeholder(&value);
             }
             if s.copy_in {
-                tracing::warn!("secret {n}: real value copied into the new pocket (--copy-secret)");
+                tracing::warn!("secret {n}: real value copied into the new VM (--copy-secret)");
             }
             out.push(s);
         }

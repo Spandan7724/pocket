@@ -44,7 +44,7 @@ fn repo_of(rec: &PocketRecord) -> R<PathBuf> {
     rec.info.repo_path.clone().ok_or_else(|| {
         err(
             ErrorCode::BadRequest,
-            format!("pocket {} has no repository", rec.info.name),
+            format!("VM {} has no repository", rec.info.name),
         )
         .hint("this VM was made without files; copy files out with `pocket exec … cat`")
     })
@@ -54,7 +54,7 @@ fn running(d: &Daemon, rec: &PocketRecord) -> R<Arc<Live>> {
     d.live(&rec.info.id).ok_or_else(|| {
         err(
             ErrorCode::InvalidState,
-            format!("pocket {} is {}", rec.info.name, rec.info.state.label()),
+            format!("VM {} is {}", rec.info.name, rec.info.state.label()),
         )
         .hint(format!("start it with `pocket start {}`", rec.info.name))
     })
@@ -80,7 +80,7 @@ pub async fn fetch(d: &Arc<Daemon>, rec: &PocketRecord, uncommitted: bool) -> R<
             .map_err(|e| ws_err(format!("snapshot uncommitted changes: {e}")))?;
         if !out.ok() {
             return Err(ws_err(format!(
-                "snapshot uncommitted changes in the pocket: {}",
+                "snapshot uncommitted changes in the VM: {}",
                 out.stderr_text()
             )));
         }
@@ -105,12 +105,12 @@ pub async fn fetch(d: &Arc<Daemon>, rec: &PocketRecord, uncommitted: bool) -> R<
         .await
         .map_err(|_| {
             ws_err(format!(
-                "fetch from the pocket timed out after {FETCH_TIMEOUT:?}"
+                "fetch from the VM timed out after {FETCH_TIMEOUT:?}"
             ))
         })?
         .map_err(|e| ws_err(format!("fetch task: {e}")))?
         .map_err(|e| {
-            ws_err(e).hint("check the pocket's repository with `pocket exec POCKET -- git status`")
+            ws_err(e).hint("check the VM's repository with `pocket exec VM -- git status`")
         })?;
     let ns = pocket_git::pocket_ns(&rec.info.name);
     let head = if uncommitted {
@@ -130,7 +130,7 @@ pub async fn fetch(d: &Arc<Daemon>, rec: &PocketRecord, uncommitted: bool) -> R<
                     .collect::<Vec<_>>()
                     .join(", ")
             ))
-            .hint("commit inside the pocket, or use --uncommitted"));
+            .hint("commit inside the VM, or use --uncommitted"));
         }
         format!("{ns}{branch}")
     };
@@ -167,7 +167,7 @@ fn clean_or_err(repo: &Path) -> R<()> {
             ErrorCode::InvalidState,
             format!("{} has uncommitted changes", repo.display()),
         )
-        .hint("commit or stash them first, so applying a pocket can't mix with your edits"));
+        .hint("commit or stash them first, so applying a VM can't mix with your edits"));
     }
     Ok(())
 }
@@ -411,12 +411,12 @@ pub async fn sync(d: &Arc<Daemon>, pocket: &str, rebase: bool) -> R<String> {
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     if !out.ok() {
         return Err(ws_err(format!(
-            "sync failed in the pocket: {}{}",
+            "sync failed in the VM: {}{}",
             text,
             out.stderr_text()
         ))
         .hint(format!(
-            "resolve it inside the pocket (`pocket sh {}`)",
+            "resolve it inside the VM (`pocket sh {}`)",
             rec.info.name
         )));
     }

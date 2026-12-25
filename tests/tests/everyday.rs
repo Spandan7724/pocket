@@ -787,6 +787,18 @@ fn help_shows_eight_commands_and_all_of_them_on_request() {
         !all.contains("pocket's") && !all.contains("a pocket "),
         "{all}"
     );
+    // The program is called pocket, what it makes is a VM.
+    for c in all
+        .lines()
+        .filter_map(|l| l.strip_prefix("  ")?.split(' ').next())
+    {
+        if c.is_empty() || c == "Without" {
+            continue;
+        }
+        let help = env.ok(&["help", c]);
+        let old = ["POCKET>", "[POCKET", " pockets", "a pocket "];
+        assert!(!old.iter().any(|o| help.contains(o)), "{help}");
+    }
     let o = env.pocket(&["help", "nonsense"]);
     assert_eq!(o.status.code(), Some(2));
     // Without a terminal there is nothing to open.
@@ -795,7 +807,7 @@ fn help_shows_eight_commands_and_all_of_them_on_request() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("pocket run"));
 
     let mut p = terminal(&env, &env.root.join("home"), &["ui"]);
-    p.wait_screen(|s| s.contains("No pockets yet"), T);
+    p.wait_screen(|s| s.contains("No VMs yet"), T);
     p.write(b"q");
     assert!(p.wait_exit(T).success());
 }

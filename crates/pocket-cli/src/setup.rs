@@ -379,7 +379,7 @@ pub struct ConfigArgs {
     #[command(flatten)]
     settings: SettingsArgs,
     /// Change the size of this VM only.
-    #[arg(long, value_name = "POCKET")]
+    #[arg(long, value_name = "VM")]
     vm: Option<String>,
     /// With --vm: back to the size all VMs have.
     #[arg(long, requires = "vm")]

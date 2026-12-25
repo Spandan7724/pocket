@@ -414,7 +414,7 @@ fn handle(st: &mut State, c: Cmd, kick: &Sender<()>) {
                     Err(e) => Err(e),
                 }
             } else {
-                Err("the pocket is not running (p resumes it)".into())
+                Err("the VM is not running (p resumes it)".into())
             };
             let _ = up.send(Update::Ports(p, r));
         }
@@ -479,7 +479,7 @@ fn handle(st: &mut State, c: Cmd, kick: &Sender<()>) {
                 let r = c.request_with(Request::NewPocket(req), |stage| {
                     let _ = up2.send(Update::Status(format!(
                         "{}: {stage}",
-                        name.clone().unwrap_or_else(|| "new pocket".into())
+                        name.clone().unwrap_or_else(|| "new VM".into())
                     )));
                 })?;
                 Ok(match r {
@@ -568,7 +568,7 @@ fn new_request(spec: NewSpec) -> Result<NewPocket> {
         .transpose()?
         .map(|m| m as u32);
     let command = spec.agent.map(|a| vec![a]);
-    let mut req = crate::default_new(spec.name, Some(spec.preset), repo);
+    let mut req = crate::default_new(spec.name, Some(crate::vm::image(&spec.preset)), repo);
     req.cpus = spec.cpus;
     req.memory_mib = memory_mib;
     let full = Some("full".to_string());

@@ -185,8 +185,8 @@ pub fn parse(path: &Path, text: &str) -> Result<Project> {
     if let Some(v) = get("sandbox", "image") {
         let img = string(path, "sandbox.image", v)?;
         return Err(
-            bad(path, format!("sandbox.image ({img}) is not supported yet"))
-                .hint("use `preset = \"base\"` and install extras in `sandbox.setup`"),
+            bad(path, format!("sandbox.image ({img}) is not supported"))
+                .hint(format!("`pocket new --image {img}` uses it for one VM; or take pocket's own and install extras in `sandbox.setup`")),
         );
     }
     if let Some(v) = get("sandbox", "cpus") {
@@ -230,7 +230,7 @@ pub fn parse(path: &Path, text: &str) -> Result<Project> {
     }
     if get("agents", "install").is_some() {
         p.notes
-            .push("agents.install: the base image already carries every supported agent".into());
+            .push("agents.install has no effect; `pocket config --agents LIST` chooses them for all new VMs".into());
     }
     if let Some(v) = get("network", "profile") {
         let prof = string(path, "network.profile", v)?;
@@ -251,7 +251,7 @@ pub fn parse(path: &Path, text: &str) -> Result<Project> {
     }
     if get("network", "allow_host_ports").is_some() {
         p.notes.push(
-            "network.allow_host_ports is not supported yet; host services stay unreachable".into(),
+            "network.allow_host_ports has no effect: VMs reach no services of this computer, except one with `pocket config --model-port PORT`".into(),
         );
     }
     if let Some(v) = get("secrets", "inject") {
@@ -270,7 +270,7 @@ pub fn parse(path: &Path, text: &str) -> Result<Project> {
         && string(path, "git.branch_prefix", v)? != "pocket/"
     {
         p.notes
-            .push("git.branch_prefix: only \"pocket/\" is supported for now".into());
+            .push("git.branch_prefix has no effect; it is always \"pocket/\"".into());
     }
     if let Some(v) = get("ports", "auto_forward") {
         p.auto_forward = Some(boolean(path, "ports.auto_forward", v)?);
@@ -494,7 +494,7 @@ pub fn detect(repo: &Path) -> (String, Vec<&'static str>) {
     match setup {
         Some(s) => {
             t.push_str(&format!(
-                "# Runs once per change of the inputs and is baked into a template for every new pocket.\nsetup = {:?}\nsetup_inputs = [{}]\n",
+                "# Runs once per change of the inputs and is baked into a template for every new VM.\nsetup = {:?}\nsetup_inputs = [{}]\n",
                 s,
                 inputs.iter().map(|i| format!("{i:?}")).collect::<Vec<_>>().join(", ")
             ));

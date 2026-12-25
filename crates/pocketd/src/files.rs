@@ -137,7 +137,7 @@ pub async fn copy_in(d: &Arc<Daemon>, pocket: &str, src: &Path, dst: &str) -> R<
             ErrorCode::BadRequest,
             format!("unpacking into {pocket}:{dir} failed: {stderr}"),
         )
-        .hint("check that the directory exists and the pocket's user can write there"));
+        .hint("check that the directory exists and the VM's user can write there"));
     }
     Ok(format!(
         "copied {} → {pocket}:{}/{name} ({} KiB)",
@@ -200,7 +200,7 @@ pub async fn stream_stdin(
     };
     let (sent, got) = tokio::join!(send, recv);
     let (status, stderr) = got.map_err(guest_err)?;
-    sent.map_err(io_err("send to the pocket"))?;
+    sent.map_err(io_err("send to the VM"))?;
     Ok((status, String::from_utf8_lossy(&stderr).trim().to_string()))
 }
 
@@ -249,7 +249,7 @@ pub async fn copy_out(d: &Arc<Daemon>, pocket: &str, src: &str, dst: &Path) -> R
             ErrorCode::BadRequest,
             "pocket files are never copied into a .git directory",
         )
-        .hint("files from a pocket there could run code the next time you use git"));
+        .hint("files from a VM there could run code the next time you use git"));
     }
     let tmp = tmp_file(d)?;
     let fetched = async {

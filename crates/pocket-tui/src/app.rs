@@ -997,7 +997,7 @@ impl App {
             PocketState::Stopped | PocketState::Broken { .. } | PocketState::Creating
         ) {
             self.set_status(
-                format!("the pocket is {} — press s to start it", state.label()),
+                format!("the VM is {} — press s to start it", state.label()),
                 true,
             );
             return None;
@@ -1016,7 +1016,7 @@ impl App {
                 vec![Cmd::Approve(id, d), Cmd::Refresh]
             }
             None => {
-                self.set_status("no pending request for this pocket", true);
+                self.set_status("no pending request for this VM", true);
                 vec![]
             }
         }
@@ -1030,7 +1030,7 @@ impl App {
                 vec![Cmd::Pocket(name, a)]
             }
             None => {
-                self.set_status("no pocket selected — press n to create one", true);
+                self.set_status("no VM selected — press n to create one", true);
                 vec![]
             }
         }
@@ -1073,7 +1073,7 @@ impl App {
             ),
             Action::Pr => (
                 format!("Open a pull request for {name}?"),
-                vec!["Pushes the pocket branch from this machine and opens a PR.".into()],
+                vec!["Pushes the VM branch from this machine and opens a PR.".into()],
                 true,
             ),
             _ => return self.on_pocket(a),
@@ -1120,10 +1120,10 @@ impl App {
                     hint: "path to clone in; empty = scratch pocket",
                 },
                 Field {
-                    label: "Preset",
+                    label: "Image",
                     value: p.preset.clone(),
                     choices: vec![],
-                    hint: "image preset",
+                    hint: "base, or one of a registry, e.g. python:3.12",
                 },
                 Field {
                     label: "CPUs",
@@ -1186,7 +1186,7 @@ impl App {
         }
         vec![
             PaletteItem {
-                label: "New pocket",
+                label: "New VM",
                 key: "n",
                 run: |a| press(a, KeyCode::Char('n')),
             },
@@ -1413,7 +1413,7 @@ impl App {
                         self.set_status(
                             format!(
                                 "creating {}…",
-                                spec.name.clone().unwrap_or_else(|| "a pocket".into())
+                                spec.name.clone().unwrap_or_else(|| "a VM".into())
                             ),
                             false,
                         );

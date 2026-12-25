@@ -2,7 +2,7 @@
 source: crates/pocket-tui/tests/views.rs
 expression: "scenes::text(&buf)"
 ---
- pocket                                50 pockets · 40 sessions · ○ 7 need input · 60G of 31G RAM reserved · ↑0 req/min
+ pocket                                    50 VMs · 40 sessions · ○ 7 need input · 60G of 31G RAM reserved · ↑0 req/min
 ╭ POCKETS ──────────────────────────────────╮╭ agent-00 ─ [1 Session]  2 Diff   3 Network   4 Ports   5 Info  ─────────╮
 │▼ agent-00           ● running    ○1       ││ claude ○ input needed  100×30  claude                                   │
 │  ├ claude           ○ input needed        ││✻ Claude Code                                                            │

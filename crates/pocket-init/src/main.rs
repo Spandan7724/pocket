@@ -50,7 +50,7 @@ fn signal_loop() {
 fn main() {
     let t_start = sys::boottime_ns();
     if sys::getpid() != 1 {
-        eprintln!("pocket-init runs only as PID 1 inside a pocket");
+        eprintln!("pocket-init runs only as PID 1 inside a VM");
         std::process::exit(2);
     }
     // Returning from PID 1 panics the kernel; turn every failure into a power-off.

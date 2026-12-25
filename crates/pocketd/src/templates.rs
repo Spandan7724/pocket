@@ -502,7 +502,7 @@ pub fn list(d: &Daemon) -> R<Vec<pocket_proto::rpc::TemplateInfo>> {
     Ok(d.db(|s| s.templates())?.iter().map(info).collect())
 }
 
-/// `pocket pull` / `pocket bench`: the template for a preset and shape, built now if needed.
+/// `pocket bench`: the template for a preset and shape, built now if needed.
 pub async fn build_now(
     d: &Arc<Daemon>,
     preset: &str,
@@ -858,7 +858,7 @@ pub async fn save(d: &Arc<Daemon>, pocket: &str, name: &str) -> R<pocket_proto::
             ErrorCode::InvalidState,
             format!("{} has shared folders or full networking", rec.info.name),
         )
-        .hint("only pockets without --share-dir and --net full can be saved"));
+        .hint("only VMs without --share-dir and --net full can be saved"));
     }
     if let Some(what) = meta.copied_in() {
         return Err(err(
@@ -930,7 +930,7 @@ pub fn saved(d: &Daemon, name: &str) -> R<(Template, bool)> {
                 ErrorCode::InvalidState,
                 format!("the files of template {name} are damaged or missing"),
             )
-            .hint("save it again from a running pocket")
+            .hint("save it again from a running VM")
         })?;
     if t.meta.guest_proto == 0 && t.meta.preset == crate::presets::BASE {
         t.meta.preset = crate::presets::V1.into();

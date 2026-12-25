@@ -115,7 +115,7 @@ pub fn run(uds: &Path, exec_id: u64, tty: bool, own: bool) -> Result<u8> {
                 return Err(CliError::new(
                     "guest",
                     8,
-                    "the pocket closed the exec stream before the command exited",
+                    "the VM closed the exec stream before the command exited",
                 ));
             }
             Err(e) => return Err(CliError::new("guest", 8, format!("exec stream: {e}"))),

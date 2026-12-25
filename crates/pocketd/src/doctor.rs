@@ -88,7 +88,7 @@ pub fn checks(d: &Daemon) -> Vec<Check> {
             "reflink",
             true,
             format!(
-                "{} supports reflinks (instant pocket disks)",
+                "{} supports reflinks (instant VM disks)",
                 d.paths.data.display()
             ),
             None,
@@ -96,7 +96,7 @@ pub fn checks(d: &Daemon) -> Vec<Check> {
         Some(_) => v.push(warn(
             "reflink",
             format!(
-                "{} has no reflink support; pocket disks are sparse copies",
+                "{} has no reflink support; disks of VMs are sparse copies",
                 d.paths.data.display()
             ),
             "optional: put XDG_DATA_HOME on btrfs, xfs or bcachefs for instant disk clones",
@@ -116,13 +116,13 @@ pub fn checks(d: &Daemon) -> Vec<Check> {
             "disk space",
             false,
             format!("{gib:.1} GiB free in {}", d.paths.data.display()),
-            Some("free up disk space or run `pocket gc`; presets need ~3 GiB"),
+            Some("free up disk space or run `pocket gc`; images need ~3 GiB"),
         ));
     } else if gib < 10.0 {
         v.push(warn(
             "disk space",
             format!("{gib:.1} GiB free"),
-            "presets and pockets may need 10 GiB or more",
+            "images and VMs may need 10 GiB or more",
         ));
     } else {
         v.push(check(
@@ -181,13 +181,13 @@ pub fn checks(d: &Daemon) -> Vec<Check> {
     for name in presets::names() {
         match presets::resolve(d, name) {
             Ok(img) => v.push(check(
-                &format!("preset {name}"),
+                &format!("image {name}"),
                 true,
                 format!("built: {}", img.path.display()),
                 None,
             )),
             Err(_) => v.push(warn(
-                &format!("preset {name}"),
+                &format!("image {name}"),
                 "not built yet",
                 &format!("`pocket pull {name}` (or `pocket new` builds it on first use)"),
             )),

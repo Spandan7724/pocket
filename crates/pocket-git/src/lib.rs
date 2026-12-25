@@ -293,7 +293,7 @@ pub fn fetch_from_guest(
     let o = c.output()?;
     if !o.status.success() {
         return Err(GitError::Failed {
-            args: "fetch from the pocket".into(),
+            args: "fetch from the VM".into(),
             msg: String::from_utf8_lossy(&o.stderr).trim().to_string(),
         });
     }

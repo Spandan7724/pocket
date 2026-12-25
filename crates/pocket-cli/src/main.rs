@@ -89,17 +89,17 @@ enum Cmd {
     Ls,
     /// Go back into a VM: VM[:SESSION] (default: this folder's VM, its latest session).
     Attach {
-        #[arg(default_value = ".")]
+        #[arg(default_value = ".", value_name = "VM[:SESSION]")]
         target: String,
     },
     /// Open one more shell in a VM.
     Sh {
-        #[arg(default_value = ".")]
+        #[arg(default_value = ".", value_name = "VM")]
         pocket: String,
     },
     /// Run a command in a VM that is there already, with its exit status.
     Exec {
-        #[arg(default_value = ".")]
+        #[arg(default_value = ".", value_name = "VM")]
         pocket: String,
         /// Allocate a terminal.
         #[arg(short, long)]
@@ -115,11 +115,12 @@ enum Cmd {
     },
     /// List the sessions of a VM.
     Sessions {
-        #[arg(default_value = ".")]
+        #[arg(default_value = ".", value_name = "VM")]
         pocket: String,
     },
     /// Start a command in a session of its own, without opening it.
     RunIn {
+        #[arg(value_name = "VM")]
         pocket: String,
         #[arg(long)]
         name: Option<String>,
@@ -128,33 +129,34 @@ enum Cmd {
     },
     /// End a session (VM:SESSION).
     Kill {
+        #[arg(value_name = "VM:SESSION")]
         target: String,
         #[arg(long, default_value_t = libc::SIGHUP)]
         signal: i32,
     },
     /// Shut a VM down; its disk stays.
     Stop {
-        #[arg(default_value = ".")]
+        #[arg(default_value = ".", value_name = "VM")]
         pocket: String,
     },
     /// Start or wake a VM.
     Start {
-        #[arg(default_value = ".")]
+        #[arg(default_value = ".", value_name = "VM")]
         pocket: String,
     },
     /// Freeze a VM; it stays in memory.
     Pause {
-        #[arg(default_value = ".")]
+        #[arg(default_value = ".", value_name = "VM")]
         pocket: String,
     },
     /// Go on with a frozen or sleeping VM.
     Resume {
-        #[arg(default_value = ".")]
+        #[arg(default_value = ".", value_name = "VM")]
         pocket: String,
     },
     /// Put a VM to sleep on disk; any use wakes it.
     Hibernate {
-        #[arg(default_value = ".")]
+        #[arg(default_value = ".", value_name = "VM")]
         pocket: String,
     },
     /// List snapshot templates and the warm pool.
@@ -176,7 +178,7 @@ enum Cmd {
     Cp { src: String, dst: String },
     /// Save a VM as a template for new ones.
     Save {
-        #[arg(default_value = ".")]
+        #[arg(default_value = ".", value_name = "VM")]
         pocket: String,
         #[arg(long = "as")]
         name: String,
@@ -185,14 +187,14 @@ enum Cmd {
     SshProxy { pocket: String },
     /// SSH into a VM; `-- CMD` runs a command.
     Ssh {
-        #[arg(default_value = ".")]
+        #[arg(default_value = ".", value_name = "VM")]
         pocket: String,
         #[arg(last = true)]
         command: Vec<String>,
     },
     /// Open a VM in VS Code, Cursor or Zed.
     Code {
-        #[arg(default_value = ".")]
+        #[arg(default_value = ".", value_name = "VM")]
         pocket: String,
         /// code, cursor or zed (default: the first one installed).
         #[arg(long)]
@@ -222,7 +224,7 @@ enum Cmd {
     },
     /// Delete VMs with their disks.
     Rm {
-        #[arg(required = true)]
+        #[arg(required = true, value_name = "VM")]
         pockets: Vec<String>,
         /// Don't ask for confirmation.
         #[arg(long, short, visible_alias = "yes", visible_short_alias = 'y')]
@@ -230,7 +232,7 @@ enum Cmd {
     },
     /// Show what a VM changed.
     Diff {
-        #[arg(default_value = ".")]
+        #[arg(default_value = ".", value_name = "VM")]
         pocket: String,
         /// Only what is committed in the VM.
         #[arg(long)]
@@ -244,7 +246,7 @@ enum Cmd {
     },
     /// Bring a VM's changes into your folder. Asks where you both changed the same thing.
     Apply {
-        #[arg(default_value = ".")]
+        #[arg(default_value = ".", value_name = "VM")]
         pocket: String,
         /// Take the last apply back.
         #[arg(long, conflicts_with_all = ["pick", "mode"])]
@@ -283,7 +285,7 @@ enum Cmd {
     },
     /// Push a VM's branch from here and open a pull request.
     Pr {
-        #[arg(default_value = ".")]
+        #[arg(default_value = ".", value_name = "VM")]
         pocket: String,
         #[arg(long)]
         title: Option<String>,
@@ -297,7 +299,7 @@ enum Cmd {
     },
     /// Bring your edits of the folder into a VM. Asks where you both changed the same thing.
     Sync {
-        #[arg(default_value = ".")]
+        #[arg(default_value = ".", value_name = "VM")]
         pocket: String,
         /// Where both sides changed the same thing, take yours.
         #[arg(long, group = "pick")]
@@ -319,18 +321,22 @@ enum Cmd {
         rebase: bool,
     },
     /// Pending requests that need you: blocked destinations, ssh signatures.
-    Approvals { pocket: Option<String> },
+    Approvals {
+        #[arg(value_name = "VM")]
+        pocket: Option<String>,
+    },
     /// Answer a pending request (default: allow once).
     Approve {
         id: u64,
         /// Allow for the VM's lifetime (network requests).
-        #[arg(long)]
+        #[arg(long = "vm", alias = "pocket")]
         pocket: bool,
         #[arg(long)]
         deny: bool,
     },
     /// Allow a VM to reach more destinations (host, *.domain, CIDR, optional :port).
     Allow {
+        #[arg(value_name = "VM")]
         pocket: String,
         #[arg(required = true)]
         hosts: Vec<String>,
@@ -343,20 +349,26 @@ enum Cmd {
     },
     /// Refuse destinations to a VM.
     Deny {
+        #[arg(value_name = "VM")]
         pocket: String,
         #[arg(required = true)]
         hosts: Vec<String>,
     },
     /// List port forwards, or forward GUEST[:HOST].
     Port {
+        #[arg(value_name = "VM")]
         pocket: String,
         spec: Option<String>,
     },
     /// Open a forwarded port in the host browser (default: the only/first one).
-    Open { pocket: String, port: Option<u16> },
+    Open {
+        #[arg(value_name = "VM")]
+        pocket: String,
+        port: Option<u16>,
+    },
     /// Show what a VM connected to.
     Logs {
-        #[arg(default_value = ".")]
+        #[arg(default_value = ".", value_name = "VM")]
         pocket: String,
         #[arg(long, hide = true)]
         net: bool,
@@ -366,8 +378,8 @@ enum Cmd {
         #[arg(short = 'n', default_value_t = 50)]
         lines: u32,
     },
-    /// Build or fetch an image ahead of time.
-    Pull { preset: String },
+    /// Build or fetch an image ahead of time: `base`, or one of a registry.
+    Pull { image: String },
     /// Store a login outside of all VMs: claude, openai or github.
     Login {
         provider: String,
@@ -414,15 +426,16 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum ConfigCmd {
-    /// Show agent config (~/.claude, ~/.codex) changed in a pocket and copy it back after
+    /// Show agent config (~/.claude, ~/.codex) changed in a VM and copy it back after
     /// confirmation.
     Pull {
+        #[arg(value_name = "VM")]
         pocket: String,
         /// Apply without asking (the diff is still printed).
         #[arg(long, short)]
         yes: bool,
     },
-    /// Secret files of this project that its pockets may have. Without a path: list them.
+    /// Secret files of this project that its VMs may have. Without a path: list them.
     Include {
         path: Vec<PathBuf>,
         /// Keep these files out again.
@@ -435,7 +448,7 @@ enum ConfigCmd {
 enum DaemonCmd {
     /// Start pocketd if it does not run. Every command does this on its own.
     Start,
-    /// Stop pocketd (pockets keep running and are re-adopted later).
+    /// Stop pocketd. VMs go on running, and the next command finds them again.
     Stop,
     /// Show whether pocketd runs.
     Status,
@@ -536,19 +549,16 @@ fn include(c: &mut Client, paths: Vec<PathBuf>, remove: bool, j: bool) -> Result
         return Ok(0);
     }
     if list.is_empty() {
-        println!(
-            "no secret files of {} go into its pockets",
-            folder.display()
-        );
+        println!("no secret files of {} go into its VMs", folder.display());
     } else {
-        println!("pockets of {} may have:", folder.display());
+        println!("VMs of {} may have:", folder.display());
         for p in list {
             println!("  {p}");
         }
-        println!("Anything in a pocket can read these files and send them away.");
+        println!("Anything in a VM can read these files and send them away.");
     }
     if changed {
-        println!("New pockets follow this; an existing one after `pocket sync NAME`.");
+        println!("New VMs follow this; an existing one after `pocket sync NAME`.");
     }
     Ok(0)
 }
@@ -1285,7 +1295,7 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
                 },
                 _ => {
                     return Err(
-                        CliError::usage("one side of `pocket cp` names a pocket: P:PATH").hint(
+                        CliError::usage("one side of `pocket cp` names a VM: VM:PATH").hint(
                             "pocket cp ./file mypocket:/work/  or  pocket cp mypocket:/work/out .",
                         ),
                     );
@@ -1318,7 +1328,7 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
                 json(&t);
             } else {
                 println!(
-                    "saved template {name} ({}); start pockets from it with `pocket new --template {name}`",
+                    "saved template {name} ({}); start VMs from it with `pocket new --template {name}`",
                     t.first()
                         .map(|t| human_bytes(t.size_bytes))
                         .unwrap_or_default()
@@ -1587,7 +1597,8 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
             }
             Ok(0)
         }
-        Cmd::Pull { preset } => {
+        Cmd::Pull { image } => {
+            let preset = vm::image(&image);
             let r = c.request_with(Request::Pull { preset }, progress_printer(j));
             end_progress();
             let Response::Image { name, digest } = r? else {
@@ -1738,7 +1749,7 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
             } else if list.is_empty() {
                 println!("nothing is waiting for you");
             } else {
-                println!("{:>5}  {:<20} REQUEST", "ID", "POCKET");
+                println!("{:>5}  {:<20} REQUEST", "ID", "VM");
                 for a in &list {
                     println!("{:>5}  {:<20} {}", a.id, a.pocket, describe_approval(a));
                 }
@@ -1821,7 +1832,7 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
                 json(&list);
             } else if list.is_empty() {
                 println!(
-                    "no forwarded ports — programs listening in the pocket are forwarded automatically"
+                    "no forwarded ports — programs listening in the VM are forwarded automatically"
                 );
             } else {
                 println!("{:>6}  {:<22} {:<6} PROCESS", "GUEST", "HOST", "AUTO");
@@ -1856,7 +1867,7 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
                     ),
                 )
                 .hint(format!(
-                    "`pocket port {p}` lists forwards; start a server in the pocket first"
+                    "`pocket port {p}` lists forwards; start a server in the VM first"
                 ))
             })?;
             let url = format!("http://127.0.0.1:{}/", f.host);
@@ -1924,7 +1935,7 @@ fn describe_approval(a: &pocket_proto::rpc::ApprovalInfo) -> String {
             format!("ssh sign  key {key} {comment}")
         }
         pocket_proto::rpc::ApprovalWhat::File { path } => {
-            format!("copy host file {path} into the pocket")
+            format!("copy host file {path} into the VM")
         }
     }
 }
@@ -1974,7 +1985,7 @@ fn config_pull(c: &mut Client, pocket: &str, yes: bool, j: bool) -> Result<u8> {
     }
     if !j {
         println!(
-            "Agent config changed in {p}. Config from a pocket can run commands on this machine \
+            "Agent config changed in {p}. Config from a VM can run commands on this machine \
              (hooks, MCP servers, status line): review every line.\n"
         );
         for ch in &changes {

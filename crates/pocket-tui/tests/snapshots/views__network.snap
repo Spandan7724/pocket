@@ -2,10 +2,10 @@
 source: crates/pocket-tui/tests/views.rs
 expression: "scenes::text(&buf)"
 ---
- pocket                                4 pockets · 4 sessions · ○ 1 need input · 6.0G of 31G RAM reserved · ↑37 req/min
+ pocket                                    4 VMs · 4 sessions · ○ 1 need input · 6.0G of 31G RAM reserved · ↑37 req/min
 ╭ POCKETS ──────────────────────────────────╮╭ webapp-1 ─  1 Session   2 Diff  [3 Network]  4 Ports   5 Info  ─────────╮
 │▶ api-fix            ‖ paused              ││ ⚠ wants cdn.jsdelivr.net:443 — not in the dev profile                   │
-│▼ netlab             ● running    ⚠net     ││   o allow once  A allow for the pocket  D deny                          │
+│▼ netlab             ● running    ⚠net     ││   o allow once  A allow for the VM  D deny                              │
 │  └ build            ✓ exit 0              ││                                                                         │
 │▶ scratch            ◌ hibernated          ││ TIME     VERDICT    DESTINATION                        REQUEST          │
 │▼ webapp-1           ● running    ○1       ││ 05:06:31 ✓ allowed  github.com:443                     POST /o/r.git/git│

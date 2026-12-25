@@ -410,20 +410,20 @@ fn errors_say_what_happened_and_how_to_fix_it() {
         (
             &["exec", "nope", "--", "true"],
             3,
-            "no pocket named \"nope\"",
+            "no VM named \"nope\"",
             "pocket ls",
         ),
         (
             &["new", "Bad_Name", "--no-repo", "--preset", "test"],
             2,
-            "invalid pocket name",
+            "invalid VM name",
             "lowercase",
         ),
         (
             &["new", "x", "--no-repo", "--preset", "nosuch"],
             2,
-            "unknown preset",
-            "available presets",
+            "pocket has no image",
+            "available: base",
         ),
         (
             &["new", "x", "--no-repo", "--preset", "test", "--net", "wide"],

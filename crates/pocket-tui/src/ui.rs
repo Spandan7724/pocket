@@ -10,6 +10,10 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use crate::app::{App, Loaded, Overlay, Row, TABS, Tab, View};
 use crate::theme::{self, Theme};
 
+fn count(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
 pub fn draw(f: &mut Frame, app: &mut App) {
     let started = std::time::Instant::now();
     let area = f.area();
@@ -88,8 +92,9 @@ fn header(f: &mut Frame, app: &App, area: Rect) {
         .sum();
     // Most important first; the rest only when it fits.
     let mut parts: Vec<Vec<Span>> = vec![vec![Span::raw(format!(
-        "{} pockets · {sessions} sessions",
-        app.pockets.len()
+        "{} · {}",
+        count(app.pockets.len(), "VM"),
+        count(sessions, "session")
     ))]];
     if waiting > 0 {
         parts.push(vec![Span::styled(
@@ -146,7 +151,7 @@ fn header(f: &mut Frame, app: &App, area: Rect) {
 fn empty_state(f: &mut Frame, app: &App, area: Rect) {
     let t = &app.theme;
     let lines = vec![
-        Line::styled("No pockets yet", t.title()),
+        Line::styled("No VMs yet", t.title()),
         Line::raw(""),
         Line::from(vec![
             Span::raw("Press "),
@@ -482,7 +487,7 @@ fn diff_tab(f: &mut Frame, app: &App, area: Rect) {
             &[
                 "✓ no changes yet",
                 "",
-                "the pocket's branch matches where it started",
+                "the VM's branch matches where it started",
             ],
         );
     }
@@ -561,7 +566,7 @@ fn net_tab(f: &mut Frame, app: &App, area: Rect) {
             Span::styled("o", t.key()),
             Span::raw(" allow once  "),
             Span::styled("A", t.key()),
-            Span::raw(" allow for the pocket  "),
+            Span::raw(" allow for the VM  "),
             Span::styled("D", t.key()),
             Span::raw(" deny"),
         ]));
@@ -569,7 +574,7 @@ fn net_tab(f: &mut Frame, app: &App, area: Rect) {
     }
     if p.info.net_mode.as_deref() == Some("full") {
         lines.push(Line::styled(
-            " ⚠ --net full: this pocket has a real network interface; traffic outside the proxy is not filtered or logged",
+            " ⚠ --net full: this VM has a real network interface; traffic outside the proxy is not filtered or logged",
             t.bad(),
         ));
         lines.push(Line::raw(""));
@@ -657,7 +662,7 @@ fn ports_tab(f: &mut Frame, app: &App, area: Rect) {
             &[
                 "no forwarded ports",
                 "",
-                "servers listening in the pocket appear here",
+                "servers listening in the VM appear here",
             ],
         );
     }
@@ -707,8 +712,8 @@ fn info_tab(f: &mut Frame, app: &App, area: Rect) {
             "state",
             format!("{} {}", theme::pocket_glyph(&i.state), i.state.label()),
         ),
-        kv("preset", i.preset.clone()),
-        kv("image", trunc(&i.image_digest, 30)),
+        kv("image", i.preset.clone()),
+        kv("version", trunc(&i.image_digest, 30)),
         kv(
             "resources",
             format!(
@@ -829,7 +834,7 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
     }
     if app.pockets.is_empty() {
         return vec![
-            ("n", "new pocket"),
+            ("n", "new VM"),
             (":", "commands"),
             ("?", "help"),
             ("q", "quit"),
@@ -914,7 +919,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("Tab 1-5", "Session · Diff · Network · Ports · Info"),
     ("d N P I", "jump to Diff · Network · Ports · Info"),
     ("g / z", "grid of live sessions / zoom one"),
-    ("n", "new pocket"),
+    ("n", "new VM"),
     ("t", "new shell session"),
     ("p / H", "pause–resume / hibernate"),
     ("s / x", "stop–start / remove (asks first)"),
@@ -928,7 +933,7 @@ pub const HELP: &[(&str, &str)] = &[
     (": Ctrl-P", "command palette"),
     ("T", "theme: dark · light · no colour"),
     ("r", "refresh"),
-    ("q", "quit (pockets keep running)"),
+    ("q", "quit (VMs keep running)"),
 ];
 
 fn overlay(f: &mut Frame, app: &App, o: &Overlay, area: Rect) {
@@ -1020,11 +1025,7 @@ fn overlay(f: &mut Frame, app: &App, o: &Overlay, area: Rect) {
                 Span::raw(" cancel"),
             ]));
             f.render_widget(
-                Paragraph::new(lines).block(block(
-                    t,
-                    Line::styled(" new pocket ", t.title()),
-                    true,
-                )),
+                Paragraph::new(lines).block(block(t, Line::styled(" new VM ", t.title()), true)),
                 r,
             );
         }

@@ -367,5 +367,5 @@ fn full_network_is_a_real_nic_and_flagged() {
     let j = env.json(&["ls"]);
     assert_eq!(j[0]["net_mode"], "full");
     let o = env.pocket(&["hibernate", &p]);
-    assert!(!o.status.success(), "a pocket with a NIC was hibernated");
+    assert!(!o.status.success(), "a VM with a NIC was hibernated");
 }

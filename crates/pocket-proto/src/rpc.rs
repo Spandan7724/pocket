@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::guest::{ExitStatus, SessionInfo};
 
 /// Bump on every incompatible change to the types in this module.
-pub const RPC_VERSION: u32 = 11;
+pub const RPC_VERSION: u32 = 12;
 pub const MAX_RPC_FRAME: usize = 16 << 20;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -477,12 +477,6 @@ pub enum Request {
     DaemonStop,
     /// v3 (M9) below.
     Templates,
-    /// Builds (or confirms) the snapshot template for a preset and VM shape.
-    TemplateBuild {
-        preset: String,
-        cpus: Option<u8>,
-        memory_mib: Option<u32>,
-    },
     Pause {
         pocket: String,
     },
@@ -1372,7 +1366,7 @@ mod tests {
         }
         let err = DaemonMsg::Response {
             id: 3,
-            result: Err(RpcError::new(ErrorCode::NotFound, "no pocket x").hint("pocket ls")),
+            result: Err(RpcError::new(ErrorCode::NotFound, "no VM x").hint("pocket ls")),
         };
         let mut buf = vec![];
         write(&mut buf, &err).unwrap();

@@ -215,7 +215,7 @@ impl PushGuard {
 
     fn verdict(&self, c: &Command) -> Result<(), String> {
         let Some(branch) = c.refname.strip_prefix("refs/heads/") else {
-            return Err("only branches can be pushed from a pocket (no tags or other refs)".into());
+            return Err("only branches can be pushed from a VM (no tags or other refs)".into());
         };
         if self.protected.iter().any(|p| glob(p, branch)) {
             return Err(if c.new == ZERO {
@@ -234,7 +234,7 @@ impl PushGuard {
         if c.old == ZERO && c.new != ZERO {
             return Ok(());
         }
-        Err("branch not created in this pocket and not in git.allow_push".into())
+        Err("branch not created in this VM and not in git.allow_push".into())
     }
 
     /// `None` = forward; `Some` = answer locally (rejected push).

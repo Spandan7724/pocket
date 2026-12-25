@@ -230,7 +230,7 @@ class Commands:
     async def test_mistakes_are_named(self):
         for options, part in [
             ({"memory": "lots"}, "lots"),
-            ({"name": "Not A Name"}, "invalid pocket name"),
+            ({"name": "Not A Name"}, "invalid VM name"),
             ({"net": "sometimes"}, "sometimes"),
             ({"secrets": ["NO_SUCH_SECRET"]}, "NO_SUCH_SECRET"),
             ({"env": {"A=B": "c"}}, "env"),
@@ -545,6 +545,9 @@ class Cancelled(unittest.IsolatedAsyncioTestCase):
     def test_ctrl_c(self):
         import signal
 
+        # Python leaves it off where the tests run in the background of a script.
+        before = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, before)
         with Sandbox(**SMALL) as box:
             t = threading.Timer(1, lambda: os.kill(os.getpid(), signal.SIGINT))
             t.start()

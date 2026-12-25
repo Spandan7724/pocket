@@ -359,7 +359,7 @@ fn review_loop_escape_tests_guardrails_and_ssh_rewrite() {
         ("origin :release/1", "deleting a protected branch"),
         (
             "origin HEAD:refs/heads/someone-else",
-            "not created in this pocket",
+            "not created in this VM",
         ),
         ("origin HEAD:refs/tags/v9", "only branches"),
     ] {

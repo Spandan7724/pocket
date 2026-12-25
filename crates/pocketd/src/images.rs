@@ -123,7 +123,7 @@ fn pins(
             .push(who)
     };
     for p in pockets {
-        let who = format!("pocket {}", p.info.name);
+        let who = format!("VM {}", p.info.name);
         let own = presets::version(&p.info.image_digest);
         let base = match newest_v1 {
             Some(v1)
@@ -406,10 +406,10 @@ mod tests {
             template("base", None, "sha256:7777777777777777eeee"),
         ];
         let pins = pins(&pockets, &templates, &versions, None);
-        assert_eq!(pins["1111111111111111"], vec!["pocket hib"]);
+        assert_eq!(pins["1111111111111111"], vec!["VM hib"]);
         assert_eq!(pins["3333333333333333"], vec!["template mine"]);
         // V24: a stopped pocket boots its own version again, so it needs it too.
-        assert_eq!(pins["4444444444444444"], vec!["pocket off"]);
+        assert_eq!(pins["4444444444444444"], vec!["VM off"]);
 
         let gone = |include_shared| {
             plan(&versions, &pins, include_shared)
@@ -469,7 +469,7 @@ mod tests {
             &versions,
             Some("sha256:2222222222222222bb"),
         );
-        assert_eq!(p["1111111111111111"], vec!["pocket own"]);
-        assert_eq!(p["2222222222222222"], vec!["pocket lost"]);
+        assert_eq!(p["1111111111111111"], vec!["VM own"]);
+        assert_eq!(p["2222222222222222"], vec!["VM lost"]);
     }
 }

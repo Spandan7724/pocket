@@ -286,7 +286,7 @@ pub fn print(report: &Value) {
     }
     if let Some(d) = m.get("density").filter(|d| !d.is_null()) {
         println!(
-            "  density: {} idle pockets → {} MiB total PSS ({} MiB each, {} MiB guests), disk {} MiB each",
+            "  density: {} idle VMs → {} MiB total PSS ({} MiB each, {} MiB guests), disk {} MiB each",
             d["vms"],
             d["total_pss_mib"],
             d["per_vm_pss_mib"],

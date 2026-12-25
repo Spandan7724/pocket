@@ -162,7 +162,7 @@ pub async fn sh_args(
         return Err(err(
             ErrorCode::Guest,
             format!(
-                "{what} failed in the pocket ({:?}): {}",
+                "{what} failed in the VM ({:?}): {}",
                 out.status,
                 out.stderr_text()
             ),
@@ -195,7 +195,7 @@ pub async fn sh(
         return Err(err(
             ErrorCode::Guest,
             format!(
-                "{what} failed in the pocket ({:?}): {}",
+                "{what} failed in the VM ({:?}): {}",
                 out.status,
                 out.stderr_text()
             ),

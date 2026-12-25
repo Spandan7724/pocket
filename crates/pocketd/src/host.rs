@@ -229,7 +229,7 @@ impl Daemon {
                     &live.name,
                     &host,
                     port,
-                    "requested from inside the pocket",
+                    "requested from inside the VM",
                 );
             }
             GuestEvent::ApprovalRequest {
@@ -539,7 +539,7 @@ impl Daemon {
         let live = self.live(&rec.info.id).ok_or_else(|| {
             err(
                 ErrorCode::InvalidState,
-                format!("pocket {} is not running", rec.info.name),
+                format!("VM {} is not running", rec.info.name),
             )
         })?;
         let real = std::fs::canonicalize(path)
@@ -582,7 +582,7 @@ impl Daemon {
             pocket: rec.info.name.clone(),
             session: None,
             kind: "notify".into(),
-            title: "copied into the pocket".into(),
+            title: "copied into the VM".into(),
             body: dest,
         });
         Ok(())
@@ -594,7 +594,7 @@ impl Daemon {
         let live = self.live(&rec.info.id).ok_or_else(|| {
             err(
                 ErrorCode::InvalidState,
-                format!("pocket {} is not running", rec.info.name),
+                format!("VM {} is not running", rec.info.name),
             )
         })?;
         if data.len() > 32 << 20 || !data.starts_with(b"\x89PNG\r\n\x1a\n") {

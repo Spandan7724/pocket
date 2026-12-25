@@ -9,6 +9,19 @@ use crate::client::Client;
 use crate::error::{CliError, Result};
 use crate::{absolute, confirm, default_new, parse_forward, parse_size_mib, project};
 
+/// How pocketd knows an image of a registry from its own.
+pub fn from_registry(image: &str) -> String {
+    format!("image:{image}")
+}
+
+/// `base` is pocket's own image, as is `test` of its tests; anything else is one of a registry.
+pub fn image(name: &str) -> String {
+    match name {
+        "base" | "test" => name.into(),
+        _ => from_registry(name.strip_prefix("image:").unwrap_or(name)),
+    }
+}
+
 #[derive(Args, Default)]
 pub struct VmArgs {
     /// Use an image of a registry instead of pocket's own, such as python:3.12.
@@ -44,9 +57,6 @@ pub struct VmArgs {
     /// home network is reachable).
     #[arg(long)]
     net: Option<String>,
-    /// The default now; kept for old scripts.
-    #[arg(long, hide = true)]
-    transparent: bool,
     /// Extra allowed destinations (host, *.domain, CIDR, optional :port).
     #[arg(long)]
     allow: Vec<String>,
@@ -163,13 +173,13 @@ impl VmArgs {
             share: self.share_dirs.iter().map(|d| share(d, quiet)).collect(),
             net_mode: match self.net.as_deref() {
                 Some("full") => Some("full".into()),
-                _ => self.transparent.then(|| "transparent".into()),
+                _ => None,
             },
             template: self.template,
             start_in: folder.as_ref().map(|_| base),
             ..default_new(None, None, folder)
         };
-        req.preset = self.image.map(|i| format!("image:{i}")).or(self.preset);
+        req.preset = self.image.as_deref().map(from_registry).or(self.preset);
         Ok(req)
     }
 }

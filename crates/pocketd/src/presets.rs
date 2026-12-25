@@ -213,16 +213,18 @@ pub fn resolve(d: &Daemon, name: &str) -> R<Image> {
                     ErrorCode::NotFound,
                     format!("the image {r} is not here yet"),
                 )
-                .hint(format!("run `pocket pull {name}`"))
+                .hint(format!("run `pocket pull {r}`"))
             });
     }
     let Some(p) = find(name) else {
-        return Err(
-            err(ErrorCode::BadRequest, format!("unknown preset {name:?}")).hint(format!(
-                "available presets: {}; for an image from a registry use --image NAME",
-                names().join(", ")
-            )),
-        );
+        return Err(err(
+            ErrorCode::BadRequest,
+            format!("pocket has no image {name:?}"),
+        )
+        .hint(format!(
+            "available: {}; for an image from a registry use --image NAME",
+            names().join(", ")
+        )));
     };
     let digest = format!("sha256:{}", key(p));
     if let Some(img) = find_version(d, name, &digest)? {
@@ -230,7 +232,7 @@ pub fn resolve(d: &Daemon, name: &str) -> R<Image> {
     }
     Err(err(
         ErrorCode::NotFound,
-        format!("preset image {name} is not built yet"),
+        format!("the image {name} is not here yet"),
     )
     .hint(format!(
         "run `pocket pull {name}` (builds it from Ubuntu 26.04; takes a few minutes)"
@@ -286,7 +288,7 @@ pub fn layers_of(d: &Daemon, info: &PocketInfo) -> R<Layers> {
     }
     own.map_err(|e| {
         e.hint(format!(
-            "pocket {} cannot start without it; `pocket cp` cannot reach its files either, \
+            "VM {} cannot start without it; `pocket cp` cannot reach its files either, \
              so remove it with `pocket rm {}` or put the image back",
             info.name, info.name
         ))
@@ -399,8 +401,11 @@ pub async fn pull(
         return Ok(img);
     }
     let p = find(name).ok_or_else(|| {
-        err(ErrorCode::BadRequest, format!("unknown preset {name:?}"))
-            .hint(format!("available presets: {}", names().join(", ")))
+        err(
+            ErrorCode::BadRequest,
+            format!("pocket has no image {name:?}"),
+        )
+        .hint(format!("available: {}", names().join(", ")))
     })?;
     let _one = d.builds.lock().await;
     if let Ok(img) = resolve(d, name) {

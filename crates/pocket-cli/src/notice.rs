@@ -196,7 +196,7 @@ fn describe(ev: &Event, pocket: &str) -> Option<String> {
                 if comment.is_empty() { key } else { comment }
             ),
             ApprovalWhat::File { path } => {
-                format!("the pocket asks for {path} — Ctrl-] a to review")
+                format!("the VM asks for {path} — Ctrl-] a to review")
             }
         }),
         Event::Notice {

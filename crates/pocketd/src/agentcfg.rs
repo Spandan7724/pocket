@@ -680,7 +680,7 @@ async fn read_guest(guest: &GuestConn, user: Option<&str>) -> R<Vec<(String, Vec
     let entries = ar.entries().map_err(|e| {
         err(
             ErrorCode::Guest,
-            format!("agent config archive from the pocket: {e}"),
+            format!("agent config archive from the VM: {e}"),
         )
     })?;
     for e in entries {
@@ -714,7 +714,7 @@ pub async fn pull(
     let live = d.live(&rec.info.id).ok_or_else(|| {
         err(
             ErrorCode::InvalidState,
-            format!("pocket {} is not running", rec.info.name),
+            format!("VM {} is not running", rec.info.name),
         )
         .hint(format!("start it with `pocket start {}`", rec.info.name))
     })?;
@@ -831,7 +831,7 @@ pub async fn pull(
             .ok_or_else(|| {
                 err(
                     ErrorCode::InvalidState,
-                    format!("{path} changed in the pocket since it was shown"),
+                    format!("{path} changed in the VM since it was shown"),
                 )
                 .hint("run `pocket config pull` again and review the new diff")
             })?;

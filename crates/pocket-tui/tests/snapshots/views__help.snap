@@ -2,7 +2,7 @@
 source: crates/pocket-tui/tests/views.rs
 expression: "scenes::text(&buf)"
 ---
- pocket                                4 pockets · 4 sessions · ○ 1 need input · 6.0G of 31G RAM reserved · ↑37 req/min
+ pocket                                    4 VMs · 4 sessions · ○ 1 need input · 6.0G of 31G RAM reserved · ↑37 req/min
 ╭ POCKETS ──────────────────────────────────╮╭ webapp-1 ─ [1 Session]  2 Diff   3 Network   4 Ports   5 Info  ─────────╮
 │▶ api-fix            ‖ paused              ││ codex ○ input needed  100×30  codex                                     │
 │▼ netlab             ● running    ⚠net     ││codex  gpt-5 · /work                                                     │
@@ -14,7 +14,7 @@ expression: "scenes::text(&buf)"
 │  └ shell            · i│ Tab 1-5     Session · Diff · Network · Ports · Info                │                        │
 │                        │ d N P I     jump to Diff · Network · Ports · Info                  │                        │
 │                        │ g / z       grid of live sessions / zoom one                       │                        │
-│                        │ n           new pocket                                             │                        │
+│                        │ n           new VM                                                 │                        │
 │                        │ t           new shell session                                      │                        │
 │                        │ p / H       pause–resume / hibernate                               │                        │
 │                        │ s / x       stop–start / remove (asks first)                       │                        │
@@ -25,7 +25,7 @@ expression: "scenes::text(&buf)"
 │                        │ : Ctrl-P    command palette                                        │                        │
 │                        │ T           theme: dark · light · no colour                        │                        │
 │                        │ r           refresh                                                │                        │
-│                        │ q           quit (pockets keep running)                            │                        │
+│                        │ q           quit (VMs keep running)                                │                        │
 │                        │                                                                    │                        │
 │                        │ ● working  ○ input needed  · idle  ‖ paused  ◌ hibernated  ✓ ✗ exit│                        │
 │                        ╰────────────────────────────────────────────────────────────────────╯                        │

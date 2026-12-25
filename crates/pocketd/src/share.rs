@@ -48,7 +48,7 @@ pub fn validate(shares: &[ShareDir]) -> R<Vec<ShareDir>> {
                 ErrorCode::BadRequest,
                 format!("{} is or contains a git repository", host.display()),
             )
-            .hint("repositories are cloned into pockets, never shared (a pocket could plant git hooks that run on your machine); share a data directory instead"));
+            .hint("repositories are cloned into VMs, never shared (a VM could plant git hooks that run on your machine); share a data directory instead"));
         }
         let home = std::env::var_os("HOME").map(PathBuf::from);
         if Some(&host) == home.as_ref() || host == Path::new("/") {

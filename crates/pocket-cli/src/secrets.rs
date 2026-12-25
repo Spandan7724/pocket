@@ -162,7 +162,7 @@ fn describe(i: &SecretInfo) -> String {
         format!(" as {}", i.env.join(", "))
     };
     format!(
-        "stored {} ({} {}, {}) — new pockets get a placeholder{env}; the real value is sent only to {}",
+        "stored {} ({} {}, {}) — new VMs get a placeholder{env}; the real value is sent only to {}",
         i.name,
         i.provider,
         i.kind,

@@ -146,7 +146,7 @@ impl Daemon {
         let (dir, fp) = meta.hibernation.clone().ok_or_else(|| {
             err(
                 ErrorCode::InvalidState,
-                format!("pocket {} has no hibernation image", rec.info.name),
+                format!("VM {} has no hibernation image", rec.info.name),
             )
             .hint(format!("start it with `pocket start {}`", rec.info.name))
         })?;
@@ -242,14 +242,9 @@ impl Daemon {
         if !m.shares.is_empty() || m.net_mode.as_deref() == Some("full") {
             return Err(err(
                 ErrorCode::InvalidState,
-                format!(
-                    "pocket {} has shared folders or a network card",
-                    rec.info.name
-                ),
+                format!("VM {} has shared folders or a network card", rec.info.name),
             )
-            .hint(
-                "pockets with --share-dir or --net full can be paused or stopped, not hibernated",
-            ));
+            .hint("VMs with --share-dir or --net full can be paused or stopped, not hibernated"));
         }
         let started = Instant::now();
         if live.paused.load(Ordering::SeqCst) {

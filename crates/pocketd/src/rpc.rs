@@ -352,7 +352,7 @@ async fn handle(
                 if rec.info.state != pocket_proto::rpc::PocketState::Running {
                     return Err(err(
                         ErrorCode::InvalidState,
-                        format!("pocket {} is {}", rec.info.name, rec.info.state.label()),
+                        format!("VM {} is {}", rec.info.name, rec.info.state.label()),
                     ));
                 }
             }
@@ -476,7 +476,7 @@ async fn handle(
             let live = d.live(&rec.info.id).ok_or_else(|| {
                 err(
                     ErrorCode::InvalidState,
-                    format!("pocket {} is not running", rec.info.name),
+                    format!("VM {} is not running", rec.info.name),
                 )
             })?;
             Response::Ports(
@@ -498,7 +498,7 @@ async fn handle(
             let live = d.live(&rec.info.id).ok_or_else(|| {
                 err(
                     ErrorCode::InvalidState,
-                    format!("pocket {} is not running", rec.info.name),
+                    format!("VM {} is not running", rec.info.name),
                 )
             })?;
             if guest == 0 || host == Some(0) {
@@ -545,13 +545,6 @@ async fn handle(
                 .map_err(|e| err(ErrorCode::Internal, e.to_string()))??,
             )
         }
-        Request::TemplateBuild {
-            preset,
-            cpus,
-            memory_mib,
-        } => Response::Templates(vec![
-            crate::templates::build_now(d, &preset, cpus, memory_mib, progress).await?,
-        ]),
         Request::Pause { pocket } => Response::Pocket(d.pause(&pocket).await?),
         Request::Resume { pocket } => Response::Pocket(d.resume(&pocket).await?),
         Request::Hibernate { pocket } => Response::Pocket(d.hibernate(&pocket).await?),

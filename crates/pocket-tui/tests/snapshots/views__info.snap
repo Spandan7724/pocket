@@ -2,11 +2,11 @@
 source: crates/pocket-tui/tests/views.rs
 expression: "scenes::text(&buf)"
 ---
- pocket                                4 pockets · 4 sessions · ○ 1 need input · 6.0G of 31G RAM reserved · ↑37 req/min
+ pocket                                    4 VMs · 4 sessions · ○ 1 need input · 6.0G of 31G RAM reserved · ↑37 req/min
 ╭ POCKETS ──────────────────────────────────╮╭ webapp-1 ─  1 Session   2 Diff   3 Network   4 Ports  [5 Info] ─────────╮
 │▶ api-fix            ‖ paused              ││ state         ● running                                                 │
-│▼ netlab             ● running    ⚠net     ││ preset        base                                                      │
-│  └ build            ✓ exit 0              ││ image         sha256:cd549319b1741248f0aa                               │
+│▼ netlab             ● running    ⚠net     ││ image         base                                                      │
+│  └ build            ✓ exit 0              ││ version       sha256:cd549319b1741248f0aa                               │
 │▶ scratch            ◌ hibernated          ││ resources     2 vCPU · 2048 MiB RAM · 20G disk (412M used)              │
 │▼ webapp-1           ● running    ○1       ││ network       dev profile · proxy mode                                  │
 │  ├ claude           ● working             ││ started from  pool                                                      │

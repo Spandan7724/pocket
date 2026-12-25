@@ -38,7 +38,7 @@ async fn run(live: &Live, argv: &[&str], stdin: Option<Vec<u8>>, what: &str) -> 
         let mut e = err(
             ErrorCode::Workspace,
             format!(
-                "{what} failed in the pocket ({:?}): {}",
+                "{what} failed in the VM ({:?}): {}",
                 out.status,
                 out.stderr_text()
             ),
@@ -46,7 +46,7 @@ async fn run(live: &Live, argv: &[&str], stdin: Option<Vec<u8>>, what: &str) -> 
         if out.status == pocket_proto::guest::ExitStatus::Code(127)
             || out.stderr_text().contains("not found")
         {
-            e = e.hint("the pocket image has no git; use an image with git, or `--no-files`");
+            e = e.hint("the image has no git; use an image with git, or `--no-files`");
         }
         return Err(e);
     }

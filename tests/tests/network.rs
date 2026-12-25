@@ -94,6 +94,8 @@ fn any_program_reaches_the_web_on_any_image() {
     // The downloaded image stays for the next VM until the user cleans up.
     let has = |env: &Env| env.ok(&["images"]).contains(&format!("image:{DEBIAN}"));
     assert!(has(&env));
+    let said = env.ok(&["pull", DEBIAN]);
+    assert!(said.contains("sha256:"), "{said}");
     let plan = env.json(&["gc", "--dry-run"]);
     assert!(
         plan["removed"].to_string().contains("image:debian"),

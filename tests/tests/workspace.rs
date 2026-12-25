@@ -133,7 +133,7 @@ fn clone_in_branch_remotes_edits_and_host_untouched() {
         "HEAD:refs/heads/evil",
     ]);
     assert!(!o.status.success());
-    assert!(String::from_utf8_lossy(&o.stderr).contains("not possible from inside a pocket"));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("not possible from inside a VM"));
     git(&repo, &["branch", "-D", "feature"]);
 
     // The guest owns its repo, hooks included; none of it reaches the host.

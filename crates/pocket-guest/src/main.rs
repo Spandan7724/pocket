@@ -93,7 +93,7 @@ fn remote_helper() -> io::Result<ExitCode> {
             }
             l if l.starts_with("connect ") => {
                 eprintln!(
-                    "pocket: pushing to the host repository is not possible from inside a pocket; \
+                    "pocket: pushing to the host repository is not possible from inside a VM; \
                      run `pocket diff` / `pocket apply` on the host instead"
                 );
                 return Ok(ExitCode::from(128));
@@ -286,7 +286,7 @@ fn clipboard(tool: &str, args: &[String]) -> io::Result<ExitCode> {
         _ => {}
     }
     eprintln!(
-        "pocket: the host clipboard is not readable from a pocket (images pasted with Ctrl-V in `pocket attach` are)"
+        "pocket: the host clipboard is not readable from a VM (images pasted with Ctrl-V in `pocket attach` are)"
     );
     Ok(ExitCode::from(1))
 }

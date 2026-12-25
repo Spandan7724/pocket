@@ -136,7 +136,7 @@ impl Session {
                             match h {
                                 crate::notice::Held::Ask(seq) => {
                                     shared2.notify(format!(
-                                        "the pocket wants to set your clipboard ({} bytes) — Ctrl-] y to allow",
+                                        "the VM wants to set your clipboard ({} bytes) — Ctrl-] y to allow",
                                         seq.len()
                                     ));
                                     *shared2.clip.lock().unwrap() = Some(seq);
@@ -161,7 +161,7 @@ impl Session {
                         }
                     }
                     Ok(Some(AttachOut::Exited(st))) => break Ok(st),
-                    Ok(None) => break Err("the pocket closed the session stream".to_string()),
+                    Ok(None) => break Err("the VM closed the session stream".to_string()),
                     Err(e) => break Err(format!("session stream: {e}")),
                 }
             };
@@ -312,14 +312,14 @@ fn approvals_overlay(s: &mut Session, client: &mut Client, pocket: &str) {
                     "  network access to {host}{} ({reason})",
                     port.map(|p| format!(":{p}")).unwrap_or_default()
                 ),
-                "  o allow once (2 min) · p allow for this pocket · P allow for the project (pocket.toml) · d deny · Esc back",
+                "  o allow once (2 min) · p allow for this VM · P allow for the project (pocket.toml) · d deny · Esc back",
             ),
             ApprovalWhat::SshSign { key, comment } => (
                 format!("  ssh signature with {key} {comment}"),
                 "  o sign this once · d deny · Esc back",
             ),
             ApprovalWhat::File { path } => (
-                format!("  copy host file {path} into the pocket (/tmp/pocket-files/)"),
+                format!("  copy host file {path} into the VM (/tmp/pocket-files/)"),
                 "  o copy it · d deny · Esc back",
             ),
         };
@@ -359,7 +359,7 @@ fn ports_overlay(s: &mut Session, client: &mut Client, pocket: &str) {
     };
     let mut lines = vec![format!("  pocket · {pocket} · ports"), String::new()];
     if list.is_empty() {
-        lines.push("  nothing forwarded yet — servers listening in the pocket appear here".into());
+        lines.push("  nothing forwarded yet — servers listening in the VM appear here".into());
     }
     for (i, f) in list.iter().enumerate().take(9) {
         lines.push(format!(
@@ -395,10 +395,10 @@ fn help_lines(pocket: &str, session: &str) -> Vec<String> {
         format!("  pocket · {pocket}:{session}"),
         String::new(),
         "  Ctrl-] d       detach (the session keeps running)".into(),
-        "  Ctrl-] n       new shell session in this pocket".into(),
+        "  Ctrl-] n       new shell session in this VM".into(),
         "  Ctrl-] s       switch session".into(),
         "  Ctrl-] a       review requests (blocked network, ssh signatures)".into(),
-        "  Ctrl-] p       ports forwarded from this pocket".into(),
+        "  Ctrl-] p       ports forwarded from this VM".into(),
         "  Ctrl-] y       allow a pending clipboard write".into(),
         "  Ctrl-V         pastes an image from your clipboard (for agents)".into(),
         "  Ctrl-] Ctrl-]  send a literal Ctrl-]".into(),
@@ -623,7 +623,7 @@ fn run(
             }
         }
         if !pending.is_empty() && !s.send(&AttachIn::Data(pending)) {
-            return End::Lost("the pocket closed the session stream".into());
+            return End::Lost("the VM closed the session stream".into());
         }
     }
 }

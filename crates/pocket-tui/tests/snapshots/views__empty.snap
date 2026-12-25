@@ -2,7 +2,7 @@
 source: crates/pocket-tui/tests/views.rs
 expression: "scenes::text(&buf)"
 ---
- pocket                                                    0 pockets · 0 sessions · 0B of 31G RAM reserved · ↑0 req/min
+ pocket                                                        0 VMs · 0 sessions · 0B of 31G RAM reserved · ↑0 req/min
 
 
 
@@ -16,7 +16,7 @@ expression: "scenes::text(&buf)"
 
 
 
-                                                     No pockets yet
+                                                       No VMs yet
 
                                            Press n to create your first pocket
                                            or run `pocket` in a project folder
@@ -33,4 +33,4 @@ expression: "scenes::text(&buf)"
 
 
 
- n new pocket · : commands · ? help · q quit
+ n new VM · : commands · ? help · q quit

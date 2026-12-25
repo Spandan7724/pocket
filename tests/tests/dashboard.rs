@@ -128,7 +128,7 @@ fn dashboard_previews_attaches_and_acts_without_disturbing_sessions() {
     // n opens the wizard: name, then preset; ⏎ creates.
     let made = format!("dash-c{p}");
     dash.write(b"n");
-    dash.wait_screen(|s| s.contains("new pocket"), T);
+    dash.wait_screen(|s| s.contains("new VM"), T);
     dash.write(made.as_bytes());
     dash.write(b"\x1b[B\x1b[B"); // ↓ ↓ to Preset (Repository is empty: scratch)
     dash.write(b"\x7f\x7f\x7f\x7ftest");

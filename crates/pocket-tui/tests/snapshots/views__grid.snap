@@ -2,7 +2,7 @@
 source: crates/pocket-tui/tests/views.rs
 expression: "scenes::text(&buf)"
 ---
- pocket                                4 pockets · 4 sessions · ○ 1 need input · 6.0G of 31G RAM reserved · ↑37 req/min
+ pocket                                    4 VMs · 4 sessions · ○ 1 need input · 6.0G of 31G RAM reserved · ↑37 req/min
 ╭ webapp-1:codex ○ input needed ───────────────────────────╮╭ webapp-1:claude ● working ───────────────────────────────╮
 │codex  gpt-5 · /work                                      ││> Add rate limiting to the /login route                   │
 │                                                          ││                                                          │

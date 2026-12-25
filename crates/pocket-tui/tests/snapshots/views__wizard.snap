@@ -2,19 +2,19 @@
 source: crates/pocket-tui/tests/views.rs
 expression: "scenes::text(&buf)"
 ---
- pocket                                4 pockets · 4 sessions · ○ 1 need input · 6.0G of 31G RAM reserved · ↑37 req/min
+ pocket                                    4 VMs · 4 sessions · ○ 1 need input · 6.0G of 31G RAM reserved · ↑37 req/min
 ╭ POCKETS ──────────────────────────────────╮╭ webapp-1 ─ [1 Session]  2 Diff   3 Network   4 Ports   5 Info  ─────────╮
 │▶ api-fix            ‖ paused              ││ codex ○ input needed  100×30  codex                                     │
 │▼ netlab             ● running    ⚠net     ││codex  gpt-5 · /work                                                     │
 │  └ build            ✓ exit 0              ││                                                                         │
 │▶ scratch            ◌ hibernated          ││user fix the flaky date test                                             │
-│▼ webapp-1           ● ╭ new pocket ──────────────────────────────────────────────────────────╮                       │
+│▼ webapp-1           ● ╭ new VM ──────────────────────────────────────────────────────────────╮                       │
 │  ├ claude           ● │ Name        ▏                                                        │nt to run:             │
 │  ├ codex            ○ │             empty = picked for you                                   │                       │
 │  └ shell            · │ Repository  /home/dev/code/webapp                                    │                       │
 │                       │             path to clone in; empty = scratch pocket                 │                       │
-│                       │ Preset      base                                                     │                       │
-│                       │             image preset                                             │                       │
+│                       │ Image       base                                                     │                       │
+│                       │             base, or one of a registry, e.g. python:3.12             │                       │
 │                       │ CPUs        ‹ 4 ›                                                    │                       │
 │                       │             ← → to change; else from setup or pocket.toml            │                       │
 │                       │ Memory      ‹ 7G ›                                                   │                       │
