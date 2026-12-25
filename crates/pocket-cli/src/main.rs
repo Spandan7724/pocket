@@ -4,6 +4,7 @@
 mod attach;
 mod bench;
 mod client;
+mod clipboard;
 mod dashboard;
 mod diff;
 mod enter;

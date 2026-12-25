@@ -210,6 +210,47 @@ fn terminal_restored_on_crash_and_on_signals() {
     );
 }
 
+/// Clipboard questions (OSC 52) stay out of the user's terminal however they are spelled, also
+/// without a session, and what a program or file gets is the exact output.
+#[test]
+fn a_vm_cannot_ask_for_the_clipboard() {
+    let Some((env, name)) = setup("clip") else {
+        return;
+    };
+    env.ok(&["new", &name, "--preset", "test", "--no-repo", "--detach"]);
+    let script = "printf 'a\\033\\033]52;c;?\\007b\\033]5' >&2; printf '2;c;?\\007c\\n'; exit 3";
+    let expect = b"\x1b]52;c;?\x07";
+    let mut plain = env.cmd("pocket");
+    plain.args(["exec", &name, "--", "sh", "-c", script]);
+    let o = plain.stdin(Stdio::null()).output().unwrap();
+    assert_eq!(o.stdout, b"2;c;?\x07c\n");
+    assert_eq!(o.stderr, b"a\x1b\x1b]52;c;?\x07b\x1b]5");
+    assert_eq!(o.status.code(), Some(3));
+
+    for tty in [false, true] {
+        let mut c = env.cmd("pocket");
+        c.arg("exec");
+        if tty {
+            c.arg("--tty");
+        }
+        c.args([&name, "--", "sh", "-c", script]);
+        let mut p = Pty::spawn(c, 24, 80);
+        assert_eq!(p.wait_exit(T).code(), Some(3));
+        p.wait_for("a", 0, T);
+        std::thread::sleep(Duration::from_millis(200));
+        let raw = p.raw.lock().unwrap().clone();
+        assert!(!raw.windows(expect.len()).any(|w| w == expect), "{raw:?}");
+        assert!(!raw.windows(4).any(|w| w == b"]52;"), "{raw:?}");
+    }
+
+    let mut p = attach_pty(&env, &name, 24, 80);
+    p.wait_for("# ", 0, T);
+    let m = p.mark();
+    p.write(b"printf '\\033\\033]52;c;?\\007'; echo do''ne\r");
+    p.wait_for("done", m, T);
+    assert!(!p.wait_bytes(expect, m, Duration::from_millis(300)));
+}
+
 /// Median and p95 round trip of one byte through `pty` running `stty raw -echo; cat`.
 fn rtt(master: &mut std::fs::File, n: usize) -> (f64, f64) {
     let mut v = Vec::with_capacity(n);

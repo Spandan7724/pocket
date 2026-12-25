@@ -10,6 +10,7 @@ use pocket_proto::frame::{recv, send};
 use pocket_proto::guest::{ExecIn, ExecOut, MAX_CHUNK, PtySize, StreamOpen};
 
 use crate::error::{CliError, Result};
+use crate::notice::{Osc52, clipboard_policy};
 use crate::term::{self, RawGuard};
 use crate::vsock;
 
@@ -32,6 +33,75 @@ pub fn hold_signals() -> libc::sigset_t {
         libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
     }
     set
+}
+
+/// Output on its way to standard output and error. What goes to a terminal must not touch the
+/// clipboard unasked; what goes to a file or a program stays as it is.
+struct Output {
+    /// One for both if they are the same terminal: it reads them as one stream.
+    filters: Vec<Osc52>,
+    of: [Option<usize>; 2],
+    blocked: bool,
+}
+
+impl Output {
+    fn new() -> Output {
+        let terminal = |fd: i32| {
+            // SAFETY: an all-zero stat is valid, and the call fills it.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid pointer.
+            (term::is_tty(fd) && unsafe { libc::fstat(fd, &mut st) } == 0).then_some(st.st_rdev)
+        };
+        let (out, err) = (terminal(1), terminal(2));
+        let mut filters = vec![];
+        let mut filter = || {
+            filters.push(Osc52::new(clipboard_policy()));
+            filters.len() - 1
+        };
+        let first = out.map(|_| filter());
+        let of = [
+            first,
+            if err == out {
+                first
+            } else {
+                err.map(|_| filter())
+            },
+        ];
+        Output {
+            filters,
+            of,
+            blocked: false,
+        }
+    }
+
+    fn pass(&mut self, to: usize, data: Vec<u8>, w: &mut impl Write) {
+        let data = match self.of[to] {
+            Some(i) => {
+                let (data, held) = self.filters[i].feed(&data);
+                self.blocked |= !held.is_empty();
+                data
+            }
+            None => data,
+        };
+        let _ = w.write_all(&data);
+        let _ = w.flush();
+    }
+
+    fn end(&mut self, out: &mut impl Write, err: &mut impl Write) {
+        let (mut ends, of) = (self.filters.iter_mut().map(Osc52::finish), self.of);
+        if of[0].is_some() {
+            let _ = out.write_all(ends.next().unwrap_or_default());
+            let _ = out.flush();
+        }
+        let _ = err.write_all(ends.next().unwrap_or_default());
+        if self.blocked && of[1].is_some() {
+            let _ = err.write_all(
+                b"\r\x1b[2m\xc2\xb7 the VM wanted to set your clipboard; [ui] clipboard_osc52 \
+                  in config.toml does not allow it here\x1b[0m\r\n",
+            );
+        }
+        let _ = err.flush();
+    }
 }
 
 /// `own`: the VM is there for this command only, so it ends when the terminal closes.
@@ -97,28 +167,29 @@ pub fn run(uds: &Path, exec_id: u64, tty: bool, own: bool) -> Result<u8> {
     let mut r: UnixStream = stream;
     // Standard error is not locked: port notices go there meanwhile.
     let (mut out, mut err) = (std::io::stdout().lock(), std::io::stderr());
-    loop {
+    let mut output = Output::new();
+    let end = loop {
         match recv::<_, ExecOut>(&mut r) {
             Ok(Some(ExecOut::Stdout(d))) => {
                 if tty {
                     alt.feed(&d);
                 }
-                let _ = out.write_all(&d);
-                let _ = out.flush();
+                output.pass(0, d, &mut out);
             }
             Ok(Some(ExecOut::Stderr(d))) => {
-                let _ = err.write_all(&d);
-                let _ = err.flush();
+                output.pass(1, d, &mut err);
             }
-            Ok(Some(ExecOut::Exited(st))) => return Ok(st.code().clamp(0, 255) as u8),
+            Ok(Some(ExecOut::Exited(st))) => break Ok(st.code().clamp(0, 255) as u8),
             Ok(None) => {
-                return Err(CliError::new(
+                break Err(CliError::new(
                     "guest",
                     8,
                     "the VM closed the exec stream before the command exited",
                 ));
             }
-            Err(e) => return Err(CliError::new("guest", 8, format!("exec stream: {e}"))),
+            Err(e) => break Err(CliError::new("guest", 8, format!("exec stream: {e}"))),
         }
-    }
+    };
+    output.end(&mut out, &mut err);
+    end
 }

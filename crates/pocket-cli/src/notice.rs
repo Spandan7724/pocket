@@ -9,6 +9,7 @@ use std::sync::mpsc::Sender;
 use pocket_proto::rpc::{ApprovalWhat, Event, Topic};
 
 use crate::client::Client;
+pub use crate::clipboard::{Held, Osc52};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Clip {
@@ -36,86 +37,6 @@ pub fn clipboard_policy() -> Clip {
         Some("deny") => Clip::Deny,
         Some("ask") => Clip::Ask,
         _ => Clip::Allow,
-    }
-}
-
-const MAX_OSC52: usize = 4 << 20;
-
-/// Streaming filter for OSC 52 (clipboard) sequences in guest output. Writes pass, are
-/// dropped, or are held for the user per policy; reads (`?`) are always dropped.
-pub struct Osc52 {
-    policy: Clip,
-    buf: Vec<u8>,
-    state: u8,
-}
-
-pub enum Held {
-    /// A clipboard write waiting for the user's yes (the full sequence).
-    Ask(Vec<u8>),
-    Blocked(usize),
-}
-
-impl Osc52 {
-    pub fn new(policy: Clip) -> Osc52 {
-        Osc52 {
-            policy,
-            buf: vec![],
-            state: 0,
-        }
-    }
-
-    /// Bytes to show, plus any write held back.
-    pub fn feed(&mut self, data: &[u8]) -> (Vec<u8>, Vec<Held>) {
-        let mut out = Vec::with_capacity(data.len());
-        let mut held = vec![];
-        for &b in data {
-            match self.state {
-                0 => {
-                    if b == 0x1b {
-                        self.buf.clear();
-                        self.buf.push(b);
-                        self.state = 1;
-                    } else {
-                        out.push(b);
-                    }
-                }
-                // Prefix match of ESC ] 5 2 ;
-                1..=4 => {
-                    self.buf.push(b);
-                    let want = b"\x1b]52;"[self.state as usize];
-                    if b == want {
-                        self.state += 1;
-                    } else {
-                        out.append(&mut self.buf);
-                        self.state = 0;
-                    }
-                }
-                _ => {
-                    self.buf.push(b);
-                    let end = b == 0x07 || self.buf.ends_with(b"\x1b\\");
-                    if self.buf.len() > MAX_OSC52 && !end {
-                        held.push(Held::Blocked(self.buf.len()));
-                        self.buf.clear();
-                        self.state = 0;
-                        continue;
-                    }
-                    if end {
-                        let seq = std::mem::take(&mut self.buf);
-                        self.state = 0;
-                        let body = &seq[5..];
-                        let payload = body.splitn(2, |c| *c == b';').nth(1).unwrap_or(&[]);
-                        let read = payload.starts_with(b"?");
-                        match (read, self.policy) {
-                            (true, _) => {}
-                            (false, Clip::Allow) => out.extend_from_slice(&seq),
-                            (false, Clip::Deny) => held.push(Held::Blocked(seq.len())),
-                            (false, Clip::Ask) => held.push(Held::Ask(seq)),
-                        }
-                    }
-                }
-            }
-        }
-        (out, held)
     }
 }
 
