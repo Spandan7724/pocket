@@ -3,7 +3,7 @@
 //! the registry is short. `POCKET_TEST_FRESH=1` goes to the real registries instead.
 
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -107,9 +107,15 @@ fn head(out: &mut dyn Write, status: u16, kind: &str, len: u64) -> io::Result<()
 fn answer(agent: &ureq::Agent, dir: &Path, req: &Req, out: &mut dyn Write) -> io::Result<()> {
     let url = format!("https://{}{}", req.sni, req.path);
     // Tokens for a registry are short-lived.
-    let readable = (req.method == "GET" || req.method == "HEAD") && !req.path.contains("/token");
+    let asks_git = req.method == "POST" && req.path.ends_with("/git-upload-pack");
+    let readable =
+        asks_git || (req.method == "GET" || req.method == "HEAD") && !req.path.contains("/token");
     let accept = req.header("accept").unwrap_or_else(|| "*/*".into());
-    let key: String = Sha256::digest(format!("{} {url} {accept}", req.method))
+    let mut asked = format!("{} {url} {accept}", req.method).into_bytes();
+    if asks_git {
+        asked.extend(&req.body);
+    }
+    let key: String = Sha256::digest(asked)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
@@ -139,7 +145,7 @@ fn answer(agent: &ureq::Agent, dir: &Path, req: &Req, out: &mut dyn Write) -> io
             b = b.header(h, v);
         }
     }
-    let r = if readable {
+    let r = if readable && !asks_git {
         agent.run(b.body(()).map_err(io::Error::other)?)
     } else {
         agent.run(b.body(req.body.clone()).map_err(io::Error::other)?)
@@ -156,20 +162,16 @@ fn answer(agent: &ureq::Agent, dir: &Path, req: &Req, out: &mut dyn Write) -> io
     let header = |n: &str| Some(resp.headers().get(n)?.to_str().ok()?.to_string());
     let kind = header("content-type").unwrap_or_else(|| "application/octet-stream".into());
     let known = header("content-length").and_then(|v| v.parse::<u64>().ok());
+    let no_body = req.method == "HEAD" || matches!(status, 204 | 304);
+    let known = known.or(no_body.then_some(0));
     let mut body = resp.body_mut().with_config().limit(u64::MAX).reader();
-    let (len, mut body): (u64, Box<dyn Read>) = match known {
-        Some(n) => (n, Box::new(body)),
-        None => {
-            let mut all = Vec::new();
-            body.read_to_end(&mut all)?;
-            (all.len() as u64, Box::new(io::Cursor::new(all)))
-        }
-    };
-    let expected = if req.method == "HEAD" { 0 } else { len };
-    if !(readable && status == 200) {
-        head(out, status, &kind, len)?;
-        io::copy(&mut body, out)?;
-        return Ok(());
+    // Passed on as it comes, as clients give up on a server that says nothing for long.
+    match known {
+        Some(n) => head(out, status, &kind, n)?,
+        None => write!(
+            out,
+            "HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )?,
     }
 
     static N: AtomicU32 = AtomicU32::new(0);
@@ -179,24 +181,39 @@ fn answer(agent: &ureq::Agent, dir: &Path, req: &Req, out: &mut dyn Write) -> io
         N.fetch_add(1, Ordering::Relaxed)
     )));
     let mut f = File::create(&part.0)?;
-    writeln!(f, "{len} {kind}")?;
-    head(out, status, &kind, len)?;
+    writeln!(f, "{:020} {kind}", known.unwrap_or(0))?;
     let mut buf = vec![0u8; 256 * 1024];
     let mut got = 0;
     loop {
         let n = body.read(&mut buf)?;
+        if known.is_none() {
+            write!(out, "{n:x}\r\n")?;
+        }
+        out.write_all(&buf[..n])?;
+        if known.is_none() {
+            out.write_all(b"\r\n")?;
+        }
+        out.flush()?;
         if n == 0 {
             break;
         }
         got += n as u64;
         f.write_all(&buf[..n])?;
-        out.write_all(&buf[..n])?;
-        out.flush()?;
     }
-    if got != expected {
-        return Err(io::ErrorKind::UnexpectedEof.into());
+    match known {
+        Some(n) if req.method != "HEAD" && got != n => {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Some(_) => {}
+        None => {
+            f.rewind()?;
+            write!(f, "{got:020}")?;
+        }
     }
-    fs::rename(&part.0, &file)
+    if readable && status == 200 {
+        fs::rename(&part.0, &file)?;
+    }
+    Ok(())
 }
 
 struct Part(PathBuf);
