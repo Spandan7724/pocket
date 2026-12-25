@@ -1,76 +1,83 @@
 //! VMs that build images and templates belong to no VM of the user and are recorded nowhere. They
 //! must not outlive the pocketd that started them, however it ends.
+//!
+//! Only what `mark` was called for is ever ended. "Not in the database" would not do: a pocketd
+//! with another data folder shares the runtime folder, and does not know the VMs in it.
 
-use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::daemon::Daemon;
+use crate::paths::Paths;
 
-/// The runtime folder of the VM that process `pid` runs, if it is one of this pocketd's.
-fn runtime_of(pid: i32, ours: &Path) -> Option<PathBuf> {
-    let args = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    let mut args = args
-        .split(|b| *b == 0)
-        .skip_while(|a| *a != b"--api-socket");
-    let sock = Path::new(OsStr::from_bytes(args.nth(1)?));
-    let dir = sock.parent()?;
-    let kind = dir.parent()?;
-    let known = kind == ours.join("p") || kind == ours.join("t");
-    known.then(|| dir.to_path_buf())
+const MARK: &str = "helper";
+
+/// Before a helper VM starts in the runtime folder `dir`.
+pub fn mark(paths: &Paths, dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join(MARK), paths.data.as_os_str().as_bytes())
 }
 
-fn find(ours: &Path, keep: &BTreeSet<PathBuf>) -> Vec<(i32, PathBuf)> {
-    let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
-    all.filter_map(|e| e.file_name().to_str()?.parse().ok())
-        .filter_map(|pid| Some((pid, runtime_of(pid, ours)?)))
-        .filter(|(_, dir)| !keep.contains(dir))
+fn marked(paths: &Paths) -> Vec<PathBuf> {
+    ["p", "t"]
+        .iter()
+        .flat_map(|k| std::fs::read_dir(paths.runtime.join(k)))
+        .flat_map(|dirs| dirs.flatten())
+        .map(|d| d.path())
+        .filter(|d| {
+            std::fs::read(d.join(MARK)).is_ok_and(|m| m == paths.data.as_os_str().as_bytes())
+        })
         .collect()
 }
 
-/// Ends all VMs that are not the user's. Only while nothing is being built: when pocketd starts,
-/// and when it ends.
-pub async fn end(d: &Daemon) {
-    // Without the list anybody's VM could be among them.
-    let Ok(all) = d.db(|s| s.pockets()) else {
-        return;
+/// Processes of the VM whose runtime folder is `dir`.
+fn vm_in(dir: &Path) -> Vec<i32> {
+    let sock = dir.join("api.sock");
+    let runs = |pid: i32| {
+        let args = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let mut args = args
+            .split(|b| *b == 0)
+            .skip_while(|a| *a != b"--api-socket");
+        args.nth(1)
+            .is_some_and(|a| Path::new(OsStr::from_bytes(a)) == sock)
     };
-    let keep: BTreeSet<PathBuf> = all
-        .iter()
-        .map(|p| d.paths.pocket_runtime(&p.info.id))
-        .collect();
-    let found = find(&d.paths.runtime, &keep);
-    for (pid, dir) in &found {
-        tracing::info!("ending the VM in {}: it belongs to nothing", dir.display());
-        // SAFETY: plain kill(2) on a process of this user, looked at just now.
-        unsafe { libc::kill(*pid, libc::SIGKILL) };
-    }
-    for _ in 0..200 {
-        if find(&d.paths.runtime, &keep).is_empty() {
-            break;
+    let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    all.filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .filter(|pid| runs(*pid))
+        .collect()
+}
+
+/// Ends all helper VMs. Only while nothing is being built: before pocketd begins its work, and
+/// after all of it.
+pub fn end(paths: &Paths) {
+    for dir in marked(paths) {
+        for _ in 0..200 {
+            let left = vm_in(&dir);
+            if left.is_empty() {
+                break;
+            }
+            for pid in left {
+                // SAFETY: plain kill(2) on a process of this user, looked at just now.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    for (_, dir) in found {
+        tracing::info!("ended the helper VM in {}", dir.display());
         let _ = std::fs::remove_dir_all(dir);
     }
-    let known: BTreeSet<&str> = all.iter().map(|p| p.info.id.as_str()).collect();
-    let dirs = std::fs::read_dir(d.paths.pocket_dir(""))
+    let dirs = std::fs::read_dir(paths.pocket_dir(""))
         .into_iter()
         .flatten();
     for dir in dirs.flatten() {
-        let name = dir.file_name();
-        let name = name.to_string_lossy();
-        if is_builder(&name) && !known.contains(&*name) {
+        if is_builder(&dir.file_name().to_string_lossy()) {
             let _ = std::fs::remove_dir_all(dir.path());
         }
     }
 }
 
 /// Ids of builders, see `presets::build`; those of VMs have 16 digits.
-fn is_builder(id: &str) -> bool {
+pub fn is_builder(id: &str) -> bool {
     id.len() == 15 && id.starts_with('b') && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -79,33 +86,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_vms_of_this_pocketd_that_nobody_knows_are_found() {
-        let vm = |sock: &str| {
+    fn only_marked_vms_of_the_same_data_folder_are_ended() {
+        let root = std::env::temp_dir().join(format!("pocket-strays-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = |data: &str| Paths {
+            runtime: root.join("run"),
+            data: root.join(data),
+            ..Paths::from_env()
+        };
+        let (ours, theirs) = (paths("ours"), paths("theirs"));
+        let dir = |d: &str| ours.runtime.join(d);
+        mark(&ours, &dir("p/b00000000001")).unwrap();
+        mark(&ours, &dir("t/00000002")).unwrap();
+        mark(&theirs, &dir("p/b00000000003")).unwrap();
+        std::fs::create_dir_all(dir("p/000000000004")).unwrap();
+        for id in ["bf360f670e9261e", "bf360f670e9261e0"] {
+            std::fs::create_dir_all(ours.pocket_dir(id)).unwrap();
+        }
+        let vm = |d: &str| {
             std::process::Command::new("sh")
-                .args(["-c", "read -r x; :", "vm", "--api-socket", sock])
+                .args(["-c", "read -r x; :", "vm", "--api-socket"])
+                .arg(dir(d).join("api.sock"))
                 .stdin(std::process::Stdio::piped())
                 .spawn()
                 .unwrap()
         };
-        let ours = Path::new("/run/made-up/pocket");
         let mut all = [
-            vm("/run/made-up/pocket/p/b00000000001/api.sock"),
-            vm("/run/made-up/pocket/t/00000002/api.sock"),
-            vm("/run/made-up/pocket/p/000000000003/api.sock"),
-            vm("/run/made-up/pocket2/p/000000000004/api.sock"),
-            vm("/run/made-up/pocket/p/../../x/api.sock"),
-        ];
-        std::thread::sleep(Duration::from_millis(100));
-        let keep = BTreeSet::from([ours.join("p/000000000003")]);
-        let mut found: Vec<i32> = find(ours, &keep).into_iter().map(|f| f.0).collect();
-        found.sort_unstable();
-        let mut want = vec![all[0].id() as i32, all[1].id() as i32];
-        want.sort_unstable();
+            "p/b00000000001",
+            "t/00000002",
+            "p/b00000000003",
+            "p/000000000004",
+        ]
+        .map(vm);
+        std::thread::scope(|s| {
+            // Ended processes stay in /proc until somebody waits for them.
+            let [a, b, _, _] = &mut all;
+            s.spawn(|| a.wait());
+            s.spawn(|| b.wait());
+            std::thread::sleep(Duration::from_millis(100));
+            end(&ours);
+        });
+        let lives: Vec<bool> = all
+            .iter_mut()
+            .map(|c| c.try_wait().unwrap().is_none())
+            .collect();
         for c in &mut all {
             let _ = c.kill();
             let _ = c.wait();
         }
-        assert_eq!(found, want);
-        assert!(is_builder("bf360f670e9261e") && !is_builder("bf360f670e9261e0"));
+        assert_eq!(lives, [false, false, true, true]);
+        assert!(!dir("p/b00000000001").exists() && dir("p/000000000004").exists());
+        assert!(!ours.pocket_dir("bf360f670e9261e").exists());
+        assert!(ours.pocket_dir("bf360f670e9261e0").exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

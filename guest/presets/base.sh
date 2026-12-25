@@ -25,7 +25,7 @@ ln -sf /usr/bin/python3 /usr/local/bin/python
 
 case "$(uname -m)" in x86_64) NODE_ARCH=x64 ;; aarch64) NODE_ARCH=arm64 ;; esac
 NODE_DIST=https://nodejs.org/dist/latest-v26.x
-curl -fsSL --retry 5 "$NODE_DIST/SHASUMS256.txt" > /tmp/node.sums
+curl -fsSL --retry 5 -o /tmp/node.sums "$NODE_DIST/SHASUMS256.txt"
 NODE_TAR=$(awk "/linux-$NODE_ARCH.tar.xz\$/ {print \$2}" /tmp/node.sums)
 curl -fsSL --retry 5 -o "/tmp/$NODE_TAR" "$NODE_DIST/$NODE_TAR"
 (cd /tmp && grep " $NODE_TAR\$" node.sums | sha256sum -c -)

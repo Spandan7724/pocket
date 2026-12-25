@@ -197,7 +197,7 @@ pub fn leave(c: &mut Client, name: &str, end: &Left) -> Result<()> {
         }
         is
     };
-    if end.code > 128 && stopped() {
+    if end.code == 128 + libc::SIGHUP as u8 && stopped() {
         return Ok(());
     }
     if let Err(e) = questions(c, &p) {

@@ -188,9 +188,11 @@ fn main() -> ExitCode {
         .enable_all()
         .build()
         .expect("tokio runtime");
-    let code = rt.block_on(run(paths, &lock));
+    strays::end(&paths);
+    let code = rt.block_on(run(paths.clone(), &lock));
     // What writes files of the user has ended (`finish.rs`); a download would not for long.
     rt.shutdown_timeout(std::time::Duration::from_secs(4));
+    strays::end(&paths);
     code
 }
 
@@ -236,7 +238,6 @@ async fn run(paths: paths::Paths, lock: &std::fs::File) -> ExitCode {
         d.backend.name(),
         d.backend.version()
     );
-    strays::end(&d).await;
     templates::drop_unfinished(&d);
     d.readopt().await;
     images::spawn_auto(&d);
@@ -266,7 +267,6 @@ async fn run(paths: paths::Paths, lock: &std::fs::File) -> ExitCode {
         tracing::info!("pocketd stopping; VMs keep running");
         pool::drain(&d).await;
     }
-    strays::end(&d).await;
     d.detach_all();
     let _ = std::fs::remove_file(&sock);
     let _ = std::fs::remove_file(&api_sock);

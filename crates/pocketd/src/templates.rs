@@ -347,7 +347,7 @@ async fn build(
         )
         .map_err(|e| err(ErrorCode::HostSetup, e.to_string()))?;
         let _ = std::fs::remove_dir_all(&rt);
-        std::fs::create_dir_all(&rt).map_err(|e| {
+        crate::strays::mark(&d.paths, &rt).map_err(|e| {
             err(
                 ErrorCode::HostSetup,
                 format!("create {}: {e}", rt.display()),

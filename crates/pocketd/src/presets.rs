@@ -606,9 +606,10 @@ fn megabytes(n: u64) -> String {
 }
 
 /// For every curl of an install step, also in installers from elsewhere: a connection that died
-/// gives no error, and curl would wait for it for ever.
+/// gives no error, and curl would wait for it for ever. Trying again is up to each step: curl
+/// would write what it already had into a pipe twice.
 const CURL: &str = r#"CURL_HOME=$(mktemp -d) && export CURL_HOME &&
-printf '%s\n' connect-timeout=20 speed-limit=1000 speed-time=30 retry=5 > "$CURL_HOME/.curlrc"
+printf '%s\n' connect-timeout=20 speed-limit=1000 speed-time=30 > "$CURL_HOME/.curlrc"
 "#;
 
 async fn build(
@@ -784,7 +785,7 @@ mod hold_tests {
             for n in 0..9 {
                 let mut c = server.accept().unwrap().0;
                 let _ = c.read(&mut [0; 1024]);
-                let body: &[u8] = if n == 0 { b"" } else { b"whole" };
+                let body: &[u8] = if n < 2 { b"wh" } else { b"whole" };
                 let head = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";
                 let _ = c.write_all(&[head, body].concat());
                 open.push(c);
@@ -794,10 +795,13 @@ mod hold_tests {
         assert_ne!(curl, CURL);
         let o = std::process::Command::new("timeout")
             .args(["20", "bash", "-c"])
-            .arg(format!("{curl}curl -fsSL {url}; rm -r \"$CURL_HOME\""))
+            .arg(format!(
+                "{curl}curl -fsSL {url}; echo \" $?\"; f=$CURL_HOME/f; \
+                 curl -fsSL --retry 5 -o $f {url}; cat $f; rm -r \"$CURL_HOME\""
+            ))
             .output()
             .unwrap();
-        assert_eq!(String::from_utf8_lossy(&o.stdout), "whole", "{o:?}");
+        assert_eq!(String::from_utf8_lossy(&o.stdout), "wh 28\nwhole", "{o:?}");
     }
 
     #[tokio::test]

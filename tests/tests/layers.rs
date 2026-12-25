@@ -394,6 +394,15 @@ fn a_builder_ends_with_its_pocketd_and_other_vms_go_on() {
         let left = std::fs::read_dir(env.root.join("data/pocket/pockets")).unwrap();
         assert_eq!(left.count(), 1, "killed: {killed}");
     }
+
+    // A pocketd for another data folder shares the runtime folder, and knows none of them.
+    env.ok(&["daemon", "stop"]);
+    let mut other = env.cmd("pocket");
+    let other = other.env("XDG_DATA_HOME", env.root.join("other"));
+    assert!(other.args(["ls"]).status().unwrap().success());
+    env.ok(&["daemon", "stop"]);
+    assert_eq!(vms(), 1, "ended by a pocketd that does not know it");
+    assert_eq!(inside(&env, "stays", "cat /tmp/here"), "here");
     let _ = std::fs::remove_dir_all(&cache);
 }
 

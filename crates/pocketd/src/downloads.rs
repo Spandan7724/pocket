@@ -172,6 +172,8 @@ pub async fn get(
     };
     let host = at.url.split("://").nth(1).unwrap_or(&at.url);
     let host = host.split('/').next().unwrap_or(host);
+    // A mirror's password can be in front of it.
+    let host = host.rsplit('@').next().unwrap_or(host);
     progress(&format!("downloading the base system from {host}"));
     let (m, sig) = tokio::join!(small("manifest.json"), small("manifest.json.sig"));
     let gone = |e: tokio::task::JoinError| err(ErrorCode::Internal, e.to_string());

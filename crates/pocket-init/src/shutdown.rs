@@ -48,8 +48,12 @@ fn stat(pid: i32) -> Option<Vec<String>> {
 }
 
 fn runs_one_of(pid: i32, programs: &[&str]) -> bool {
-    fs::read_link(format!("/proc/{pid}/exe"))
-        .is_ok_and(|p| programs.iter().any(|s| p.file_name() == Some(s.as_ref())))
+    let Ok(exe) = fs::read_link(format!("/proc/{pid}/exe")) else {
+        return false;
+    };
+    let name = exe.file_name().unwrap_or_default().to_string_lossy();
+    // So the kernel names one that an update replaced meanwhile.
+    programs.contains(&name.strip_suffix(" (deleted)").unwrap_or(&name))
 }
 
 /// Whether it is a shell that its terminal belongs to now.

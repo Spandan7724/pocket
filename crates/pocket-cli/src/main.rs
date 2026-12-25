@@ -878,7 +878,7 @@ fn run(cli: Cli) -> Result<u8> {
                     .hint("`pocket run CMD` runs one command; `pocket help` shows the others"),
             );
         }
-        let mut c = Client::connect()?;
+        let mut c = Client::connect_aloud()?;
         match setup::first_time(&mut c)? {
             setup::First::Cancelled => return Ok(0),
             // Whoever started here to look at the questions is done.
@@ -957,7 +957,7 @@ fn run(cli: Cli) -> Result<u8> {
         }
         Cmd::Daemon { cmd } => match cmd {
             DaemonCmd::Start => {
-                let c = Client::connect()?;
+                let c = Client::connect_aloud()?;
                 println!("pocketd {} running", c.daemon_version);
                 Ok(0)
             }
@@ -974,7 +974,7 @@ fn run(cli: Cli) -> Result<u8> {
             }
             DaemonCmd::Restart => {
                 if stop_daemon()? {
-                    let c = Client::connect()?;
+                    let c = Client::connect_aloud()?;
                     println!("pocketd {} running", c.daemon_version);
                 } else {
                     println!("pocketd is not running; the next command starts it");

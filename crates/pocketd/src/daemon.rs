@@ -1193,6 +1193,10 @@ impl Daemon {
         let rt = spec.runtime_dir.clone();
         if !matches!(launch, Launch::Pool(_)) {
             let _ = std::fs::remove_dir_all(&rt);
+            if crate::strays::is_builder(&rec.info.id) {
+                crate::strays::mark(&self.paths, &rt)
+                    .map_err(|e| err(ErrorCode::HostSetup, format!("{}: {e}", rt.display())))?;
+            }
             std::fs::create_dir_all(&rt).map_err(|e| {
                 err(
                     ErrorCode::HostSetup,

@@ -30,7 +30,9 @@ const AGENTS: &[Agent] = &[
     Agent {
         name: "claude",
         label: "Claude Code",
-        install: "curl -fsSL https://claude.ai/install.sh | bash -s -- \"$VERSION\"\nclaude --version",
+        install: "f=$(mktemp)\ncurl -fsSL --retry 5 -o \"$f\" https://claude.ai/install.sh\n\
+                  for try in 1 2 3; do bash \"$f\" \"$VERSION\" && break; done\n\
+                  rm \"$f\"\nclaude --version",
     },
     Agent {
         name: "codex",

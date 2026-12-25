@@ -116,7 +116,7 @@ impl Client {
 
     /// For commands that talk to a person, unlike the dashboard, which draws on the screen.
     pub fn connect_aloud() -> Result<Client> {
-        let mut c = Client::connect()?;
+        let mut c = Client::starting(true)?;
         c.notes = true;
         if c.daemon_version != env!("CARGO_PKG_VERSION") {
             eprintln!(
@@ -130,6 +130,12 @@ impl Client {
 
     /// Connects, starting pocketd if nothing listens yet.
     pub fn connect() -> Result<Client> {
+        Client::starting(false)
+    }
+
+    /// `aloud`: a person waits, and is told why it can take long. The dashboard draws on the
+    /// screen, and is better off with an error soon.
+    fn starting(aloud: bool) -> Result<Client> {
         let sock = socket_path();
         if let Ok(s) = UnixStream::connect(&sock) {
             check_peer(&s, uid())?;
@@ -177,7 +183,7 @@ impl Client {
                     );
                 }
             }
-            if child.is_none() && Client::ending() && Instant::now() < give_up {
+            if aloud && child.is_none() && Client::ending() && Instant::now() < give_up {
                 if !told {
                     eprintln!("waiting for the last pocketd: it finishes writing files");
                     told = true;
@@ -186,6 +192,10 @@ impl Client {
                 deadline = Instant::now() + Duration::from_secs(10);
             }
             if Instant::now() > deadline {
+                if Client::ending() {
+                    return Err(CliError::daemon("the last pocketd still writes files")
+                        .hint("it ends by itself; try again then"));
+                }
                 return Err(CliError::daemon("pocketd did not start within 10 s")
                     .hint("check $XDG_STATE_HOME/pocket/pocketd.log"));
             }

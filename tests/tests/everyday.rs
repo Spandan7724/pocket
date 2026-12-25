@@ -418,6 +418,13 @@ fn what_is_brought_in_is_named_and_sleep_is_no_error() {
     let mut p = terminal(&env, &dir, &[]);
     line(&mut p, "cat a.txt; echo did $((4 + 5))", "did 9");
     assert!(p.text_since(0).contains("outside, then m"));
+    // An `exit` after Ctrl-C has 130. It is no hangup, and nothing waits.
+    let at = std::time::Instant::now();
+    p.write(b"exit 130\r");
+    p.wait_exit(T);
+    assert!(at.elapsed().as_millis() < 2500, "{:?}", at.elapsed());
+    let mut p = terminal(&env, &dir, &[]);
+    at_prompt(&mut p);
 
     for _ in 0..5 {
         env.ok(&["stop", "app"]);

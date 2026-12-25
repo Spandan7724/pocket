@@ -353,7 +353,7 @@ fn a_saved_template_without_a_project_starts_in_its_files() {
 
     // For a project with git, the template has no repository to update, or one of its own.
     let repo = project(&env, "repo", true);
-    let log = "git log --format=%s -1; git status --porcelain | wc -l; git remote";
+    let log = "git log --format=%s -1; git status --porcelain | wc -l; GIT_CONFIG_GLOBAL=/dev/null git remote";
     new(&env, &id("savedir3"), &repo, &["--template", "tpl"]);
     let first = sh(&env, &id("savedir3"), log);
     sh(
@@ -373,6 +373,8 @@ fn a_saved_template_without_a_project_starts_in_its_files() {
         "git remote add origin https://github.com/me/public-demo; \
          git remote add fork https://github.com/me/public-fork; git config remote.pushDefault fork",
     );
+    // Names a remote that the new repository does not have.
+    sh(&env, &vm, "git config --global remote.origin.prune true");
     env.ok(&["save", &vm, "--as", "demo"]);
     new(&env, &id("savedir5"), &repo, &["--template", "demo"]);
     assert_eq!(sh(&env, &id("savedir5"), log), first);
@@ -383,7 +385,7 @@ fn a_saved_template_without_a_project_starts_in_its_files() {
     new(&env, &id("savedir6"), &repo, &["--template", "demo"]);
     let url = sh(&env, &id("savedir6"), "git remote get-url origin");
     assert_eq!(url, "https://github.com/me/secret.git\n");
-    let left = "git remote; git config remote.pushDefault || echo none";
+    let left = "GIT_CONFIG_GLOBAL=/dev/null git remote; git config remote.pushDefault || echo none";
     let left = sh(&env, &id("savedir6"), left);
     assert_eq!(left, "host\norigin\nnone\n");
 }
