@@ -61,7 +61,7 @@ fn dashboard_previews_attaches_and_acts_without_disturbing_sessions() {
     c.arg("ui").current_dir(&env.root);
     let mut dash = Pty::spawn(c, 36, 120);
     let screen = dash.wait_screen(
-        |s| s.contains("POCKETS") && s.contains(&live) && s.contains("MARK-42"),
+        |s| s.contains("╭ VMS") && s.contains(&live) && s.contains("MARK-42"),
         T,
     );
     eprintln!("dashboard:\n{screen}");
@@ -99,7 +99,7 @@ fn dashboard_previews_attaches_and_acts_without_disturbing_sessions() {
     // ⏎ on the selected pocket: the dashboard leaves the screen and the attach owns it.
     let m = dash.mark();
     dash.write(b"\r");
-    let s = dash.wait_screen(|s| s.contains("MARK-42") && !s.contains("POCKETS"), T);
+    let s = dash.wait_screen(|s| s.contains("MARK-42") && !s.contains("VMS"), T);
     eprintln!("attached from the dashboard:\n{s}");
     dash.write(b"echo FROM-DASH-$((1+1))\r");
     dash.wait_for("FROM-DASH-2", m, T);
@@ -107,7 +107,7 @@ fn dashboard_previews_attaches_and_acts_without_disturbing_sessions() {
     // Ctrl-] d returns to the dashboard.
     dash.write(b"\x1d");
     dash.write(b"d");
-    dash.wait_screen(|s| s.contains("POCKETS") && s.contains(&paused), T);
+    dash.wait_screen(|s| s.contains("╭ VMS") && s.contains(&paused), T);
 
     // p pauses the selected (running) pocket, p again resumes it.
     dash.write(b"p");
