@@ -498,7 +498,8 @@ fn attach_notices_approval_overlay_clipboard_and_image_paste() {
         "--",
         "sh",
         "-c",
-        "nc -lk -p 8780 >/dev/null 2>&1 </dev/null & sleep 0.2; netstat -ltn | grep -q 8780",
+        "nc -lk -p 8780 >/dev/null 2>&1 </dev/null & for i in $(seq 50); do \
+         netstat -ltn | grep -q 8780 && exit 0; sleep 0.1; done; exit 1",
     ]);
     assert!(o.status.success(), "nc listener");
     let rows = p.wait_rows(
