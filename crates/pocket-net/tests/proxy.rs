@@ -83,7 +83,7 @@ async fn harness(policy: Policy) -> Harness {
                     if n == 0 {
                         break;
                     }
-                    upload |= buf.starts_with(b"POST ");
+                    upload |= buf.starts_with(b"POST ") || buf.starts_with(b"PUT ");
                     if upload {
                         continue;
                     }
@@ -548,6 +548,28 @@ async fn a_slow_upload_is_logged_while_it_lasts() {
     drop(client);
     task.await.unwrap();
     assert_eq!(h.log.lock().unwrap().len(), 2);
+}
+
+/// The request is out; that the server thinks for long must not keep it from the log.
+#[tokio::test]
+async fn a_request_is_logged_while_the_server_is_silent() {
+    let h = harness(Policy::profile("open").unwrap()).await;
+    let (mut client, server) = duplex(1 << 16);
+    let task = tokio::spawn(serve(server, h.ctx.clone()));
+    let ask = b"PUT http://allowed.test/up HTTP/1.1\r\nX-Silent: 1\r\nContent-Length: 0\r\n\r\n";
+    client.write_all(ask).await.unwrap();
+    while sent(&h) == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    tokio::time::pause();
+    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+    {
+        let log = h.log.lock().unwrap();
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert!(log[0].reason.contains("still open"), "{}", log[0].reason);
+    }
+    drop(client);
+    task.await.unwrap();
 }
 
 /// `pocket deny` with an address range holds for every way to write an address in it.

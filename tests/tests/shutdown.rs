@@ -142,22 +142,36 @@ fn a_shell_that_misses_the_first_hangup_still_saves() {
     let Some(a) = kvm_or_skip() else { return };
     let env = Env::new("hangup", a.system.parent().unwrap());
     env.ok(&["new", "h", "--no-repo", "--detach"]);
+    // Waits at its terminal, as at a prompt.
     let shell = "trap '' TERM; n=0; trap 'n=$((n+1)); [ $n -lt 2 ] || { echo $n > ~/saved; exit; }' HUP; \
-                 echo up > ~/up; while :; do sleep 0.01; done";
-    env.ok(&[
-        "exec",
-        "h",
-        "--",
-        "bash",
-        "-c",
-        &format!("({shell}) >/dev/null 2>&1 &"),
-    ]);
+                 echo up > ~/up; while :; do read -t 0.01; done";
+    env.ok(&["run-in", "h", "--", "bash", "-c", shell]);
     let ready = "until [ -e ~/up ]; do sleep 0.05; done";
     env.ok(&["exec", "h", "--", "bash", "-c", ready]);
     env.ok(&["stop", "h"]);
     env.ok(&["start", "h"]);
     let read = "cat ~/saved";
     assert_eq!(env.ok(&["exec", "h", "--", "sh", "-c", read]), "2\n");
+}
+
+/// What a program starts to save its work does not get the second hangup.
+#[test]
+fn a_program_that_saves_after_the_hangup_gets_to_its_end() {
+    let Some(a) = kvm_or_skip() else { return };
+    let env = Env::new("saves", a.system.parent().unwrap());
+    env.ok(&["new", "h", "--no-repo", "--detach"]);
+    let shell = "trap '' TERM; trap 'sleep 2 && echo all > ~/saved; exit' HUP; \
+                 echo up > ~/up; while :; do sleep 0.01; done";
+    let start = format!("({shell}) >/dev/null 2>&1 &");
+    env.ok(&["exec", "h", "--", "bash", "-c", &start]);
+    let ready = "until [ -e ~/up ]; do sleep 0.05; done";
+    env.ok(&["exec", "h", "--", "bash", "-c", ready]);
+    env.ok(&["stop", "h"]);
+    env.ok(&["start", "h"]);
+    assert_eq!(
+        env.ok(&["exec", "h", "--", "sh", "-c", "cat ~/saved"]),
+        "all\n"
+    );
 }
 
 /// At a logout, and when the computer goes down, systemd ends all that is the user's: pocketd

@@ -4,6 +4,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::time::Duration;
 
@@ -14,6 +15,8 @@ use crate::oci::{ImageError, hex, http, io_err};
 /// In a row, without a single new byte in between.
 const TRIES: u32 = 5;
 const STALLED: Duration = Duration::from_secs(60);
+/// For all of a small file.
+const SMALL: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
@@ -30,7 +33,8 @@ pub fn small(url: &str, most: u64) -> Result<Option<Vec<u8>>, ImageError> {
     let mut tries = 0;
     loop {
         tries += 1;
-        let e = match agent().get(url).call() {
+        let get = agent().get(url).config().timeout_recv_body(Some(SMALL));
+        let e = match get.build().call() {
             Ok(mut r) => match r.status().as_u16() {
                 200 => {
                     let body = r.body_mut().with_config().limit(most + 1).read_to_vec();
@@ -209,7 +213,11 @@ fn check(url: &str, to: &Path, want: &Expected) -> Result<(), ImageError> {
 /// Unpacks a zstd file of `size` bytes when unpacked. `to` appears only when it is whole.
 pub fn unpack(from: &Path, to: &Path, size: u64) -> Result<(), ImageError> {
     let shown = |p: &Path| p.display().to_string();
-    let tmp = to.with_extension("unpacking");
+    // Others may be unpacking the same file for another data folder.
+    static N: AtomicU32 = AtomicU32::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let tmp = to.with_extension(format!("{}-{n}.unpacking", std::process::id()));
+    drop_leftovers(to);
     let done = (|| {
         let f = BufReader::with_capacity(1 << 20, File::open(from).map_err(io_err(shown(from)))?);
         let r = ruzstd::decoding::StreamingDecoder::new(f)
@@ -229,6 +237,24 @@ pub fn unpack(from: &Path, to: &Path, size: u64) -> Result<(), ImageError> {
     done
 }
 
+/// Of processes that were killed while unpacking `to`.
+fn drop_leftovers(to: &Path) {
+    let (Some(dir), Some(name)) = (to.parent(), to.file_stem().and_then(|n| n.to_str())) else {
+        return;
+    };
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let file = e.file_name();
+        let pid = file
+            .to_str()
+            .and_then(|f| f.strip_prefix(name)?.strip_prefix('.'))
+            .and_then(|f| f.strip_suffix(".unpacking")?.split_once('-'))
+            .and_then(|(pid, _)| pid.parse::<u32>().ok());
+        if pid.is_some_and(|p| !Path::new(&format!("/proc/{p}")).exists()) {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, Write};
@@ -236,6 +262,55 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+
+    #[test]
+    fn a_server_that_says_nothing_after_its_greeting_is_given_up() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/m", l.local_addr().unwrap());
+        let held = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n");
+            std::thread::sleep(Duration::from_secs(8));
+        });
+        let began = std::time::Instant::now();
+        assert!(small(&url, 100).is_err());
+        assert!(began.elapsed() < Duration::from_secs(5));
+        drop(held);
+    }
+
+    #[test]
+    fn two_unpack_the_same_file_at_once() {
+        let dir = std::env::temp_dir().join(format!("pocket-unpack-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("f.zst"), dir.join("base-1.erofs"));
+        // A raw block of 100 KB: magic number, frame header, block header, contents.
+        let body: Vec<u8> = (0..100_000u32).map(|n| (n / 251) as u8).collect();
+        let mut packed = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x58];
+        packed.extend_from_slice(&((body.len() as u32) << 3 | 1).to_le_bytes()[..3]);
+        packed.extend_from_slice(&body);
+        fs::write(&from, &packed).unwrap();
+        // Of a process that was killed; and what somebody else made.
+        fs::write(dir.join("base-1.4294967294-0.unpacking"), "old").unwrap();
+        fs::write(dir.join("base-10.4294967294-0.unpacking"), "other").unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..20 {
+                        unpack(&from, &to, body.len() as u64).unwrap();
+                        assert!(fs::read(&to).unwrap() == body);
+                    }
+                });
+            }
+        });
+        let mut left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        let want = ["base-1.erofs", "base-10.4294967294-0.unpacking", "f.zst"];
+        assert_eq!(left, want);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// Answers each request with the next of `answers`: status, whether it honours `Range`, and
     /// how many bytes until it hangs up. Returns the ranges asked for.

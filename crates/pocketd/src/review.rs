@@ -85,7 +85,8 @@ pub async fn fetch(d: &Arc<Daemon>, rec: &PocketRecord, uncommitted: bool) -> R<
             )));
         }
     }
-    let exe = std::env::current_exe().map_err(|e| ws_err(format!("pocketd path: {e}")))?;
+    // Still this program after an update replaced the file.
+    let exe = std::path::PathBuf::from(format!("/proc/{}/exe", std::process::id()));
     let uds = live.vm.vsock_uds.clone();
     let name = rec.info.name.clone();
     let inside = format!("{}/.git", live.dir);
@@ -182,7 +183,9 @@ pub async fn apply(
     let rec = d.find(pocket)?;
     let f = fetch(d, &rec, uncommitted).await?;
     let name = rec.info.name.clone();
+    let held = crate::finish::first();
     tokio::task::spawn_blocking(move || {
+        let _held = held;
         let g = |args: &[&str]| pocket_git::user_git(&f.repo, args);
         clean_or_err(&f.repo)?;
         if let Some(b) = &onto {

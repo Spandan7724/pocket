@@ -6,10 +6,10 @@ This product includes software developed by Spandan Chavan
 
 The release files contain, besides pocket itself:
 
-- Linux (share/pocket/kernel/vmlinux), GPL-2.0-only with the syscall note. The exact version, its
+- Linux (lib/pocket/kernel/vmlinux), GPL-2.0-only with the syscall note. The exact version, its
   source address and checksum are in xtask/src/kernel.rs, the configuration in guest/kernel/;
   `cargo xtask kernel` builds the same file from them.
-- Cloud Hypervisor (share/pocket/bin/cloud-hypervisor), Apache-2.0 and BSD-3-Clause, unchanged from
+- Cloud Hypervisor (lib/pocket/bin/cloud-hypervisor), Apache-2.0 and BSD-3-Clause, unchanged from
   https://github.com/cloud-hypervisor/cloud-hypervisor at the commit in xtask/src/assets.rs.
 
 The base system is Ubuntu, made of its unchanged packages by guest/presets/base.sh; their licenses

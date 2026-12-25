@@ -288,9 +288,13 @@ pub async fn copy_out(d: &Arc<Daemon>, pocket: &str, src: &str, dst: &Path) -> R
         return Err(e);
     }
     let (t2, i2, n2, b2) = (tmp.clone(), into.clone(), name.clone(), base.clone());
-    let report = tokio::task::spawn_blocking(move || unpack(&t2, &i2, &b2, &n2))
-        .await
-        .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+    let held = crate::finish::first();
+    let report = tokio::task::spawn_blocking(move || {
+        let _held = held;
+        unpack(&t2, &i2, &b2, &n2)
+    })
+    .await
+    .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
     let _ = fs::remove_file(&tmp);
     let r = report.map_err(io_err("unpack"))?;
     let mut msg = format!(

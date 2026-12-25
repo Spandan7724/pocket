@@ -52,6 +52,26 @@ const SERVE: &str = r#"[ "$1" = answer ] || while :; do nc -l -p 8080 -e sh "$0"
 read -r request
 printf 'HTTP/1.0 200 OK\r\n\r\nsum=%s\n' "$(psql -h db -U postgres -Atc 'select sum(n) from t' 2>&1)""#;
 
+/// As when the VM has too little memory for it.
+#[test]
+fn docker_commands_end_when_docker_is_killed_again_and_again() {
+    let Some(a) = kvm_or_skip() else { return };
+    let env = empty("dockkill", a.system.parent().unwrap()).with_templates(0);
+    let env = set_up(pocket_tests::downloads::cached(env));
+    env.ok(&["new", "dock", "--no-repo", "--detach"]);
+    let sh = |s: &str| sh(&env, "dock", s);
+    let starter = "/usr/local/lib/pocket/dockerd";
+    sh(&format!(
+        "sudo mv {starter} {starter}.real && printf '#!/bin/sh\\nkill -9 $$\\n' | sudo tee {starter} && \
+         sudo chmod 755 {starter}"
+    ));
+    let said = sh("timeout 60 docker ps 2>&1; echo $?");
+    assert!(said.trim().ends_with("\n1"), "{said}");
+    // It works again once it can run.
+    sh(&format!("sudo mv {starter}.real {starter}"));
+    sh("timeout 60 docker ps");
+}
+
 #[test]
 fn hello_world_and_a_compose_project_with_a_database() {
     let Some(a) = kvm_or_skip() else { return };

@@ -592,22 +592,33 @@ where
                 r: &mut *up,
                 buf: std::mem::take(up_buf),
             };
-            let resp = loop {
-                match tokio::time::timeout(IDLE * 5, read_resp_head(&mut usrc)).await {
-                    Ok(Ok(r)) if (100..200).contains(&r.status) && r.status != 101 => {
-                        if r.status == 100 && need > 0 {
-                            continue;
+            // Long at times: a model thinks before its first word.
+            let resp = watched(ctx, &o.entry, async {
+                loop {
+                    match tokio::time::timeout(IDLE * 5, read_resp_head(&mut usrc)).await {
+                        Ok(Ok(r)) if (100..200).contains(&r.status) && r.status != 101 => {
+                            if r.status == 100 && need > 0 {
+                                continue;
+                            }
+                            if guest.write_all(&r.raw).await.is_err() {
+                                break Err(true);
+                            }
                         }
-                        if guest.write_all(&r.raw).await.is_err() {
-                            return (Some(o), false);
-                        }
+                        Ok(Ok(r)) => break Ok(r),
+                        _ => break Err(false),
                     }
-                    Ok(Ok(r)) => break r,
-                    _ => {
+                }
+            })
+            .await;
+            let resp = match resp {
+                Ok(r) => r,
+                Err(guest_gone) => {
+                    if !guest_gone {
                         o.entry.reason = "upstream closed without a response".into();
-                        respond(guest, 502, "Bad Gateway", "pocket proxy: upstream closed\n").await;
-                        return (Some(o), false);
+                        let body = "pocket proxy: upstream closed\n";
+                        respond(guest, 502, "Bad Gateway", body).await;
                     }
+                    return (Some(o), false);
                 }
             };
             o.entry.status = Some(resp.status);

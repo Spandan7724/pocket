@@ -302,6 +302,21 @@ fn without_a_download_the_base_is_built_here() {
     begins("no ready-made base system for this version");
     s.server.most.store(0, Ordering::SeqCst);
     begins("cannot be downloaded");
+
+    // Switched off, it stays off when the file has a mistake elsewhere.
+    let asked = s.server.asked.lock().unwrap().len();
+    for (text, why) in [
+        (
+            "[vm]\ncpus = = 2\n[downloads]\nurl = \"off\"\n",
+            "cannot read the settings",
+        ),
+        ("[downloads]\nurl = false\n", "a text in quotes"),
+        ("downloads = \"off\"\n", "a table is expected"),
+    ] {
+        std::fs::write(s.env.config(), text).unwrap();
+        s.refused(why);
+    }
+    assert_eq!(s.server.asked.lock().unwrap().len(), asked);
     std::fs::write(s.env.config(), "[downloads]\nurl = \"off\"\n").unwrap();
     begins("");
 }

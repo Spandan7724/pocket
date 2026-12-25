@@ -1,7 +1,7 @@
 //! `pocket setup` and `pocket config`: the form in a terminal, or flags without one.
 
 use clap::Args;
-use pocket_proto::rpc::{PocketInfo, Request, Response, Settings, SetupInfo};
+use pocket_proto::rpc::{Check, PocketInfo, Request, Response, Settings, SetupInfo};
 use pocket_tui::setup::{Answers, Done, Form};
 use pocket_tui::theme::Theme;
 
@@ -321,16 +321,31 @@ fn save(c: &mut Client, info: &SetupInfo, a: Answers, build: bool, j: bool) -> R
     Ok(())
 }
 
+/// The checks of `pocket doctor` without which no VM can start. Without the others VMs run
+/// worse, such as without limits, or there may be enough for this one.
+const NEEDED: &[&str] = &[
+    "kvm",
+    "reflink", // fails only if the data folder cannot be written
+    "assets",
+    "mkfs.ext4",
+    "mkfs.erofs",
+    "git",
+];
+
 /// Better now than after a long download, or with the first VM.
 fn host_is_ready(c: &mut Client) -> Result<()> {
     let Response::Doctor(checks) = c.request(Request::Doctor)? else {
         return Ok(());
     };
-    let missing: Vec<String> = checks
+    let (never, worse): (Vec<_>, Vec<_>) = checks
         .into_iter()
         .filter(|c| !c.ok && !c.warn)
-        .map(|c| format!("- {}: {}", c.detail, c.fix.unwrap_or_default()))
-        .collect();
+        .partition(|c| NEEDED.contains(&c.name.as_str()));
+    let line = |c: &Check| format!("{}: {}", c.detail, c.fix.as_deref().unwrap_or_default());
+    for c in &worse {
+        eprintln!("warning: {}", line(c));
+    }
+    let missing: Vec<String> = never.iter().map(|c| format!("- {}", line(c))).collect();
     if missing.is_empty() {
         return Ok(());
     }

@@ -1,0 +1,112 @@
+# pocket
+
+Linux VMs on your own computer for AI agents, and for anything else you don't want to run directly
+on it. It feels like your own terminal, with your project, shell and tools, but what runs inside
+cannot reach the rest of your files, your logins or your home network.
+
+```console
+$ cd ~/code/web-app
+$ pocket                      # a shell in this folder's VM; it is made on first use
+$ claude                      # or mu, codex, opencode, pi, npm, docker …
+$ exit
+[a]pply to your folder, [v]iew, [k]eep in the VM (Enter), [d]iscard?
+```
+
+- **A real VM for each project.** Every VM has a kernel of its own, on KVM. Starting one from a
+  template takes milliseconds, and idle ones go to sleep and wake when you come back.
+- **Your folder stays as it is** until you say `apply`. If you both changed the same lines, pocket
+  asks. `pocket apply --undo` takes the last one back.
+- **Logins stay outside.** Agents use the logins you already have on your computer. The VM only sees
+  a stand-in; the real one is added outside, on requests to its own provider.
+- **The web is open, your network is not.** Your computer's own services, your home network and
+  cloud metadata addresses are blocked. Every connection is logged, and `--net strict` allows only
+  the agents' own sites.
+- **Works from Python, too.** See [`sdk/python`](sdk/python/README.md).
+
+## What you need
+
+- Linux on x86_64 with KVM (`/dev/kvm`, usable by you), and systemd
+- `git` 2.38 or newer, `erofs-utils` 1.7 or newer, `e2fsprogs`
+
+`pocket doctor` checks all of it and says how to fix what is missing.
+
+## Install
+
+There is no published release yet. From source, with Rust and the usual tools for building a Linux
+kernel:
+
+```sh
+cargo build --release
+cargo xtask assets            # kernel, VMM and guest programs, in target/pocket
+export POCKET_ASSETS_DIR=$PWD/target/pocket
+export PATH=$PWD/target/release:$PATH
+pocket doctor
+pocket setup
+```
+
+`cargo xtask release` makes the install script, the AUR package, the Python wheel and the signed
+base image in `target/dist`. It uploads nothing.
+
+## Everyday use
+
+| Command | |
+|---|---|
+| `pocket setup` | Choose agents, logins, shell, languages, Docker and size. Once; `pocket config` changes it later |
+| `pocket` | A shell in this folder's VM |
+| `pocket run -- npm test` | One command in a VM that is deleted afterwards, with its exit code |
+| `pocket new` | One more VM with its own copy of the folder, for work side by side |
+| `pocket ls` | Your VMs |
+| `pocket apply` | Bring a VM's changes into your folder; `--undo` takes them back |
+| `pocket rm` | Delete VMs |
+
+`pocket help --all` lists the rest: `diff`, `sync`, `cp`, `pr`, `exec`, `port`, `allow`, `code` (VS Code,
+Cursor, Zed), the dashboard `pocket ui` and more.
+
+**Your project** is at the same path inside, with its git history and your uncommitted edits. Files
+that look like secrets (`.env`, private keys, credential files) stay out, and pocket names them;
+`pocket config include .env` lets one in. Missing versions of Node, Python, Go and other languages
+that the project's files ask for are installed when you enter.
+
+**Leaving** never loses work. "Keep" is the default. Closing the terminal leaves programs running, and
+`pocket` brings you back to them. A folder's VM that was unused for 30 days is deleted, unless it holds
+changes you have not applied.
+
+**Ports** that programs open in the VM appear on `127.0.0.1` by themselves.
+
+**Docker** is a choice in `setup`. It runs inside the VM, and containers follow the VM's network rules.
+
+## What it protects from, and what it does not
+
+pocket assumes that anything in a VM may be hostile, with root rights there. It cannot read or change
+files outside of the VM, reach your computer's services or home network, or read your real logins.
+
+It does not protect from everything:
+
+- With the open web, a program can send its copy of your project anywhere. Use `--net strict` or
+  `--net offline` for private code with tools you don't trust.
+- A login that a VM may use can be used by everything in it, for as long as the VM may. It can't be
+  taken away, but it can be spent.
+- `apply` writes what the VM made. pocket marks files that can run by themselves, such as `.envrc` and
+  editor tasks, but reading the changes is up to you.
+- `--copy-login`, `--copy-secret`, `--share-dir` and `--net full` open a door on purpose, and say so.
+- A flaw in KVM or in the VMM could let a program out.
+
+## Update and remove
+
+After an update run `pocket daemon stop`; running VMs go on, and the next command starts the new
+version. `loginctl enable-linger` keeps VMs running after you log out; without it they are shut down
+cleanly.
+
+To remove pocket, delete your VMs with `pocket rm`, then the programs, `~/.local/share/pocket`,
+`~/.local/state/pocket` and `~/.config/pocket`.
+
+## Development
+
+```sh
+cargo build && cargo test
+POCKET_KVM_TESTS=require cargo xtask ci      # everything, with real VMs
+```
+
+## License
+
+Apache-2.0. The kernel, the VMM and other parts have their own licenses, listed in [`NOTICE`](NOTICE).

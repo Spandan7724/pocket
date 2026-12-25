@@ -11,6 +11,7 @@ mod downloads;
 mod enter;
 mod expiry;
 mod files;
+mod finish;
 mod fullnet;
 mod guard;
 mod guest;
@@ -181,7 +182,7 @@ fn main() -> ExitCode {
         .build()
         .expect("tokio runtime");
     let code = rt.block_on(run(paths));
-    // An apply that is writing files gets to its end; a download would not end for long.
+    // What writes files of the user has ended (`finish.rs`); a download would not for long.
     rt.shutdown_timeout(std::time::Duration::from_secs(4));
     code
 }
@@ -260,6 +261,7 @@ async fn run(paths: paths::Paths) -> ExitCode {
     d.detach_all();
     let _ = std::fs::remove_file(&sock);
     let _ = std::fs::remove_file(&api_sock);
+    finish::all_done().await;
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     ExitCode::SUCCESS
 }

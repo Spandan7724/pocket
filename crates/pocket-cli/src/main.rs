@@ -939,7 +939,8 @@ fn run(cli: Cli) -> Result<u8> {
                     return Ok(0);
                 }
                 if !Client::wait_daemon_gone(pid, std::time::Duration::from_secs(10)) {
-                    return Err(CliError::daemon("pocketd did not exit within 10 s"));
+                    return Err(CliError::daemon("pocketd has not ended after 10 s")
+                        .hint("it first finishes writing files, as for a large `pocket apply`, and then ends by itself; `pocket daemon status` shows whether it has"));
                 }
                 println!("pocketd stopped");
                 Ok(0)

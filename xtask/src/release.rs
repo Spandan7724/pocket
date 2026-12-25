@@ -209,7 +209,7 @@ pub fn release() -> Result {
 
     let name = format!("pocketvm-{ver}-x86_64-linux");
     let stage = dist.join("stage").join(&name);
-    let share = stage.join("share/pocket");
+    let lib = stage.join("lib/pocket");
     for (from, to, mode) in [
         (bins.join("pocket"), stage.join("bin/pocket"), 0o755),
         (bins.join("pocketd"), stage.join("bin/pocketd"), 0o755),
@@ -217,11 +217,11 @@ pub fn release() -> Result {
         (root().join("NOTICE"), stage.join("NOTICE"), 0o644),
         (
             out().join("kernel/vmlinux"),
-            share.join("kernel/vmlinux"),
+            lib.join("kernel/vmlinux"),
             0o644,
         ),
-        (assets::system_image(), share.join("system.erofs"), 0o644),
-        (vmm, share.join("bin/cloud-hypervisor"), 0o755),
+        (assets::system_image(), lib.join("system.erofs"), 0o644),
+        (vmm, lib.join("bin/cloud-hypervisor"), 0o755),
     ] {
         copy(&from, &to, mode)?;
     }

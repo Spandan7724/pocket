@@ -17,14 +17,10 @@ fn user_processes() -> Vec<i32> {
     dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok())
         .filter(|&pid| pid != 1)
         .filter(|pid| {
-            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            let Some(f) = stat(*pid) else {
                 return false;
             };
-            let Some(rest) = stat.rfind(')').map(|i| &stat[i + 2..]) else {
-                return false;
-            };
-            let f: Vec<&str> = rest.split_whitespace().collect();
-            let state = f.first().copied().unwrap_or("Z");
+            let state = f.first().map_or("Z", String::as_str);
             let flags: u64 = f.get(6).and_then(|v| v.parse().ok()).unwrap_or(PF_KTHREAD);
             state != "Z" && state != "X" && flags & PF_KTHREAD == 0
         })
@@ -43,8 +39,27 @@ fn ignores_sigterm(pid: i32) -> bool {
         .is_some_and(|m| m & (1 << (libc::SIGTERM - 1)) != 0)
 }
 
+/// The fields of `/proc/PID/stat` after the name: state, parent, group, session, terminal, …
+fn stat(pid: i32) -> Option<Vec<String>> {
+    let all = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = all.get(all.rfind(')')? + 2..)?;
+    Some(rest.split_whitespace().map(String::from).collect())
+}
+
+/// Whether it leads a session on a terminal and none of `all` was started by it.
+fn at_prompt(pid: i32, all: &[i32]) -> bool {
+    let me = pid.to_string();
+    let leads =
+        stat(pid).is_some_and(|f| f.get(3) == Some(&me) && f.get(4).is_some_and(|tty| tty != "0"));
+    leads
+        && !all
+            .iter()
+            .any(|&p| stat(p).is_some_and(|f| f.get(1) == Some(&me)))
+}
+
 fn wait_gone(deadline: Instant) -> bool {
-    let mut hung_up = None::<Instant>;
+    // When, and to whom the hangup may go once more.
+    let mut hung_up = None::<(Instant, Vec<i32>)>;
     loop {
         reaper::reap_all();
         let left = user_processes();
@@ -52,14 +67,23 @@ fn wait_gone(deadline: Instant) -> bool {
             return true;
         }
         // Not before the others are done: a shell passes the hangup on to its jobs, and one
-        // still saving its work after SIGTERM would die of it. More than once, as bash misses it
-        // now and then when it comes just before the prompt.
-        if hung_up.is_none_or(|t| t.elapsed() > Duration::from_millis(200))
-            && left.iter().all(|&p| ignores_sigterm(p))
-        {
-            hung_up = Some(Instant::now());
-            for p in left {
+        // still saving its work after SIGTERM would die of it.
+        if hung_up.is_none() && left.iter().all(|&p| ignores_sigterm(p)) {
+            for &p in &left {
                 let _ = sys::kill(p, libc::SIGHUP);
+            }
+            hung_up = Some((Instant::now(), left.clone()));
+        }
+        // bash misses it now and then, when it comes just before the prompt. Only a shell that
+        // sits there gets it again: to anyone else it would mean to stop saving, or to begin
+        // that anew.
+        if let Some((at, first)) = &mut hung_up
+            && at.elapsed() > Duration::from_millis(200)
+        {
+            for p in std::mem::take(first) {
+                if left.contains(&p) && at_prompt(p, &left) {
+                    let _ = sys::kill(p, libc::SIGHUP);
+                }
             }
         }
         if Instant::now() >= deadline {

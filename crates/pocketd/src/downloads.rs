@@ -2,6 +2,7 @@
 //! for only what is signed with the release key is used. Without an address, or if that has
 //! nothing for this version, the base is built here from Ubuntu's own packages.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use base64::Engine;
@@ -44,22 +45,6 @@ struct Address {
 /// `[downloads]` in config.toml: another `url`, with its own `key` if somebody else signed what
 /// is there, or `url = "off"`.
 fn address() -> R<Option<Address>> {
-    let doc = crate::config::read().ok().flatten();
-    let own = |k: &str| {
-        Some(
-            doc.as_ref()?
-                .get("downloads")?
-                .get(k)?
-                .as_str()?
-                .to_string(),
-        )
-    };
-    let Some(url) = own("url").or_else(|| URL.map(String::from)) else {
-        return Ok(None);
-    };
-    if url == "off" || url.is_empty() {
-        return Ok(None);
-    }
     let bad = |why: &str| {
         err(
             ErrorCode::BadRequest,
@@ -67,10 +52,39 @@ fn address() -> R<Option<Address>> {
         )
         .hint("`url = \"off\"` builds the base system here instead")
     };
+    // Who switched downloads off gets none because of a mistake elsewhere in the file.
+    let doc = crate::config::read().map_err(|e| {
+        err(
+            ErrorCode::BadRequest,
+            format!("cannot read the settings: {e}"),
+        )
+        .hint("correct the file and try again")
+    })?;
+    let own = |k: &str| match doc.as_ref().and_then(|d| d.get("downloads")?.get(k)) {
+        None => Ok(None),
+        Some(v) => match v.as_str() {
+            Some(s) => Ok(Some(s.to_string())),
+            None => Err(bad(&format!("{k}: a text in quotes is expected"))),
+        },
+    };
+    if doc
+        .as_ref()
+        .and_then(|d| d.get("downloads"))
+        .is_some_and(|t| !t.is_table_like())
+    {
+        return Err(bad("a table is expected"));
+    }
+    let (url, key) = (own("url")?, own("key")?);
+    let Some(url) = url.or_else(|| URL.map(String::from)) else {
+        return Ok(None);
+    };
+    if url == "off" || url.is_empty() {
+        return Ok(None);
+    }
     if !url.starts_with("https://") && !url.starts_with("http://") {
         return Err(bad(&format!("url: {url:?} is no http address")));
     }
-    let key = own("key").or_else(|| KEY.map(String::from));
+    let key = key.or_else(|| KEY.map(String::from));
     let key =
         key.ok_or_else(|| bad("this build of pocket has no release key, so `key` is needed"))?;
     let key = STANDARD.decode(key.trim()).ok().filter(|k| k.len() == 32);
@@ -78,6 +92,17 @@ fn address() -> R<Option<Address>> {
         url: url.trim_end_matches('/').into(),
         key: key.ok_or_else(|| bad("key: not a base64 Ed25519 key"))?,
     }))
+}
+
+/// What each file system has to hold: the download and what it unpacks to can go to different ones.
+fn room<'a>(part: &'a Path, size: u64, out: &'a Path, unpacked: u64) -> Vec<(&'a Path, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let dev = |p: &Path| std::fs::metadata(p).ok().map(|m| m.dev());
+    if dev(part) == dev(out) {
+        vec![(out, size + unpacked)]
+    } else {
+        vec![(part, size), (out, unpacked)]
+    }
 }
 
 fn signed(manifest: &[u8], signature: &[u8], key: &[u8]) -> bool {
@@ -122,7 +147,7 @@ pub async fn get(
     d: &Arc<Daemon>,
     name: &str,
     key: &str,
-    out: &std::path::Path,
+    out: &Path,
     progress: &(dyn Fn(&str) + Send + Sync),
 ) -> R<bool> {
     let Some(at) = address()? else {
@@ -161,17 +186,20 @@ pub async fn get(
     // By its content, so that what an earlier try left is only added to the same file.
     let part = folder.join(format!("{PART}{}", &m.sha256[..32]));
     let left = std::fs::metadata(&part).map_or(0, |m| m.len());
-    let need = (m.size.saturating_sub(left) + m.unpacked) >> 20;
-    if let Some(free) = crate::memory::free_disk_mib(&folder).filter(|f| *f < need + 512) {
-        return Err(err(
-            ErrorCode::HostSetup,
-            format!(
-                "not enough disk space for the base system: it takes {need} MB for a moment, and \
-                 {} has {free} MB left",
-                folder.display()
-            ),
-        )
-        .hint("free some space and try again"));
+    let to = out.parent().unwrap_or(out);
+    for (dir, need) in room(&folder, m.size.saturating_sub(left), to, m.unpacked) {
+        let need = need >> 20;
+        if let Some(free) = crate::memory::free_disk_mib(dir).filter(|f| *f < need + 512) {
+            return Err(err(
+                ErrorCode::HostSetup,
+                format!(
+                    "not enough disk space for the base system: it takes {need} MB for a moment, \
+                     and {} has {free} MB left",
+                    dir.display()
+                ),
+            )
+            .hint("free some space and try again"));
+        }
     }
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let (url, out) = (format!("{dir}/{}", m.file), out.to_path_buf());
@@ -222,6 +250,13 @@ mod tests {
     use ring::signature::{Ed25519KeyPair, KeyPair};
 
     use super::*;
+
+    #[test]
+    fn each_file_system_needs_room_for_its_part() {
+        let (a, b) = (Path::new("/"), Path::new("/proc"));
+        assert_eq!(room(a, 1, a, 2), [(a, 3)]);
+        assert_eq!(room(a, 1, b, 2), [(a, 1), (b, 2)]);
+    }
 
     #[test]
     fn only_a_signed_description_of_what_was_asked_counts() {

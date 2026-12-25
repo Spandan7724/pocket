@@ -53,6 +53,7 @@ pub fn start(user: Option<&str>) -> io::Result<()> {
 
 fn serve(listener: &UnixListener) {
     let mut failed = false;
+    let mut kills = 0;
     loop {
         // Also after it was killed, as when a copy of the VM starts without its processes.
         if failed || !wants_to_run() {
@@ -66,12 +67,16 @@ fn serve(listener: &UnixListener) {
             Ok(None) => return,
             Err(e) => log!("dockerd does not run: {e}"),
         }
-        failed = !killed && since.elapsed() < Duration::from_secs(20);
-        if killed {
-            std::thread::sleep(Duration::from_secs(1));
-        } else if failed {
+        let soon = since.elapsed() < Duration::from_secs(20);
+        kills = if killed && soon { kills + 1 } else { 0 };
+        // Once is an accident, or a copy of the VM; again and again is too little memory.
+        failed = soon && (!killed || kills == 3);
+        if failed {
+            kills = 0;
             // Whoever waits for an answer gets none; otherwise they would wait forever.
             hang_up(listener);
+        }
+        if failed || killed {
             std::thread::sleep(Duration::from_secs(1));
         }
     }

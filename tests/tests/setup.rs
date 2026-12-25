@@ -515,6 +515,18 @@ fn commits_in_a_project_have_the_name_from_setup() {
 }
 
 /// What is missing comes before a long download, all of it at once, and the answers stay.
+/// Little space is worth a word, but the VM may well fit.
+#[test]
+fn setup_goes_on_where_vms_can_run() {
+    let Some(a) = kvm_or_skip() else { return };
+    let env =
+        untouched("little", a.system.parent().unwrap()).set("POCKETD_TEST_FREE_DISK", "1900M");
+    let o = env.pocket(&["setup", "--yes", "--agents", "none"]);
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(o.status.success(), "{said}");
+    assert!(said.contains("warning: 1.9 GiB free"), "{said}");
+}
+
 #[test]
 fn setup_says_what_the_computer_lacks() {
     let Some(a) = kvm_or_skip() else { return };

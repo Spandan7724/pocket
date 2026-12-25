@@ -85,9 +85,13 @@ pub async fn renew(
     id: String,
     seen: String,
 ) -> Result<Account, Failed> {
-    tokio::spawn(async move { locked(logins, net, agent, &id, &seen).await })
-        .await
-        .map_err(now)?
+    let held = crate::finish::first();
+    tokio::spawn(async move {
+        let _held = held;
+        locked(logins, net, agent, &id, &seen).await
+    })
+    .await
+    .map_err(now)?
 }
 
 async fn blocking<T: Send + 'static>(

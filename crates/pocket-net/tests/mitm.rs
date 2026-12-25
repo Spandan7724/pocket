@@ -105,7 +105,11 @@ async fn fake_upstream(ca: &TestCa, names: &[&str]) -> (SocketAddr, Arc<Mutex<Ve
                             buf.extend_from_slice(&chunk[..n]);
                         }
                         buf.drain(..i + 4 + len);
+                        let thinks = head.contains("X-Silent");
                         seen.lock().unwrap().push(head);
+                        if thinks {
+                            continue;
+                        }
                         let _ = t
                             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nupstream")
                             .await;
@@ -300,6 +304,25 @@ async fn bound_domain_is_intercepted_and_injected() {
     assert!(first.injected && first.kind == "https" && first.status == Some(200));
     let blocked = log.iter().find(|e| e.verdict == Verdict::Denied).unwrap();
     assert_eq!(blocked.reason, "push to main");
+}
+
+/// A model can think for minutes before its first word.
+#[tokio::test]
+async fn a_request_is_logged_while_the_server_is_silent() {
+    let h = harness().await;
+    let (mut t, _) = tunnel(&h, "bound.test", &h.pocket_ca).await.unwrap();
+    t.write_all(b"GET /think HTTP/1.1\r\nHost: bound.test\r\nX-Silent: 1\r\n\r\n")
+        .await
+        .unwrap();
+    while h.seen.lock().unwrap().is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    tokio::time::pause();
+    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+    let log = h.log.lock().unwrap().clone();
+    let of = |e: &&NetEntry| e.path.as_deref() == Some("/think");
+    let e = log.iter().find(of).unwrap_or_else(|| panic!("{log:?}"));
+    assert!(e.reason.contains("still open"), "{}", e.reason);
 }
 
 #[tokio::test]

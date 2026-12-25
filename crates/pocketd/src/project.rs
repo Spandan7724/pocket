@@ -372,7 +372,8 @@ async fn fetch(p: Project, live: &Live) -> R<(Project, String, Vec<(String, Stri
         )));
     }
     let missing = missing(&o.stdout);
-    let exe = std::env::current_exe().map_err(ws)?;
+    // Still this program after an update replaced the file.
+    let exe = PathBuf::from(format!("/proc/{}/exe", std::process::id()));
     let uds = live.vm.vsock_uds.clone();
     let to = format!("refs/vm/{}/in", live.id);
     let job = tokio::task::spawn_blocking(move || {
@@ -885,7 +886,10 @@ pub async fn apply(
         .unwrap_or_else(|| format!("pocket/{}", rec.info.name));
     let head = format!("{}{branch}", pocket_git::pocket_ns(&rec.info.name));
     let (info, wanted) = (rec.info.clone(), wanted.to_string());
+    let finish = crate::finish::first();
+    let held = finish.clone();
     let done = tokio::task::spawn_blocking(move || {
+        let _held = held;
         let (p, id, name) = (project, &info.id, &info.name);
         let seen = p.store.get_ref(&format!("refs/vm/{id}/in")).map_err(ws)?;
         let tree = seen.ok_or_else(|| err(ErrorCode::InvalidState, "nothing was reviewed yet"))?;
@@ -928,6 +932,7 @@ pub async fn apply(
             )
             .hint("answer the questions, or pass --mine, --vm or --both for all of them"));
         }
+        crate::finish::test_pause();
         let mut picks = picks.into_iter();
         let mut pick = |_: &Conflict| match picks.next() {
             Some(Pick::Vm) => merge::Pick::Theirs,
@@ -1021,7 +1026,10 @@ fn commits_from(d: &Daemon, id: &str, base: Option<&str>) -> R<()> {
 pub async fn undo(d: &Arc<Daemon>, pocket: &str) -> R<String> {
     let rec = d.find(pocket)?;
     let l = locked(d, &rec).await?;
+    let finish = crate::finish::first();
+    let held = finish.clone();
     let (u, folder, saved) = tokio::task::spawn_blocking(move || {
+        let _held = held;
         let Locked {
             project: p,
             saved,

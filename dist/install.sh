@@ -3,9 +3,9 @@
 #   curl -fsSL @URL@/install.sh | sh
 # or from a file downloaded before:
 #   sh install.sh pocketvm-@VERSION@-x86_64-linux.tar.gz
-# Everything goes to PREFIX (~/.local): bin/pocket, bin/pocketd and share/pocket.
-# Delete those three to remove it, and ~/.local/share/pocket and ~/.config/pocket for the VMs
-# and settings.
+# Everything goes to PREFIX (~/.local): bin/pocket, bin/pocketd and lib/pocket.
+# Delete those three to remove it. Your VMs are in ~/.local/share/pocket and the settings in
+# ~/.config/pocket: they stay until you delete them, too.
 set -eu
 
 URL=@URL@
@@ -81,13 +81,17 @@ main() {
   tar -xzf "$file" -C "$tmp"
 
   # Moved into place, as the old version may be running.
-  (cd "$tmp/$name" && find bin share -type f) | while read -r f; do
+  (cd "$tmp/$name" && find bin lib -type f) | while read -r f; do
     mkdir -p "$(dirname "$prefix/$f")"
     install -m "$([ -x "$tmp/$name/$f" ] && echo 755 || echo 644)" "$tmp/$name/$f" "$prefix/$f.new"
     mv -f "$prefix/$f.new" "$prefix/$f"
   done
   [ -x "$prefix/bin/pocket" ] || fail "could not install to $prefix"
   say "pocket $VERSION is in $prefix/bin"
+  # A pocketd that runs is still the old one, and the kernel and system it starts VMs with are
+  # new now. VMs go on without it.
+  "$prefix/bin/pocket" daemon stop >/dev/null ||
+    say "the old version still runs; stop it: $prefix/bin/pocket daemon stop"
 
   todo=$(packages; kvm)
   case ":$PATH:" in

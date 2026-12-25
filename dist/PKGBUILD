@@ -20,7 +20,7 @@ sha256sums=('@SHA256_x86_64@')
 package() {
   cd "pocketvm-@VERSION@-x86_64-linux"
   install -Dm755 -t "$pkgdir/usr/bin" bin/pocket bin/pocketd
-  install -d "$pkgdir/usr/share"
-  cp -R share/pocket "$pkgdir/usr/share/pocket"
+  install -d "$pkgdir/usr/lib"
+  cp -R lib/pocket "$pkgdir/usr/lib/pocket"
   install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE NOTICE
 }

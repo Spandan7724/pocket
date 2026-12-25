@@ -365,6 +365,58 @@ fn a_saved_template_without_a_project_starts_in_its_files() {
     new(&env, &id("savedir4"), &repo, &["--template", "own"]);
     assert_eq!(sh(&env, &id("savedir4"), log), first);
     assert!(first.ends_with("\n0\nhost\n"), "{first}");
+
+    // Nor is anything pushed to where the template came from.
+    sh(
+        &env,
+        &vm,
+        "git remote add origin https://github.com/me/public-demo",
+    );
+    env.ok(&["save", &vm, "--as", "demo"]);
+    new(&env, &id("savedir5"), &repo, &["--template", "demo"]);
+    assert_eq!(sh(&env, &id("savedir5"), log), first);
+    git(
+        &repo,
+        &["remote", "add", "origin", "git@github.com:me/secret.git"],
+    );
+    new(&env, &id("savedir6"), &repo, &["--template", "demo"]);
+    let url = sh(&env, &id("savedir6"), "git remote get-url origin");
+    assert_eq!(url, "https://github.com/me/secret.git\n");
+}
+
+/// `pocket daemon stop` and a logout end pocketd, and an update replaces its file.
+#[test]
+fn an_apply_gets_to_its_end_and_an_update_does_not_break_it() {
+    let Some(a) = kvm_or_skip() else { return };
+    let env = Env::new("finish", a.system.parent().unwrap()).set("POCKETD_TEST_WRITING", "7");
+    let own = env.root.join("pocketd");
+    let built = env.cmd("pocketd").get_program().to_owned();
+    std::fs::copy(&built, &own).unwrap();
+    let env = env.set("POCKETD", own.to_str().unwrap());
+    let dir = project(&env, "app", true);
+    let vm = id("finish");
+    new(&env, &vm, &dir, &[]);
+    sh(&env, &vm, "echo new > new.txt; echo changed > a.txt");
+    let file = |n: &str| std::fs::read_to_string(dir.join(n)).unwrap_or_default();
+
+    std::fs::remove_file(&own).unwrap();
+    std::fs::copy(&built, &own).unwrap();
+    let mut apply = env
+        .cmd("pocket")
+        .args(["apply", &vm, "-y"])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert!(apply.try_wait().unwrap().is_none());
+    assert_eq!(file("new.txt"), "", "not written yet");
+    env.ok(&["daemon", "stop"]);
+    let _ = apply.wait();
+    assert_eq!((&*file("new.txt"), &*file("a.txt")), ("new\n", "changed\n"));
+    assert_eq!(
+        env.ok(&["diff", &vm]).trim(),
+        "no changes",
+        "it is remembered"
+    );
 }
 
 #[test]

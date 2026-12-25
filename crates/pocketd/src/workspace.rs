@@ -246,6 +246,9 @@ pub async fn clone_in(live: &Live, info: &RepoInfo) -> R<String> {
 pub async fn refresh(live: &Live, info: &RepoInfo) -> R<String> {
     let branch = format!("pocket/{}", live.name);
     let head = info.head.as_deref().unwrap_or("HEAD");
+    // Never the template's own: a push would take this project there.
+    let origin = info.origin.as_deref().and_then(pocket_git::https_url);
+    let origin = origin.unwrap_or_default();
     run(
         live,
         &[
@@ -253,6 +256,8 @@ pub async fn refresh(live: &Live, info: &RepoInfo) -> R<String> {
             "-c",
             "set -e; cd \"$3\"; \
              git remote get-url host >/dev/null 2>&1 || git remote add host pocket://host; \
+             git remote remove origin 2>/dev/null || true; \
+             [ -z \"$4\" ] || git remote add origin \"$4\"; \
              git fetch --quiet host; git -c filter.lfs.smudge= -c filter.lfs.process= -c filter.lfs.required=false checkout --quiet -f -B \"$1\" \"$2\"; \
              for b in $(git for-each-ref --format='%(refname:short)' refs/heads/pocket/); do \
                [ \"$b\" = \"$1\" ] || git branch --quiet -D \"$b\"; done",
@@ -260,6 +265,7 @@ pub async fn refresh(live: &Live, info: &RepoInfo) -> R<String> {
             &branch,
             head,
             &live.dir,
+            &origin,
         ],
         None,
         "update the template's repository",

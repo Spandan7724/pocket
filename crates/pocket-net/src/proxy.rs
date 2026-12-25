@@ -358,21 +358,57 @@ pub(crate) async fn connect_checked(
         o.entry.ip = Some(ip.to_string());
         return Err(format!("{host} resolves to {ip}: {why}"));
     }
-    let mut last = String::new();
-    for ip in addrs {
-        o.entry.ip = Some(ip.to_string());
-        match tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            ctx.connector.connect(SocketAddr::new(ip, port)),
-        )
-        .await
-        {
-            Ok(Ok(s)) => return Ok(s),
-            Ok(Err(e)) => last = e.to_string(),
-            Err(_) => last = "timed out".into(),
+    let (ip, r) = first_to_answer(&ctx.connector, &addrs, port).await;
+    o.entry.ip = Some(ip.to_string());
+    r.map_err(|e| format!("connect {host}:{port}: {e}"))
+}
+
+/// How many connections are tried at most, also to a single address.
+const CONNECT_TRIES: usize = 4;
+
+/// Connects to the addresses in turn: to the next one when one fails, and also when one does not
+/// answer for a moment, without giving up on it. With no other address left, a silent one is
+/// asked again. The error is that of the last to fail.
+async fn first_to_answer(
+    connector: &Arc<dyn Connector>,
+    addrs: &[IpAddr],
+    port: u16,
+) -> (IpAddr, Result<Box<dyn Upstream>, String>) {
+    let mut running = tokio::task::JoinSet::new();
+    let mut tried = 0;
+    let mut try_next = |running: &mut tokio::task::JoinSet<_>| {
+        let ip = addrs[tried % addrs.len()];
+        tried += 1;
+        let c = connector.clone();
+        running.spawn(async move {
+            let s = tokio::time::timeout(CONNECT_TIMEOUT, c.connect(SocketAddr::new(ip, port)));
+            let r = match s.await {
+                Ok(r) => r.map_err(|e| e.to_string()),
+                Err(_) => Err("timed out".into()),
+            };
+            (ip, r)
+        });
+        tried
+    };
+    let mut n = try_next(&mut running);
+    loop {
+        let r = tokio::select! {
+            r = running.join_next() => r,
+            _ = tokio::time::sleep(ASK_AGAIN), if n < CONNECT_TRIES.max(addrs.len()) => {
+                n = try_next(&mut running);
+                continue;
+            }
+        };
+        match r {
+            Some(Ok((ip, Err(e)))) if n >= addrs.len() && running.is_empty() => {
+                return (ip, Err(e));
+            }
+            Some(Ok((_, Err(_)))) if n < addrs.len() => n = try_next(&mut running),
+            Some(Ok((_, Err(_)))) => {}
+            Some(Ok(done)) => return done,
+            Some(Err(_)) | None => return (addrs[0], Err("the attempt ended".into())),
         }
     }
-    Err(format!("connect {host}:{port}: {last}"))
 }
 
 /// Serves one guest proxy connection to completion and logs it.
@@ -1293,17 +1329,21 @@ where
         r: &mut u.io,
         buf: std::mem::take(&mut u.buf),
     };
-    let resp = loop {
-        match tokio::time::timeout(IDLE, read_resp_head(&mut usrc)).await {
-            Ok(Ok(r)) if (100..200).contains(&r.status) && r.status != 101 => continue,
-            Ok(Ok(r)) => break r,
-            _ => {
-                o.entry.reason = "upstream closed without a response".into();
-                respond(guest, 502, "Bad Gateway", "pocket proxy: upstream closed\n").await;
-                *up = None;
-                return (Some(o), false);
+    let resp = watched(ctx, &o.entry, async {
+        loop {
+            match tokio::time::timeout(IDLE, read_resp_head(&mut usrc)).await {
+                Ok(Ok(r)) if (100..200).contains(&r.status) && r.status != 101 => continue,
+                Ok(Ok(r)) => break Some(r),
+                _ => break None,
             }
         }
+    })
+    .await;
+    let Some(resp) = resp else {
+        o.entry.reason = "upstream closed without a response".into();
+        respond(guest, 502, "Bad Gateway", "pocket proxy: upstream closed\n").await;
+        *up = None;
+        return (Some(o), false);
     };
     o.entry.status = Some(resp.status);
     if guest.write_all(&resp.raw).await.is_err() {
@@ -1430,6 +1470,69 @@ mod lookups {
         );
         let slow = &[(5000, true), (5000, true), (5000, true)];
         assert_eq!(run(slow).await, (Some(5000), 5000, 3));
+    }
+}
+
+#[cfg(test)]
+mod connecting {
+    use super::*;
+
+    /// By the last number of the address: how long until it answers, 0 for "refused at once".
+    struct Net(Mutex<Vec<u8>>, Mutex<Vec<u64>>);
+
+    impl Connector for Net {
+        fn connect(&self, addr: SocketAddr) -> ConnectFut<'_> {
+            let IpAddr::V4(ip) = addr.ip() else {
+                unreachable!()
+            };
+            self.0.lock().unwrap().push(ip.octets()[3]);
+            let wait = self.1.lock().unwrap().remove(0);
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                if wait == 0 {
+                    return Err(io::Error::other("refused"));
+                }
+                Ok(Box::new(tokio::io::duplex(1).0) as Box<dyn Upstream>)
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_address_does_not_hold_up_a_connection() {
+        let run = async |addrs: &[u8], waits: &[u64]| {
+            let net = Arc::new(Net(Default::default(), Mutex::new(waits.to_vec())));
+            let addrs: Vec<IpAddr> = addrs
+                .iter()
+                .map(|n| IpAddr::from([192, 0, 2, *n]))
+                .collect();
+            let began = tokio::time::Instant::now();
+            let c: Arc<dyn Connector> = net.clone();
+            let (ip, r) = first_to_answer(&c, &addrs, 80).await;
+            let IpAddr::V4(ip) = ip else { unreachable!() };
+            let tried = net.0.lock().unwrap().clone();
+            let took = began.elapsed().as_millis() as u64 / 10 * 10;
+            (ip.octets()[3], r.map(drop), took, tried)
+        };
+        assert_eq!(run(&[1, 2], &[50]).await, (1, Ok(()), 50, vec![1]));
+        let refused = Err("refused".to_string());
+        assert_eq!(run(&[1], &[0]).await, (1, refused.clone(), 0, vec![1]));
+        assert_eq!(run(&[1, 2], &[0, 0]).await, (2, refused, 0, vec![1, 2]));
+        assert_eq!(run(&[1, 2], &[0, 30]).await, (2, Ok(()), 30, vec![1, 2]));
+        // Silent: the next one is asked meanwhile, and the same one again if it is the only one.
+        let long = 9000;
+        assert_eq!(
+            run(&[1, 2], &[long, 50]).await,
+            (2, Ok(()), 1250, vec![1, 2])
+        );
+        assert_eq!(run(&[1], &[long, 50]).await, (1, Ok(()), 1250, vec![1, 1]));
+        assert_eq!(
+            run(&[1], &[1300, long]).await,
+            (1, Ok(()), 1300, vec![1, 1])
+        );
+        let never = 1 << 40;
+        let (_, r, took, tried) = run(&[1], &[never; 4]).await;
+        assert_eq!(r, Err("timed out".into()));
+        assert!(took < 60_000 && tried.len() == 4, "{took} {tried:?}");
     }
 }
 
