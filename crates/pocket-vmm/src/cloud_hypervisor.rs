@@ -120,7 +120,7 @@ impl CloudHypervisor {
     /// Probes `binary --version` (`cloud-hypervisor v54.0.0…`); a missing binary gives
     /// version `missing` and fails at `create` (so `pocket doctor` can still report it).
     pub fn new(binary: PathBuf) -> Result<Self, VmmError> {
-        let version = Command::new(&binary)
+        let version = pocket_spawn::command(&binary)
             .arg("--version")
             .output()
             .ok()
@@ -207,7 +207,7 @@ impl CloudHypervisor {
         let (mut cmd, unit) = match scoped {
             Some(cg) if !adopt => (cgroup::wrap(cg, &inner), Some(cg.unit.clone())),
             other => {
-                let mut c = Command::new(inner.get_program());
+                let mut c = pocket_spawn::command(inner.get_program());
                 c.args(inner.get_args());
                 (c, other.map(|cg| cg.unit.clone()))
             }

@@ -14,6 +14,14 @@ pub mod rules;
 pub mod store;
 pub mod write;
 
+#[cfg(feature = "host")]
+pub(crate) use pocket_spawn::command;
+
+#[cfg(not(feature = "host"))]
+pub(crate) fn command(program: &str) -> Command {
+    Command::new(program)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
     #[error("{path} is not inside a git work tree")]
@@ -62,7 +70,7 @@ const HARDEN: &[&str] = &[
 ];
 
 pub fn git(repo: &Path) -> Command {
-    let mut c = Command::new("git");
+    let mut c = command("git");
     c.args(HARDEN)
         .arg("-C")
         .arg(repo)
@@ -238,7 +246,7 @@ pub fn git_dir(repo: &Path) -> Result<PathBuf, GitError> {
 
 /// `git upload-pack` serving the git directory `git_dir` read-only on stdin/stdout.
 pub fn upload_pack(git_dir: &Path) -> Command {
-    let mut c = Command::new("git");
+    let mut c = command("git");
     c.args(HARDEN)
         .args([
             "-c",
@@ -355,7 +363,7 @@ pub fn pocket_refs(repo: &Path, name: &str) -> Result<Vec<(String, String)>, Git
 /// recursion; returns stdout or the error text. Only for what writes no file: a hook can be one
 /// of the project's files.
 pub fn user_git(repo: &Path, args: &[&str]) -> Result<String, GitError> {
-    let o = Command::new("git")
+    let o = command("git")
         .args(["-c", "submodule.recurse=false", "-c", "protocol.allow=user"])
         .arg("-C")
         .arg(repo)

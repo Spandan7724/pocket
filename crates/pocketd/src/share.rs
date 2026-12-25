@@ -103,7 +103,7 @@ fn virtiofsd(paths: &Paths) -> Option<PathBuf> {
 }
 
 fn supports(bin: &Path, opt: &str) -> bool {
-    std::process::Command::new(bin)
+    pocket_spawn::command(bin)
         .arg("--help")
         .output()
         .is_ok_and(|h| String::from_utf8_lossy(&h.stdout).contains(opt))

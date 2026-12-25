@@ -21,6 +21,7 @@ mod inject;
 mod keys;
 mod lease;
 mod lifecycle;
+mod limits;
 mod logins;
 mod memory;
 mod net;
@@ -169,6 +170,7 @@ fn main() -> ExitCode {
     if !foreground {
         pocket_vmm::cgroup::own_scope();
     }
+    pocket_spawn::raise_open_files();
     let paths = paths::Paths::from_env();
     if let Err(e) = paths.ensure() {
         eprintln!("pocketd: cannot create its directories: {e}");

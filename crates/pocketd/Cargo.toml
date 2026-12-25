@@ -20,6 +20,7 @@ pocket-git = { path = "../pocket-git" }
 pocket-image = { path = "../pocket-image" }
 pocket-net = { path = "../pocket-net" }
 pocket-proto = { path = "../pocket-proto", features = ["rpc"] }
+pocket-spawn = { path = "../pocket-spawn" }
 pocket-store = { path = "../pocket-store" }
 pocket-vmm = { path = "../pocket-vmm" }
 serde = { version = "1", features = ["derive"] }

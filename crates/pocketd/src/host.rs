@@ -16,6 +16,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::daemon::{Daemon, Live, R, err, now_ms};
+use crate::limits::{self, Places};
 
 pub struct Forward {
     pub info: PortInfo,
@@ -28,10 +29,12 @@ impl Drop for Forward {
     }
 }
 
-#[derive(Default)]
 pub struct HostState {
     pub ports: Mutex<BTreeMap<u16, Forward>>,
     pub auto_forward: bool,
+    waiting: Mutex<Waiting>,
+    /// For connections through the forwards.
+    places: Places,
     last_open: Mutex<Option<Instant>>,
 }
 
@@ -39,8 +42,37 @@ impl HostState {
     pub fn new(auto_forward: bool) -> HostState {
         HostState {
             auto_forward,
-            ..Default::default()
+            ports: Default::default(),
+            waiting: Default::default(),
+            places: Places::new(limits::connections()),
+            last_open: Default::default(),
         }
+    }
+
+    fn auto_forwards(&self) -> usize {
+        let ports = self.ports.lock().unwrap();
+        ports.values().filter(|f| f.info.auto).count()
+    }
+}
+
+/// Open ports of a VM that has as many automatic forwards as it may have.
+#[derive(Default)]
+struct Waiting {
+    ports: BTreeMap<u16, Option<String>>,
+    told: bool,
+}
+
+impl Waiting {
+    /// Whether this is the first that has to wait.
+    fn add(&mut self, port: u16, process: Option<String>) -> bool {
+        self.ports.insert(port, process);
+        !std::mem::replace(&mut self.told, true)
+    }
+
+    fn next(&mut self, open: usize) -> Option<(u16, Option<String>)> {
+        (open < limits::AUTO_FORWARDS)
+            .then(|| self.ports.pop_first())
+            .flatten()
     }
 }
 
@@ -133,13 +165,17 @@ impl Daemon {
         let activity = self.activity(&live.id);
         let (d, name) = (Arc::downgrade(self), live.name.clone());
         let id = live.id.clone();
+        let places = live.host.places.clone();
         let task = tokio::spawn(async move {
-            while let Ok((tcp, _)) = l.accept().await {
+            loop {
+                let (tcp, _) = limits::accepted(&name, || l.accept()).await;
+                // Further ones wait in the kernel.
+                let place = places.wait().await;
                 let busy = activity.begin();
                 let (uds, d, name) = (uds.clone(), d.clone(), name.clone());
                 let id = id.clone();
                 tokio::spawn(async move {
-                    let _busy = busy;
+                    let _held = (busy, place);
                     // A connection to a paused pocket's port resumes it.
                     if let Some(d) = d.upgrade()
                         && let Err(e) = d.wake(&id).await
@@ -177,16 +213,46 @@ impl Daemon {
         Ok(info)
     }
 
+    async fn auto_forward(
+        self: &Arc<Self>,
+        live: &Arc<Live>,
+        port: u16,
+        process: Option<String>,
+    ) -> bool {
+        let r = self.forward_port(live, port, None, process, true).await;
+        if let Err(e) = &r {
+            tracing::warn!("{}: forward port {port}: {}", live.name, e.message);
+        }
+        r.is_ok()
+    }
+
     pub async fn guest_event(self: &Arc<Self>, live: &Arc<Live>, ev: GuestEvent) {
         match ev {
             GuestEvent::PortOpened { port, process, .. } => {
-                if live.host.auto_forward
-                    && let Err(e) = self.forward_port(live, port, None, process, true).await
-                {
-                    tracing::warn!("{}: forward port {port}: {}", live.name, e.message);
+                if !live.host.auto_forward {
+                    return;
+                }
+                if live.host.auto_forwards() < limits::AUTO_FORWARDS {
+                    self.auto_forward(live, port, process).await;
+                    return;
+                }
+                if live.host.waiting.lock().unwrap().add(port, process) {
+                    let most = limits::AUTO_FORWARDS;
+                    self.notice(
+                        live,
+                        None,
+                        "ports",
+                        &format!("pocket · {}", live.name),
+                        &format!(
+                            "{most} ports are open on this computer, and no more open by \
+                             themselves; `pocket port {} PORT` opens another one",
+                            live.name
+                        ),
+                    );
                 }
             }
             GuestEvent::PortClosed { port, .. } => {
+                live.host.waiting.lock().unwrap().ports.remove(&port);
                 let removed = {
                     let mut ports = live.host.ports.lock().unwrap();
                     match ports.get(&port) {
@@ -200,6 +266,14 @@ impl Daemon {
                         port: f.info.clone(),
                         open: false,
                     });
+                }
+                loop {
+                    let open = live.host.auto_forwards();
+                    let next = live.host.waiting.lock().unwrap().next(open);
+                    let Some((port, process)) = next else { break };
+                    if !self.auto_forward(live, port, process).await {
+                        break;
+                    }
                 }
             }
             GuestEvent::OpenUrl { url } => self.open_url(live, &url),
@@ -270,7 +344,7 @@ impl Daemon {
             body: body.into(),
         });
         let cmd = std::env::var("POCKET_NOTIFY_CMD").unwrap_or_else(|_| "notify-send".into());
-        let _ = std::process::Command::new(cmd)
+        let _ = pocket_spawn::command(cmd)
             .args(["-a", "pocket", title, body])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -300,7 +374,7 @@ impl Daemon {
         }
         tracing::info!("{}: opening {url} on the host", live.name);
         let cmd = std::env::var("POCKET_OPEN_CMD").unwrap_or_else(|_| "xdg-open".into());
-        let _ = std::process::Command::new(cmd)
+        let _ = pocket_spawn::command(cmd)
             .arg(&url)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -668,5 +742,22 @@ pub fn rewrite_local(url: &str, ports: &BTreeMap<u16, Forward>) -> String {
     match ports.get(&port) {
         Some(f) => format!("{scheme}://127.0.0.1:{}{path}", f.info.host),
         None => url.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ports_beyond_the_limit_wait_for_a_place() {
+        let mut w = Waiting::default();
+        assert!(w.add(7000, None) && !w.add(7001, None) && !w.add(7002, None));
+        assert_eq!(w.next(limits::AUTO_FORWARDS), None);
+        w.ports.remove(&7000);
+        assert_eq!(w.next(limits::AUTO_FORWARDS - 1), Some((7001, None)));
+        assert_eq!(w.next(0), Some((7002, None)));
+        assert_eq!(w.next(0), None);
+        assert!(!w.add(7003, None), "said once only");
     }
 }

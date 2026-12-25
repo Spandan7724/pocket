@@ -13,6 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 
 use crate::daemon::Daemon;
+use crate::limits::{self, Places};
 
 const REQUEST_IDENTITIES: u8 = 11;
 const SIGN_REQUEST: u8 = 13;
@@ -136,8 +137,17 @@ pub fn listen(
     let l = UnixListener::bind(path)?;
     let (d, pocket) = (d.clone(), pocket.to_string());
     Ok(tokio::spawn(async move {
-        while let Ok((s, _)) = l.accept().await {
-            tokio::spawn(serve(d.clone(), pocket.clone(), s));
+        let places = Places::new(limits::AGENT);
+        loop {
+            let (s, _) = limits::accepted(&pocket, || l.accept()).await;
+            let Some(place) = places.take(&pocket, "ssh-agent connections") else {
+                continue;
+            };
+            let (d, pocket) = (d.clone(), pocket.clone());
+            tokio::spawn(async move {
+                let _place = place;
+                serve(d, pocket, s).await;
+            });
         }
     }))
 }

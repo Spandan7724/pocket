@@ -304,7 +304,7 @@ fn github_token(d: &Daemon) -> Option<String> {
         .or_else(|| std::env::var("GH_TOKEN").ok())
         .or_else(|| std::env::var("GITHUB_TOKEN").ok())
         .or_else(|| {
-            std::process::Command::new("gh")
+            pocket_spawn::command("gh")
                 .args(["auth", "token"])
                 .stdin(std::process::Stdio::null())
                 .output()

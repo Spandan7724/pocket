@@ -144,7 +144,7 @@ impl Store {
 
     /// git on the store. The environment is cleared so that no `GIT_*` of the caller applies.
     pub fn git(&self) -> Command {
-        let mut c = Command::new("git");
+        let mut c = crate::command("git");
         c.env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", &self.dir)

@@ -1,6 +1,6 @@
 //! Host checks for `pocket doctor`; each failure carries a fix.
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use pocket_proto::rpc::Check;
 
@@ -28,7 +28,7 @@ fn warn(name: &str, detail: impl Into<String>, fix: &str) -> Check {
 }
 
 fn tool_version(cmd: &str, arg: &str) -> Option<String> {
-    let o = Command::new(cmd)
+    let o = pocket_spawn::command(cmd)
         .arg(arg)
         .stdin(Stdio::null())
         .output()

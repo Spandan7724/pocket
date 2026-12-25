@@ -3,7 +3,7 @@
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -748,7 +748,7 @@ pub fn build_erofs_from_tar(mkfs: &Path, tar: &Path, out: &Path) -> Result<(), I
     let n = N.fetch_add(1, Ordering::Relaxed);
     let tmp = out.with_extension(format!("{}-{n}.tmp", std::process::id()));
     let _ = fs::remove_file(&tmp);
-    let o = Command::new(mkfs)
+    let o = pocket_spawn::command(mkfs)
         .stdout(Stdio::null())
         .arg("--tar=f")
         .arg("-Uc1b9d5a2-0000-4000-8000-706f636b6574")

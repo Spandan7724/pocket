@@ -13,10 +13,11 @@ workspace = true
 [features]
 default = ["host"]
 # The part only pocketd needs; the guest helper builds without it.
-host = ["dep:serde_json"]
+host = ["dep:pocket-spawn", "dep:serde_json"]
 
 [dependencies]
 libc = "0.2"
+pocket-spawn = { path = "../pocket-spawn", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", optional = true }
 thiserror = "2"

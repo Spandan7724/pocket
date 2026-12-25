@@ -156,7 +156,7 @@ pub fn empty_ext4_template(templates_dir: &Path, size_bytes: u64) -> Result<Path
         .and_then(|f| f.set_len(size_bytes))
         .map_err(err("create", &tmp))?;
     // Lazy init keeps the image sparse; the guest finishes inode table init in background.
-    let out = std::process::Command::new("mkfs.ext4")
+    let out = pocket_spawn::command("mkfs.ext4")
         .args([
             "-q",
             "-F",

@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
@@ -56,7 +56,7 @@ pub fn choose_backend(data: &Path) -> Backend {
 }
 
 fn secret_service_available() -> bool {
-    Command::new("secret-tool")
+    pocket_spawn::command("secret-tool")
         .args(["lookup", "service", "pocket", "probe", "probe"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -81,7 +81,7 @@ impl Vault {
     pub fn get(&self, name: &str) -> R<Option<String>> {
         match &self.backend {
             Backend::Keyring { tag } => {
-                let o = Command::new("secret-tool")
+                let o = pocket_spawn::command("secret-tool")
                     .args(["lookup", "service", "pocket", "store", tag, "secret", name])
                     .stdin(Stdio::null())
                     .output()
@@ -102,7 +102,7 @@ impl Vault {
     pub fn set(&self, name: &str, value: &str) -> R<()> {
         match &self.backend {
             Backend::Keyring { tag } => {
-                let mut c = Command::new("secret-tool")
+                let mut c = pocket_spawn::command("secret-tool")
                     .args([
                         "store",
                         &format!("--label=pocket: {name}"),
@@ -146,7 +146,7 @@ impl Vault {
     pub fn remove(&self, name: &str) -> R<()> {
         match &self.backend {
             Backend::Keyring { tag } => {
-                let _ = Command::new("secret-tool")
+                let _ = pocket_spawn::command("secret-tool")
                     .args(["clear", "service", "pocket", "store", tag, "secret", name])
                     .stdin(Stdio::null())
                     .output()

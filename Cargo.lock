@@ -1677,6 +1677,7 @@ name = "pocket-git"
 version = "0.0.0"
 dependencies = [
  "libc",
+ "pocket-spawn",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -1698,6 +1699,7 @@ version = "0.0.0"
 dependencies = [
  "flate2",
  "libc",
+ "pocket-spawn",
  "ruzstd",
  "serde",
  "serde_json",
@@ -1736,6 +1738,13 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "pocket-spawn"
+version = "0.0.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -1779,6 +1788,7 @@ name = "pocket-vmm"
 version = "0.0.0"
 dependencies = [
  "libc",
+ "pocket-spawn",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -1797,6 +1807,7 @@ dependencies = [
  "pocket-image",
  "pocket-net",
  "pocket-proto",
+ "pocket-spawn",
  "pocket-store",
  "pocket-vmm",
  "ring",

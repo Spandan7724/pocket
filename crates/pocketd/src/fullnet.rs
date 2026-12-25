@@ -38,7 +38,7 @@ pub async fn start(paths: &Paths, rt: &Path) -> R<(PathBuf, JoinHandle<()>)> {
     })?;
     let sock = rt.join("passt.sock");
     let _ = std::fs::remove_file(&sock);
-    let mut child = tokio::process::Command::new(&bin)
+    let mut child = tokio::process::Command::from(pocket_spawn::command(&bin))
         .args([
             "--vhost-user",
             "--foreground",

@@ -24,6 +24,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinHandle;
 
 use crate::daemon::{Daemon, R, err};
+use crate::limits::{self, Places, accepted};
 
 pub fn policy_for(profile: &str, allow: &[String]) -> R<Policy> {
     let mut p = Policy::profile(profile).ok_or_else(|| {
@@ -308,13 +309,20 @@ pub fn listen(
     let mut tasks = vec![];
     let l = bind(&host_listener_path(vsock_uds, PROXY_PORT))?;
     let activity = d.activity(&rec.info.id);
+    // All that the VM opens, of every kind.
+    let places = Places::new(limits::connections());
+    let (name, free) = (rec.info.name.clone(), places.clone());
     tasks.push(tokio::spawn(async move {
-        while let Ok((s, _)) = l.accept().await {
+        loop {
+            let (s, _) = accepted(&name, || l.accept()).await;
+            let Some(place) = free.take(&name, "connections") else {
+                continue;
+            };
             let mut s = Counted(s, activity.clone());
             let ctx = proxy.clone();
             let busy = activity.begin();
             tokio::spawn(async move {
-                let _busy = busy;
+                let _held = (busy, place);
                 match first_frame::<ProxyOpen>(&mut s).await {
                     Some(ProxyOpen::HttpProxy) => pocket_net::proxy::serve(s, ctx).await,
                     // Transparent mode: policed exactly like CONNECT (the guest is hostile
@@ -344,11 +352,16 @@ pub fn listen(
     let l = bind(&host_listener_path(vsock_uds, HOST_PORT))?;
     let activity = d.activity(&rec.info.id);
     let (name, offline) = (rec.info.name.clone(), rec.info.net_profile == "offline");
+    let free = places.clone();
     tasks.push(tokio::spawn(async move {
-        while let Ok((s, _)) = l.accept().await {
+        loop {
+            let (s, _) = accepted(&name, || l.accept()).await;
+            let Some(place) = free.take(&name, "connections") else {
+                continue;
+            };
             let (name, busy) = (name.clone(), activity.begin());
             tokio::spawn(async move {
-                let _busy = busy;
+                let _held = (busy, place);
                 host_port(&name, offline, s).await;
             });
         }
@@ -361,13 +374,20 @@ pub fn listen(
         let name = rec.info.name.clone();
         let _ = d;
         tasks.push(tokio::spawn(async move {
-            while let Ok((mut s, _)) = l.accept().await {
-                let (repo, name) = (repo.clone(), name.clone());
+            let running = Places::new(limits::GIT);
+            loop {
+                let (mut s, _) = accepted(&name, || l.accept()).await;
+                let Some(place) = places.take(&name, "connections") else {
+                    continue;
+                };
+                let (repo, name, running) = (repo.clone(), name.clone(), running.clone());
                 tokio::spawn(async move {
+                    let _place = place;
                     if first_frame::<GitOpen>(&mut s).await.is_none() {
                         tracing::warn!("{name}: rejected git stream");
                         return;
                     }
+                    let _running = running.wait().await;
                     if let Err(e) = serve_upload_pack(s, &repo).await {
                         tracing::warn!("{name}: git upload-pack: {e}");
                     }
@@ -435,6 +455,8 @@ async fn serve_upload_pack(s: UnixStream, repo: &Path) -> std::io::Result<()> {
         let _ = tokio::io::copy(&mut r, &mut stdin).await;
     });
     let _ = tokio::io::copy(&mut stdout, &mut w).await;
+    // If the VM went away in between, git must not go on waiting for a reader.
+    drop(stdout);
     let _ = tokio::io::AsyncWriteExt::shutdown(&mut w).await;
     up.abort();
     let st = child.wait().await?;
@@ -449,6 +471,47 @@ async fn serve_upload_pack(s: UnixStream, repo: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn git_ends_when_the_vm_leaves_in_the_middle() {
+        let dir = std::env::temp_dir().join(format!("pocket-leave-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let mut c = std::process::Command::new("git");
+            c.arg("-C").arg(&dir).args(args);
+            let who = ["user.name=t", "user.email=t@t"];
+            c.envs([("GIT_CONFIG_COUNT", "2")]);
+            for (i, kv) in who.iter().enumerate() {
+                let (k, v) = kv.split_once('=').unwrap();
+                c.env(format!("GIT_CONFIG_KEY_{i}"), k);
+                c.env(format!("GIT_CONFIG_VALUE_{i}"), v);
+            }
+            let o = c.output().unwrap();
+            assert!(o.status.success(), "{o:?}");
+            String::from_utf8(o.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "x"]);
+        let id = git(&["rev-parse", "HEAD"]);
+        // More names than fit into a pipe and a socket.
+        let refs: String = (0..50_000)
+            .map(|i| format!("{id} refs/tags/t{i:06}\n"))
+            .collect();
+        std::fs::write(dir.join(".git/packed-refs"), refs).unwrap();
+
+        let (mut vm, host) = UnixStream::pair().unwrap();
+        let repo = dir.join(".git");
+        let served = serve_upload_pack(host, &repo);
+        let leave = async {
+            vm.read_exact(&mut [0; 1000]).await.unwrap();
+            drop(vm);
+        };
+        let both = async { tokio::join!(served, leave) };
+        let end = tokio::time::timeout(std::time::Duration::from_secs(20), both).await;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(end.is_ok(), "git still runs");
+    }
 
     #[test]
     fn the_host_and_its_network_are_not_the_internet() {

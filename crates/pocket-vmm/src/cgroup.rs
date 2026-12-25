@@ -43,7 +43,7 @@ pub fn leaving() {
 
 /// Whether everything of this user is about to end.
 pub fn session_ends() -> bool {
-    user_bus(&mut Command::new("systemctl"))
+    user_bus(&mut pocket_spawn::command("systemctl"))
         .args(["--user", "is-system-running"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -70,7 +70,7 @@ pub fn own_scope() {
         let Ok(exe) = std::env::current_exe() else {
             return;
         };
-        let _ = user_bus(&mut Command::new("systemd-run"))
+        let _ = user_bus(&mut pocket_spawn::command("systemd-run"))
             .args(["--user", "--scope", "--quiet", "--collect"])
             .arg(format!("--unit={unit}"))
             .arg(format!("--slice={DAEMON_SLICE}"))
@@ -91,7 +91,7 @@ pub fn own_scope() {
 pub fn systemd_scopes_available() -> bool {
     static OK: OnceLock<bool> = OnceLock::new();
     *OK.get_or_init(|| {
-        user_bus(&mut Command::new("systemd-run"))
+        user_bus(&mut pocket_spawn::command("systemd-run"))
             .args(["--user", "--scope", "--quiet", "--collect", "true"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -104,7 +104,7 @@ pub fn systemd_scopes_available() -> bool {
 /// Wraps `inner` so it runs in its own scope with the limits applied. `systemd-run
 /// --scope` execs the command, so the spawned pid is the VMM itself.
 pub fn wrap(spec: &CgroupSpec, inner: &Command) -> Command {
-    let mut c = Command::new("systemd-run");
+    let mut c = pocket_spawn::command("systemd-run");
     user_bus(&mut c);
     c.args(["--user", "--scope", "--quiet", "--collect"])
         .arg(format!("--unit={}", spec.unit))
@@ -122,9 +122,9 @@ pub fn wrap(spec: &CgroupSpec, inner: &Command) -> Command {
 /// For a program that a VM needs to its end, such as one that writes its shared folders.
 pub fn helper(program: &std::path::Path) -> Command {
     if !systemd_scopes_available() {
-        return Command::new(program);
+        return pocket_spawn::command(program);
     }
-    let mut c = Command::new("systemd-run");
+    let mut c = pocket_spawn::command("systemd-run");
     user_bus(&mut c);
     c.args(["--user", "--scope", "--quiet", "--collect"])
         .arg("--slice=pocket.slice")
@@ -154,7 +154,7 @@ pub fn adopt(spec: &CgroupSpec, pid: u32) -> std::io::Result<std::process::Child
 }
 
 fn scope(unit: &str, pid: u32, props: &[&[&str]]) -> std::io::Result<std::process::Child> {
-    let mut c = Command::new("busctl");
+    let mut c = pocket_spawn::command("busctl");
     user_bus(&mut c);
     c.args([
         "--user",
@@ -184,7 +184,7 @@ fn scope(unit: &str, pid: u32, props: &[&[&str]]) -> std::io::Result<std::proces
 pub fn busctl_available() -> bool {
     static OK: OnceLock<bool> = OnceLock::new();
     *OK.get_or_init(|| {
-        user_bus(&mut Command::new("busctl"))
+        user_bus(&mut pocket_spawn::command("busctl"))
             .args([
                 "--user",
                 "get-property",
@@ -202,7 +202,7 @@ pub fn busctl_available() -> bool {
 }
 
 pub fn stop_scope(unit: &str) {
-    let _ = user_bus(&mut Command::new("systemctl"))
+    let _ = user_bus(&mut pocket_spawn::command("systemctl"))
         .args(["--user", "stop"])
         .args(LEAVING.load(Ordering::SeqCst).then_some("--no-block"))
         .arg(format!("{unit}.scope"))
