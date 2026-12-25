@@ -65,12 +65,15 @@ main() {
     [ -f "$file" ] || fail "there is no file $file"
   else
     file=$tmp/$name.tar.gz
+    wait=20
     say "downloading pocket $VERSION"
     if has curl; then
       if [ -t 2 ]; then bar=--progress-bar; else bar=-sS; fi
-      curl -fL $bar --retry 3 -o "$file" "$URL/$VERSION/$name.tar.gz" || fail "the download failed"
+      # Without limits, curl waits for ever for a connection that died.
+      curl -fL $bar --connect-timeout "$wait" --speed-limit 1000 --speed-time "$wait" --retry 3 \
+        -o "$file" "$URL/$VERSION/$name.tar.gz" || fail "the download failed"
     elif has wget; then
-      wget -nv -O "$file" "$URL/$VERSION/$name.tar.gz" || fail "the download failed"
+      wget -nv --timeout="$wait" --tries=4 -O "$file" "$URL/$VERSION/$name.tar.gz" || fail "the download failed"
     else
       fail "neither curl nor wget is here"
     fi
