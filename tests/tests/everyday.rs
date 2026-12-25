@@ -579,6 +579,12 @@ fn run_is_exact_and_leaves_nothing_behind() {
     let r = run(&env, &dir, &["no-such-program", "x"], None);
     assert_eq!(r.code, Some(127), "{}", r.err);
 
+    // One right after the other: the end of the last VM must not get in the way of the next.
+    for i in 0..6 {
+        let r = run(&env, &dir, &["cat a.txt"], None);
+        assert_eq!(r.code, Some(0), "{i}: {}", r.err);
+    }
+
     // The folder is as before, whatever the command did to its copy.
     run(
         &env,

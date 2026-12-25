@@ -41,17 +41,43 @@ echo "deb [signed-by=/etc/apt/keyrings/mise.asc] https://mise.jdx.dev/deb stable
 apt-get update
 apt-get install -y --no-install-recommends mise
 
-# What a user installs with `npm -g` or an agent's own installer goes to ~/.local, where it
-# can update itself without root.
-echo 'prefix=${HOME}/.local' > /etc/skel/.npmrc
+# What a user installs with `npm -g` or an agent's own installer goes to their home, where it
+# can update itself without root. mise serves the version a project's files name (V16).
+echo 'prefix=${HOME}/.local/share/npm' > /etc/skel/.npmrc
 mkdir -p /etc/skel/.local/bin /etc/fish/conf.d
 cat > /etc/profile.d/pocket.sh <<'SH'
-case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) PATH="$HOME/.local/bin:$PATH" ;; esac
+for d in "$HOME/.local/share/npm/bin" "$HOME/.local/share/mise/shims" "$HOME/.local/bin"; do
+    case ":$PATH:" in *":$d:"*) ;; *) PATH="$d:$PATH" ;; esac
+done
+unset d
 SH
-cat >> /etc/zsh/zshenv <<'SH'
-case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) PATH="$HOME/.local/bin:$PATH" ;; esac
+cat /etc/profile.d/pocket.sh >> /etc/zsh/zshenv
+echo 'fish_add_path --path --prepend "$HOME/.local/bin" "$HOME/.local/share/mise/shims" "$HOME/.local/share/npm/bin"' \
+    > /etc/fish/conf.d/pocket.fish
+# Version files are the VM's own business, so there is nothing to ask before reading them.
+mkdir -p /etc/mise
+cat > /etc/mise/config.toml <<'MISE'
+[settings]
+idiomatic_version_file_enable_tools = ["node", "npm", "pnpm", "yarn", "bun", "deno", "python", "ruby", "go", "rust", "java"]
+trusted_config_paths = ["/"]
+MISE
+
+# A project may ask for an old Node; agents go on with the one they were installed with, and
+# what they start still sees the project's. `~/.local/bin/AGENT` is a link to this file: npm
+# writes elsewhere, so an update leaves it alone.
+mkdir -p /usr/local/lib/pocket
+cat > /usr/local/lib/pocket/agent <<'SH'
+#!/bin/sh
+npm="$HOME/.local/share/npm/bin"
+t="$npm/${0##*/}"
+[ -e "$t" ] || { echo "${0##*/}: not installed" >&2; exit 127; }
+case "$(head -c 64 "$t" | head -n 1 | tr -d '\0')" in
+    '#!/usr/bin/env node'*) exec /usr/local/bin/node "$t" "$@" ;;
+    '#!/usr/bin/env bun'*) [ ! -x "$npm/bun" ] || exec "$npm/bun" "$t" "$@" ;;
+esac
+exec "$t" "$@"
 SH
-echo 'fish_add_path --path --prepend "$HOME/.local/bin"' > /etc/fish/conf.d/pocket.fish
+chmod 755 /usr/local/lib/pocket/agent
 # zsh without a ~/.zshrc would open its setup wizard in every new VM.
 echo '# Your zsh settings.' > /etc/skel/.zshrc
 

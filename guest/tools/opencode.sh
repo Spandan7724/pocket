@@ -2,7 +2,7 @@ npm_i "@opencode/cli@$VERSION"
 opencode --version
 # The install step links the right build to bin/; the packages of all builds (270 MB each) are
 # not needed after that.
-rm -rf ~/.local/lib/node_modules/@opencode/cli/node_modules
+rm -rf ~/.local/share/npm/lib/node_modules/@opencode/cli/node_modules
 opencode --version
 # Logins go into a database that OpenCode itself made (pocketd adds them at VM start). Nothing
 # that identifies one installation may stay in it, or every VM would share it.

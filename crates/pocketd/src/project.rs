@@ -54,7 +54,8 @@ pub fn path_inside(folder: &Path) -> String {
 }
 
 /// The store of `folder`, which must be a canonical path.
-pub fn open(d: &Daemon, folder: &Path, is_git: bool) -> R<Project> {
+/// What pocket keeps about `folder`, outside of it.
+fn kept(d: &Daemon, folder: &Path) -> R<PathBuf> {
     use sha2::Digest;
     use std::os::unix::fs::PermissionsExt;
     let id = &crate::daemon::hex(&sha2::Sha256::digest(folder.as_os_str().as_bytes()))[..16];
@@ -62,6 +63,12 @@ pub fn open(d: &Daemon, folder: &Path, is_git: bool) -> R<Project> {
     std::fs::create_dir_all(&dir).map_err(ws)?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(ws)?;
     std::fs::write(dir.join("folder"), folder.as_os_str().as_bytes()).map_err(ws)?;
+    Ok(dir)
+}
+
+/// Only with the folder's lock: the end of the last VM removes the store.
+fn open(d: &Daemon, folder: &Path, is_git: bool) -> R<Project> {
+    let dir = kept(d, folder)?;
     let include = included(&dir)?;
     Ok(Project {
         store: Store::open(&dir.join("store.git")).map_err(ws)?,
@@ -87,8 +94,8 @@ pub fn include(d: &Daemon, folder: &Path, add: &[String], remove: &[String]) -> 
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let f = crate::workspace::resolve(folder)?;
-    let p = open(d, &f.path, f.git.is_some())?;
-    let mut all = p.include;
+    let dir = kept(d, &f.path)?;
+    let mut all = included(&dir)?;
     let rel = |s: &String| {
         let below = Path::new(s).strip_prefix(&f.path).ok();
         below
@@ -114,7 +121,7 @@ pub fn include(d: &Daemon, folder: &Path, add: &[String], remove: &[String]) -> 
         all.remove(&rel(s)?);
     }
     if !add.is_empty() || !remove.is_empty() {
-        let file = p.store.dir().with_file_name(INCLUDE);
+        let file = dir.join(INCLUDE);
         let tmp = file.with_extension("tmp");
         let text = serde_json::to_vec(&all).map_err(ws)?;
         std::fs::write(&tmp, text).map_err(ws)?;
@@ -127,7 +134,18 @@ const LARGE_FILES: usize = 50_000;
 const LARGE_BYTES: u64 = 2 << 30;
 
 /// Asks before a very large folder is copied into a VM.
-pub fn check_size(d: &Daemon, f: &crate::workspace::Folder) -> R<()> {
+pub async fn check_size(d: &Arc<Daemon>, f: &crate::workspace::Folder) -> R<()> {
+    let lock = folder_lock(d, &f.path).await;
+    let (d, f) = (d.clone(), f.clone());
+    tokio::task::spawn_blocking(move || {
+        let _lock = lock;
+        size_is_fine(&d, &f)
+    })
+    .await
+    .map_err(ws)?
+}
+
+fn size_is_fine(d: &Daemon, f: &crate::workspace::Folder) -> R<()> {
     let p = open(d, &f.path, f.git.is_some())?;
     let scan = p.store.scan(&f.path, p.is_git, &Files::new(), &p.include);
     let scan = scan.map_err(ws)?;

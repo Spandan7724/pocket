@@ -84,6 +84,19 @@ pub fn enter(c: &mut Client) -> Result<u8> {
         if let Err(e) = bring_in(c, &name, &e.running) {
             eprintln!("· your edits here were not brought in: {}", e.message);
         }
+        if e.running.is_empty() {
+            let r = c.request_with(
+                Request::ProjectTools {
+                    pocket: name.clone(),
+                    at: Some(cwd),
+                },
+                progress_printer(false),
+            );
+            end_progress();
+            if let Err(e) = r {
+                eprintln!("· the project's tools were not checked: {}", e.message);
+            }
+        }
     }
     let end = attach::attach_to(c, &name, Some(e.session), true)?;
     leave(c, &name, &end)?;

@@ -1,5 +1,5 @@
 # Run before every agent installer that uses npm. As the VM user: ~/.npmrc (from the base
-# image) puts global packages in ~/.local, where the agents can update themselves.
+# image) puts global packages in ~/.local/share/npm, where the agents can update themselves.
 set -eu
 npm_i() {
     for attempt in 1 2 3; do

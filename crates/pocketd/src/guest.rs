@@ -374,6 +374,46 @@ impl GuestConn {
     }
 
     /// Runs a process, writing its stdout to `sink`.
+    /// Runs a command and hands out its standard output line by line, each cut at 1,000 bytes.
+    /// The lines are what the guest says, and nothing more.
+    pub async fn exec_lines(
+        &self,
+        req: ExecReq<'_>,
+        mut line: impl FnMut(&str),
+    ) -> Result<ExecOutput, GuestConnError> {
+        use pocket_proto::guest::{ExecOut, ExitStatus};
+        const LONGEST: usize = 1000;
+        let mut s = self.exec_stream(req).await?;
+        let mut out = ExecOutput {
+            status: ExitStatus::Code(-1),
+            stdout: vec![],
+            stderr: vec![],
+        };
+        while let Some(m) = read_frame::<ExecOut>(&mut s).await? {
+            match m {
+                ExecOut::Stdout(d) => {
+                    for b in d {
+                        if b == b'\n' {
+                            line(&String::from_utf8_lossy(&std::mem::take(&mut out.stdout)));
+                        } else if out.stdout.len() < LONGEST {
+                            out.stdout.push(b);
+                        }
+                    }
+                }
+                ExecOut::Stderr(d) => {
+                    if out.stderr.len() < 1 << 16 {
+                        out.stderr.extend(d);
+                    }
+                }
+                ExecOut::Exited(st) => {
+                    out.status = st;
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn exec_to(
         &self,
         req: ExecReq<'_>,

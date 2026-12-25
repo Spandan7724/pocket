@@ -615,11 +615,7 @@ impl Daemon {
         if let Some(f) = &folder {
             included = crate::project::include(self, &f.path, &req.include, &[])?;
             if !req.large {
-                let d = self.clone();
-                let f = f.clone();
-                tokio::task::spawn_blocking(move || crate::project::check_size(&d, &f))
-                    .await
-                    .map_err(|e| err(ErrorCode::Internal, e.to_string()))??;
+                crate::project::check_size(self, f).await?;
             }
         }
         let repo = folder.as_ref().and_then(|f| f.git.clone());
@@ -728,12 +724,34 @@ impl Daemon {
         ]
         .concat()
         .join("\0");
-        let project_key = req
-            .setup
+        let wishes = match &folder {
+            Some(f) if preset == presets::BASE => {
+                let start = req.start_in.as_ref().and_then(|a| a.canonicalize().ok());
+                crate::project_tools::wishes(&f.path, start.as_deref())
+            }
+            _ => vec![],
+        };
+        // What is done once and kept in a template: the project's tools, then its `setup`.
+        let work = (req.setup.is_some() || !(wishes.is_empty() || saved.is_some())).then(|| {
+            let s = req.setup.clone();
+            let (command, mut inputs) = s.map_or_else(Default::default, |s| (s.command, s.inputs));
+            inputs.extend(wishes.iter().cloned());
+            pocket_proto::rpc::Setup { command, inputs }
+        });
+        let project_disk = work.as_ref().filter(|_| cacheable).map(|s| {
+            let key = template_key(&layers.key(), s, shape.disk_bytes, &at);
+            let name = format!("project-{key}.raw");
+            (self.paths.templates().join(name), key)
+        });
+        let project_key = work
             .as_ref()
             .filter(|_| snapshot_eligible && cacheable)
             .map(|s| crate::templates::project_key(&base_key, s, &at));
-        let pooled = if snapshot_eligible && req.setup.is_none() && saved.is_none() {
+        let made = project_disk.as_ref().is_some_and(|(p, _)| p.exists())
+            || project_key
+                .as_deref()
+                .is_some_and(|k| crate::templates::find(self, k).is_some());
+        let pooled = if snapshot_eligible && req.setup.is_none() && !made && saved.is_none() {
             self.pool.take(&base_key)
         } else {
             None
@@ -829,17 +847,7 @@ impl Daemon {
                     format!("create {}: {e}", dir.display()),
                 )
             })?;
-            let template = req
-                .setup
-                .as_ref()
-                .filter(|_| cacheable)
-                .map(|s| {
-                    let key = template_key(&layers.key(), s, rec.info.disk_bytes, &at);
-                    (
-                        self.paths.templates().join(format!("project-{key}.raw")),
-                        key,
-                    )
-                });
+            let template = &project_disk;
             let project_snap = project_key
                 .as_deref()
                 .and_then(|k| crate::templates::find(self, k));
@@ -883,7 +891,7 @@ impl Daemon {
                 let mut m = Self::meta(&rec);
                 m.template_logins = logins.clone();
                 self.save_meta(&id, &m)?;
-            } else if let (true, Some((tpl, key))) = (from_template, &template) {
+            } else if let (true, Some((tpl, key))) = (from_template, template) {
                 // D24 disk template (pockets that cannot use snapshots).
                 let mode = pocket_image::disk::clone_disk(tpl, &dir.join("disk.raw"))
                     .map_err(|e| err(ErrorCode::HostSetup, e.to_string()))?;
@@ -959,11 +967,22 @@ impl Daemon {
                     progress(&format!("note: {n}"));
                 }
             }
-            if let (false, Some(setup)) = (from_template, &req.setup) {
+            let mut installed = false;
+            if !wishes.is_empty() {
+                progress("checking the project's tools");
+                let mut dirs = vec![live.dir.clone()];
+                let at = self.dir_inside(&live, req.start_in.as_deref()).await?;
+                dirs.extend((at != live.dir).then_some(at));
+                installed = crate::project_tools::ensure(&live, &dirs, progress).await;
+            }
+            let setup = req.setup.as_ref().filter(|_| !from_template);
+            if let Some(setup) = setup {
                 progress(&format!("running setup: {}", setup.command));
                 run_setup(&live, setup).await?;
+            }
+            if setup.is_some() || (installed && !from_template) {
                 let copied = Self::meta(&self.find(&name)?).copied_in();
-                if let (Some(what), Some(_)) = (&copied, &template) {
+                if let (Some(what), Some(_), Some(_)) = (&copied, template, setup) {
                     progress(&format!(
                         "note: the next VM of this project runs setup again: this one holds {what}, \
                          so no template is made of it"

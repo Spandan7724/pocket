@@ -89,6 +89,31 @@ const LARGE: &[(&str, Need)] = &[
         "speed::project_setup_becomes_a_snapshot_template",
         need(750, 1100),
     ),
+    // Whole toolchains on the VMs' disks.
+    (
+        "project_tools::node_python_and_go_projects_run_their_tests_on_first_entry",
+        need(1500, 2300),
+    ),
+    (
+        "project_tools::rust_and_ruby_projects_run_their_tests_on_first_entry",
+        need(2700, 2300),
+    ),
+    (
+        "project_tools::version_ranges_and_languages_without_a_version_are_served",
+        need(1500, 2300),
+    ),
+    (
+        "project_tools::a_failed_install_gives_a_shell_and_says_why",
+        need(1200, 2300),
+    ),
+    (
+        "project_tools::throw_away_vms_do_not_download_the_tools_again",
+        need(5000, 2300),
+    ),
+    (
+        "project_tools::an_agent_keeps_its_own_node_in_an_old_project",
+        need(1500, 3000),
+    ),
 ];
 /// Enough for any other test.
 const USUAL: Need = need(750, 750);

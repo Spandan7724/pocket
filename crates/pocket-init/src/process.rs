@@ -58,7 +58,11 @@ pub fn spawn(
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]).current_dir(cwd).env_clear();
     let path = match &user {
-        Some(u) => format!("{}/.local/bin:{DEFAULT_PATH}", u.home),
+        // As in a login shell: the project's versions of its tools, and what npm installed.
+        Some(u) => {
+            let l = format!("{}/.local", u.home);
+            format!("{l}/bin:{l}/share/mise/shims:{l}/share/npm/bin:{DEFAULT_PATH}")
+        }
         None => DEFAULT_PATH.to_string(),
     };
     cmd.env("PATH", path).env("LANG", "C.UTF-8");

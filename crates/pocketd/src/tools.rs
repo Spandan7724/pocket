@@ -68,15 +68,12 @@ for attempt in 1 2 3; do
 done
 mise reshim";
 
-/// Puts what mise installed on the `PATH` of every shell.
-const SHIMS: &str = "set -eu
-cat >> /etc/profile.d/pocket.sh <<'SH'
-case \":$PATH:\" in *\":$HOME/.local/share/mise/shims:\"*) ;; *) PATH=\"$HOME/.local/share/mise/shims:$PATH\" ;; esac
-SH
-cat >> /etc/zsh/zshenv <<'SH'
-case \":$PATH:\" in *\":$HOME/.local/share/mise/shims:\"*) ;; *) PATH=\"$HOME/.local/share/mise/shims:$PATH\" ;; esac
-SH
-echo 'fish_add_path --path --prepend \"$HOME/.local/share/mise/shims\"' >> /etc/fish/conf.d/pocket.fish";
+/// Agents that npm installed start through `agent` of the base image, see there.
+const STARTERS: &str = "set -eu
+mkdir -p ~/.local/bin
+for a in $AGENTS; do
+    [ ! -e ~/.local/share/npm/bin/$a ] || ln -sf /usr/local/lib/pocket/agent ~/.local/bin/$a
+done";
 
 pub fn agents() -> impl Iterator<Item = (&'static str, &'static str)> {
     AGENTS.iter().map(|a| (a.name, a.label))
@@ -190,6 +187,7 @@ impl Choice {
                 account.name, account.uid, account.gid, account.home
             ),
             NPM,
+            STARTERS,
             CLEANUP,
             presets::SCRUB,
             EXPORT,
@@ -201,7 +199,7 @@ impl Choice {
             h.update(format!("{}\0{version}\0{}\0", a.name, a.install).as_bytes());
         }
         for (l, _, version) in self.languages()? {
-            h.update(format!("{l}\0{version}\0{LANGUAGE}\0{SHIMS}\0").as_bytes());
+            h.update(format!("{l}\0{version}\0{LANGUAGE}\0").as_bytes());
         }
         Ok(pocket_image::oci::hex(&h.finalize()))
     }
@@ -281,14 +279,13 @@ pub async fn ensure(
             as_user: true,
         });
     }
-    if !languages.is_empty() {
-        steps.push(Step {
-            what: "making the languages available",
-            script: SHIMS,
-            env: vec![],
-            as_user: false,
-        });
-    }
+    let names: Vec<&str> = agents.iter().map(|(a, _)| a.name).collect();
+    steps.push(Step {
+        what: "making the agents available",
+        script: STARTERS,
+        env: vec![("AGENTS".into(), names.join(" "))],
+        as_user: true,
+    });
     steps.push(Step {
         what: "cleaning up",
         script: CLEANUP,

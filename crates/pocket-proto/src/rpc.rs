@@ -295,6 +295,12 @@ pub enum Request {
     Busy {
         pocket: String,
     },
+    /// Installs what the project's files ask for and the VM lacks. `at`: the folder the user is
+    /// in. Progress says what was done; the answer is `Done`.
+    ProjectTools {
+        pocket: String,
+        at: Option<PathBuf>,
+    },
     List,
     /// What `pocket setup` asks about, with an answer filled in for everything.
     Setup,

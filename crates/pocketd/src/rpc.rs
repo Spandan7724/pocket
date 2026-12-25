@@ -220,6 +220,7 @@ fn wakes(req: &Request) -> Option<&str> {
         | Request::CopyIn { pocket, .. }
         | Request::CopyOut { pocket, .. }
         | Request::Save { pocket, .. }
+        | Request::ProjectTools { pocket, .. }
         | Request::SshPrepare { pocket, .. } => Some(pocket),
         _ => None,
     }
@@ -260,6 +261,10 @@ async fn handle(
             };
             let e = crate::enter::enter(d, &folder, t, new, lease, progress).await?;
             Response::Entered(Box::new(e))
+        }
+        Request::ProjectTools { pocket, at } => {
+            crate::project_tools::check(d, &pocket, at.as_deref(), progress).await?;
+            Response::Done
         }
         Request::Busy { pocket } => {
             let (programs, terminals) = crate::enter::busy(d, &pocket).await?;

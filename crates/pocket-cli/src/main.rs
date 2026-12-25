@@ -802,6 +802,12 @@ fn progress_printer(json: bool) -> impl FnMut(&str) {
     let tty = term::is_tty(2);
     let mut last = String::new();
     move |stage: &str| {
+        // Also when nobody is watching: what follows may not work.
+        if let Some(w) = stage.strip_prefix("warning: ") {
+            let clear = if tty { "\r\x1b[2K" } else { "" };
+            eprintln!("{clear}pocket: {w}");
+            return;
+        }
         if json {
             return;
         }

@@ -23,6 +23,7 @@ mod paths;
 mod pool;
 mod presets;
 mod project;
+mod project_tools;
 mod provision;
 mod review;
 mod routes;

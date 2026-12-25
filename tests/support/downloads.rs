@@ -22,6 +22,11 @@ const HOSTS: &[&str] = &[
     "static.crates.io",
     "static.rust-lang.org",
     "downloads.claude.ai",
+    "nodejs.org",
+    "go.dev",
+    "dl.google.com",
+    "github.com",
+    "mise-versions.jdx.dev",
 ];
 
 /// Answers that can change, such as "the latest version", are asked again after this long.
