@@ -159,6 +159,15 @@ fn the_host_and_its_network_stay_out_of_reach() {
             refused("rebind.test", port);
             refused("rebind.test", port);
         }
+        // A public address when first asked, then this computer: refused for what it is now.
+        if i == 0 {
+            let e = wait_for(&env, &vm, "rebind.test", "Denied");
+            let why = e["reason"].as_str().unwrap();
+            assert!(
+                why.contains("127.0.0.1") && why.contains("always denied"),
+                "{e}"
+            );
+        }
         for ip in [
             "10.0.0.1",
             "172.16.0.1",
