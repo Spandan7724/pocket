@@ -139,3 +139,47 @@ fn config_copied_in_stripped_and_pulled_back_only_with_confirmation() {
     let again = env.ok(&["config", "pull", &n]);
     assert!(again.contains("matches the host"), "{again}");
 }
+
+#[test]
+fn a_key_in_a_script_stays_out_is_named_and_returns_with_an_edit() {
+    let Some(a) = kvm_or_skip() else { return };
+    let env = Env::new("agentkeys", a.system.parent().unwrap());
+    let home = env.root.join("home");
+    let hooks = home.join(".claude/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let script = "#!/bin/sh\nexport NTFY_TOKEN=host-token-1234\necho one\n";
+    std::fs::write(hooks.join("a.sh"), script).unwrap();
+    std::fs::write(hooks.join("latin.sh"), b"# caf\xe9\n").unwrap();
+    let settings = r#"{"mcpServers":{"a":{"command":"x","env":{"TAVILY_KEY":"host-key-1234"}}}}"#;
+    std::fs::write(home.join(".claude/settings.json"), settings).unwrap();
+
+    let n = format!("keys-{}", std::process::id());
+    let o = env.pocket(&["new", &n, "--preset", "test", "--no-repo", "--detach"]);
+    let said = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{said}");
+    for named in [
+        "~/.claude/hooks/a.sh went into the VM without NTFY_TOKEN (line 2)",
+        "~/.claude/hooks/latin.sh stays out of the VM",
+        "~/.claude/settings.json went into the VM without mcpServers.a.env.TAVILY_KEY",
+    ] {
+        assert!(said.contains(named), "{named}: {said}");
+    }
+    assert!(!said.contains("host-"), "{said}");
+    let sh = |s: &str| env.ok(&["exec", &n, "--", "sh", "-c", s]);
+    let inside = sh("grep -r . ~/.claude; sh ~/.claude/hooks/a.sh");
+    assert!(!inside.contains("host-"), "{inside}");
+    assert!(inside.ends_with("one\n"), "it still runs: {inside}");
+
+    let same = env.ok(&["config", "pull", &n]);
+    assert!(same.contains("matches the host"), "{same}");
+    sh("sed -i s/one/two/ ~/.claude/hooks/a.sh");
+    assert_eq!(
+        env.json(&["config", "pull", &n]).as_array().unwrap().len(),
+        1
+    );
+    env.ok(&["config", "pull", &n, "--yes"]);
+    let now = std::fs::read_to_string(hooks.join("a.sh")).unwrap();
+    assert_eq!(now, script.replace("one", "two"));
+    let now = std::fs::read_to_string(home.join(".claude/settings.json")).unwrap();
+    assert_eq!(now, settings);
+}

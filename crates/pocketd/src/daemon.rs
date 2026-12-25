@@ -1078,7 +1078,9 @@ impl Daemon {
                         .await?;
                 }
             }
-            crate::provision::settings(self, &live).await?;
+            for n in crate::provision::settings(self, &live).await? {
+                progress(&format!("note: {n}"));
+            }
             if req.kind.is_leased() {
                 return Ok(());
             }
