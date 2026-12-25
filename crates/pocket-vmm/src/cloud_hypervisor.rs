@@ -409,13 +409,13 @@ impl VmmBackend for CloudHypervisor {
 
     fn resume<'a>(&'a self, vm: &'a VmHandle) -> BoxFut<'a, ()> {
         Box::pin(async move {
-            let Err(e) = api_ok(&vm.api_socket, "vm.resume", None).await else {
+            let r = api_ok(&vm.api_socket, "vm.resume", None).await;
+            if matches!(r, Err(VmmError::Api { .. }))
+                && state(&vm.api_socket).await.is_ok_and(|s| s == "Running")
+            {
                 return Ok(());
-            };
-            match state(&vm.api_socket).await {
-                Ok(s) if s == "Running" => Ok(()),
-                _ => Err(e),
             }
+            r
         })
     }
 
@@ -425,8 +425,8 @@ impl VmmBackend for CloudHypervisor {
                 .map_err(VmmError::io(format!("create {}", dest.display())))?;
             let body =
                 serde_json::json!({ "destination_url": format!("file://{}", dest.display()) });
-            api_ok(&vm.api_socket, "vm.snapshot", Some(&body.to_string())).await?;
             let mem = dest.join("memory-ranges");
+            save(&vm.api_socket, &body.to_string(), &mem).await?;
             tokio::task::spawn_blocking(move || crate::sparse::punch_zero_pages(&mem))
                 .await
                 .map_err(|e| VmmError::io("punch zero pages")(std::io::Error::other(e)))?
@@ -611,9 +611,44 @@ async fn state(sock: &Path) -> Result<String, VmmError> {
     }
 }
 
+/// The answer comes when all of the memory is in `file`: minutes for a large VM on a slow disk.
+async fn save(sock: &Path, body: &str, file: &Path) -> Result<(), VmmError> {
+    use tokio::time::Instant;
+    let call = answer(sock, "PUT", "vm.snapshot", Some(body));
+    tokio::pin!(call);
+    let started = Instant::now();
+    let (mut written, mut last) = (0, started);
+    loop {
+        tokio::select! {
+            r = &mut call => {
+                let (status, text) = r.map_err(VmmError::io(format!("{NAME} API vm.snapshot")))?;
+                return accepted("vm.snapshot", status, text);
+            }
+            () = tokio::time::sleep(Duration::from_millis(500)) => {}
+        }
+        // The file has its full length from the beginning.
+        let (len, now) = std::fs::metadata(file).map_or((0, 0), |m| {
+            (m.len(), std::os::unix::fs::MetadataExt::blocks(&m))
+        });
+        if now != written {
+            (written, last) = (now, Instant::now());
+        }
+        if last.elapsed() > crate::patience() || started.elapsed() > crate::write_limit(len) {
+            return Err(VmmError::Io {
+                what: "write the VM's memory to the disk".into(),
+                source: std::io::ErrorKind::TimedOut.into(),
+            });
+        }
+    }
+}
+
 async fn api_ok(sock: &Path, call: &str, body: Option<&str>) -> Result<(), VmmError> {
     let method = if call == "vmm.ping" { "GET" } else { "PUT" };
     let (status, text) = api(sock, method, call, body).await?;
+    accepted(call, status, text)
+}
+
+fn accepted(call: &str, status: u16, text: String) -> Result<(), VmmError> {
     if (200..300).contains(&status) {
         Ok(())
     } else {
@@ -632,67 +667,73 @@ async fn api(
     call: &str,
     body: Option<&str>,
 ) -> Result<(u16, String), VmmError> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let io = VmmError::io(format!("{NAME} API {call}"));
-    let run = async {
-        let mut s = tokio::net::UnixStream::connect(sock).await?;
-        let body = body.unwrap_or("");
-        let mut req = format!(
-            "{method} /api/v1/{call} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\n"
-        );
-        if !body.is_empty() {
-            req.push_str("Content-Type: application/json\r\n");
-        }
-        req.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
-        s.write_all(req.as_bytes()).await?;
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 4096];
-        let (head_end, content_len) = loop {
-            let n = s.read(&mut chunk).await?;
-            if n == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "API closed before a full response",
-                ));
-            }
-            buf.extend_from_slice(&chunk[..n]);
-            if buf.len() > 1 << 20 {
-                return Err(std::io::Error::other("API response too large"));
-            }
-            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                let head = String::from_utf8_lossy(&buf[..i]).to_ascii_lowercase();
-                let len = head
-                    .lines()
-                    .find_map(|l| l.strip_prefix("content-length:"))
-                    .and_then(|v| v.trim().parse::<usize>().ok())
-                    .unwrap_or(0);
-                break (i + 4, len);
-            }
-        };
-        while buf.len() < head_end + content_len {
-            let n = s.read(&mut chunk).await?;
-            if n == 0 {
-                break;
-            }
-            buf.extend_from_slice(&chunk[..n]);
-        }
-        let head = String::from_utf8_lossy(&buf[..head_end]);
-        let status = head
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let end = buf.len().min(head_end + content_len);
-        Ok((
-            status,
-            String::from_utf8_lossy(&buf[head_end..end]).into_owned(),
-        ))
-    };
-    tokio::time::timeout(API_TIMEOUT, run)
+    tokio::time::timeout(API_TIMEOUT, answer(sock, method, call, body))
         .await
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))
         .and_then(|r| r)
-        .map_err(io)
+        .map_err(VmmError::io(format!("{NAME} API {call}")))
+}
+
+/// However long it takes.
+async fn answer(
+    sock: &Path,
+    method: &str,
+    call: &str,
+    body: Option<&str>,
+) -> std::io::Result<(u16, String)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::UnixStream::connect(sock).await?;
+    let body = body.unwrap_or("");
+    let mut req = format!(
+        "{method} /api/v1/{call} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\n"
+    );
+    if !body.is_empty() {
+        req.push_str("Content-Type: application/json\r\n");
+    }
+    req.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+    s.write_all(req.as_bytes()).await?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let (head_end, content_len) = loop {
+        let n = s.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "API closed before a full response",
+            ));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > 1 << 20 {
+            return Err(std::io::Error::other("API response too large"));
+        }
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..i]).to_ascii_lowercase();
+            let len = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            break (i + 4, len);
+        }
+    };
+    while buf.len() < head_end + content_len {
+        let n = s.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let head = String::from_utf8_lossy(&buf[..head_end]);
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let end = buf.len().min(head_end + content_len);
+    Ok((
+        status,
+        String::from_utf8_lossy(&buf[head_end..end]).into_owned(),
+    ))
 }
 
 #[cfg(test)]
@@ -738,5 +779,116 @@ mod tests {
         assert!(args.contains(&"cid=3,socket=/v.sock".to_string()));
         assert!(args.contains(&"quiet".to_string()));
         assert!(args.contains(&"size=0,deflate_on_oom=on,free_page_reporting=on".to_string()));
+    }
+
+    /// A VMM that answers one call after the other, as the real one does: `says` returns after how
+    /// many seconds, and what.
+    fn fake(
+        tag: &str,
+        mut says: impl FnMut(&str) -> (u64, u16, &'static str) + Send + 'static,
+    ) -> (PathBuf, VmHandle) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = std::env::temp_dir().join(format!("pocket-api-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("api.sock");
+        let l = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut buf = vec![0; 4096];
+                let n = s.read(&mut buf).await.unwrap();
+                let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let call = text.split_whitespace().nth(1).unwrap();
+                let (secs, status, body) = says(call.rsplit('/').next().unwrap());
+                tokio::time::sleep(Duration::from_secs(secs)).await;
+                let len = body.len();
+                let a = format!("HTTP/1.1 {status} x\r\nContent-Length: {len}\r\n\r\n{body}");
+                let _ = s.write_all(a.as_bytes()).await;
+            }
+        });
+        let pid = std::process::id();
+        let vm = VmHandle {
+            id: tag.into(),
+            backend: NAME.into(),
+            pid,
+            start_time: process::start_time(pid).unwrap(),
+            vsock_uds: dir.join("vsock.sock"),
+            api_socket: sock,
+            cgroup_unit: None,
+        };
+        (dir, vm)
+    }
+
+    fn driver() -> CloudHypervisor {
+        CloudHypervisor {
+            binary: "/none".into(),
+            version: "54.0".into(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn saving_memory_may_take_longer_than_other_calls() {
+        let (dir, vm) = fake("slow", |_| (25, 204, ""));
+        let dest = dir.join("saved");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("memory-ranges"), [1; 8192]).unwrap();
+        driver().snapshot(&vm, &dest).await.unwrap();
+        assert!(driver().pause(&vm).await.is_err(), "it answers after 25 s");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn saving_memory_goes_on_while_the_file_grows_and_ends_when_it_does_not() {
+        use tokio::time::Instant;
+        let (dir, vm) = fake("stands", |_| (100_000, 204, ""));
+        let dest = dir.join("saved");
+        std::fs::create_dir_all(&dest).unwrap();
+        let file = dest.join("memory-ranges");
+        let f = std::fs::File::create(&file).unwrap();
+        f.set_len(4 << 30).unwrap();
+        let grows = tokio::spawn(async move {
+            for i in 0..10u64 {
+                tokio::time::sleep(Duration::from_secs(40)).await;
+                std::os::unix::fs::FileExt::write_all_at(&f, &[1; 1 << 20], i << 20).unwrap();
+                f.sync_all().unwrap();
+            }
+        });
+        let started = Instant::now();
+        assert!(driver().snapshot(&vm, &dest).await.is_err());
+        assert!(grows.is_finished(), "{:?}", started.elapsed());
+        assert!(started.elapsed() < Duration::from_secs(500));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_vm_is_resumed_until_its_vmm_says_so() {
+        let mut tries = 0;
+        let (dir, vm) = fake("again", move |call| match call {
+            "vm.resume" => {
+                tries += 1;
+                match tries {
+                    1 => (15, 204, ""),
+                    2 | 3 => (0, 500, "busy"),
+                    _ => (0, 204, ""),
+                }
+            }
+            _ => (0, 200, "{\"state\":\"Paused\"}"),
+        });
+        let limit = Duration::from_secs(60);
+        crate::run_again(&driver(), &vm, limit).await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // A call that nobody waited for any more did it.
+        let (dir, vm) = fake("runs", |call| match call {
+            "vm.resume" => (0, 500, "it runs already"),
+            _ => (0, 200, "{\"state\":\"Running\"}"),
+        });
+        crate::run_again(&driver(), &vm, limit).await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let (dir, vm) = fake("never", |_| (0, 500, "no"));
+        assert!(crate::run_again(&driver(), &vm, limit).await.is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

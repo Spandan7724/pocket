@@ -715,11 +715,11 @@ pub async fn snapshot_pocket(
     })?;
     set_private(&staging);
     crate::lifecycle::slim(d, live).await;
-    live.guest
-        .request(HostReq::Seal { account: None })
-        .await
-        .map_err(|e| err(ErrorCode::Guest, format!("seal for the snapshot: {e}")))?;
     let taken = async {
+        live.guest
+            .request(HostReq::Seal { account: None })
+            .await
+            .map_err(|e| err(ErrorCode::Guest, format!("seal for the snapshot: {e}")))?;
         d.backend
             .pause(&live.vm)
             .await
@@ -737,29 +737,18 @@ pub async fn snapshot_pocket(
         Ok::<_, pocket_proto::rpc::RpcError>(snap)
     }
     .await;
-    let resumed = d.backend.resume(&live.vm).await;
-    let mut m = Daemon::meta(&d.again(rec)?);
-    m.restore_generation += 1;
-    let mid = m.machine_id.clone().unwrap_or_else(|| "0".repeat(32));
-    let hook = crate::daemon::restore_hook(
-        &live.guest,
-        &rec.info.name,
-        &mid,
-        m.restore_generation,
-        crate::daemon::Restore::Own,
-    )
-    .await;
-    d.save_meta(&rec.info.id, &m)?;
-    let snap = match (taken, resumed, hook) {
-        (Ok(s), Ok(()), Ok(())) => s,
-        (t, r, h) => {
+    if let Err(e) = &taken {
+        tracing::warn!("{}: its memory was not saved: {}", rec.info.name, e.message);
+    }
+    let goes_on = d.go_on(rec, live).await;
+    let snap = match goes_on.and(taken) {
+        Ok(s) => s,
+        Err(e) => {
             let _ = std::fs::remove_dir_all(&staging);
-            r.map_err(|e| err(ErrorCode::Vmm, e.to_string()))?;
-            h?;
-            t?;
-            unreachable!()
+            return Err(e);
         }
     };
+    let m = Daemon::meta(&d.again(rec)?);
     let meta = TemplateMeta {
         guest_proto: pocket_proto::guest::PROTO_VERSION,
         key: key.to_string(),

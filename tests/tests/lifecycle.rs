@@ -713,3 +713,82 @@ fn memory_a_vm_went_on_from_is_never_used_again() {
         assert!(new(&env, "web").status.success());
     }
 }
+
+/// Stops the VM's process as soon as it writes its memory, as if the disk did not take it.
+fn hibernate_on_a_slow_disk(env: &Env, stands: impl FnOnce(&mut std::process::Child)) -> String {
+    let writes = || {
+        let all = std::fs::read_dir(env.root.join("data/pocket/pockets")).unwrap();
+        let files = all.flatten().flat_map(|vm| std::fs::read_dir(vm.path()));
+        files
+            .flat_map(|f| f.flatten())
+            .any(|f| f.path().join("memory-ranges").exists())
+    };
+    let mut c = env.cmd("pocket");
+    let mut sleeps = c
+        .args(["hibernate", "web"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
+    while !writes() {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let vm = vmms(env)[0];
+    kill(vm, libc::SIGSTOP);
+    stands(&mut sleeps);
+    kill(vm, libc::SIGCONT);
+    let o = sleeps.wait_with_output().unwrap();
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+#[test]
+fn a_slow_disk_does_not_keep_a_vm_from_sleeping() {
+    let Some(env) = env("slow", "") else { return };
+    assert!(new(&env, "web").status.success());
+    env.ok(&["exec", "web", "--", "sh", "-c", "echo kept > /dev/shm/a"]);
+    let said = hibernate_on_a_slow_disk(&env, |_| std::thread::sleep(Duration::from_secs(13)));
+    assert_eq!(state(&env, "web").as_deref(), Some("Hibernated"), "{said}");
+    assert_eq!(
+        env.ok(&["exec", "web", "--", "cat", "/dev/shm/a"]),
+        "kept\n"
+    );
+}
+
+/// The disk stands still for so long that pocket gives up. The VM is never frozen and called running.
+#[test]
+fn a_vm_whose_memory_could_not_be_saved_goes_on() {
+    let Some(env) = env("stuck", "") else { return };
+    let env = env.set("POCKETD_TEST_SAVE_LIMIT", "2s");
+    for n in ["web", "other"] {
+        assert!(new(&env, n).status.success());
+    }
+    env.ok(&["stop", "other"]);
+    env.ok(&["exec", "web", "--", "sh", "-c", "echo kept > /dev/shm/a"]);
+    let memory = ["exec", "web", "--", "cat", "/dev/shm/a"];
+    // The disk comes back while pocket still tries.
+    let said = hibernate_on_a_slow_disk(&env, |_| {
+        wait("giving up", 30, || {
+            env.log().contains("memory was not saved")
+        })
+    });
+    assert!(said.contains("runs on"), "{said}");
+    assert_eq!(state(&env, "web").as_deref(), Some("Running"));
+    assert_eq!(env.ok(&memory), "kept\n");
+    // And only after that.
+    let said = hibernate_on_a_slow_disk(&env, |sleeps| {
+        assert!(!sleeps.wait().unwrap().success());
+        assert_eq!(state(&env, "web").as_deref(), Some("Paused"));
+        // Others are told, and do not wait for that disk.
+        env.ok(&["start", "other"]);
+        let o = env.pocket(&["hibernate", "other"]);
+        let said = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(!o.status.success() && said.contains("web"), "{said}");
+    });
+    assert!(said.contains("paused"), "{said}");
+    assert_eq!(env.ok(&memory), "kept\n");
+    assert_eq!(state(&env, "web").as_deref(), Some("Running"));
+    env.ok(&["hibernate", "web"]);
+    assert_eq!(env.ok(&memory), "kept\n");
+}

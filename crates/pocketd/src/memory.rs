@@ -23,6 +23,8 @@ pub struct Room {
     recent: std::sync::Mutex<HashMap<String, Recent>>,
     /// Held while the memory of a VM is written to the disk.
     saving: tokio::sync::Mutex<()>,
+    /// VMs (id, name) whose memory pocket gave up on while the VMM was still writing it.
+    stuck: std::sync::Mutex<HashMap<String, String>>,
 }
 
 struct Recent {
@@ -143,6 +145,17 @@ pub async fn saving<'a>(
     if let Some(ms) = hold.and_then(|v| pocket_proto::rpc::parse_duration_ms(&v)) {
         tokio::time::sleep(Duration::from_millis(ms)).await;
     }
+    // It may still take disk space, and nobody should wait for a disk that stands still.
+    if let Some(other) = d.room.stuck.lock().unwrap().values().next() {
+        return Err(err(
+            ErrorCode::HostSetup,
+            format!(
+                "the memory of {name} cannot be saved now: the disk still has not taken that of \
+                 {other}"
+            ),
+        )
+        .hint("try again later"));
+    }
     let need = u64::from(memory_mib) + 512;
     let dir = &d.paths.data;
     if let Some(free) = free_disk_mib(dir).filter(|free| *free < need) {
@@ -161,6 +174,28 @@ pub async fn saving<'a>(
         )));
     }
     Ok(turn)
+}
+
+/// Until its VMM answers again, no other memory is saved.
+pub fn stuck(d: &Arc<Daemon>, live: &crate::daemon::Live) {
+    let (id, vm) = (live.id.clone(), live.vm.clone());
+    let mut all = d.room.stuck.lock().unwrap();
+    if all.insert(id.clone(), live.name.clone()).is_some() {
+        return;
+    }
+    drop(all);
+    let weak = Arc::downgrade(d);
+    tokio::spawn(async move {
+        while let Some(d) = weak.upgrade() {
+            let answers = d.backend.adopt(&vm).await;
+            if answers.is_ok() || !pocket_vmm::process::alive(vm.pid, vm.start_time) {
+                d.room.stuck.lock().unwrap().remove(&id);
+                return;
+            }
+            drop(d);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
 }
 
 fn gb(mib: u64) -> String {

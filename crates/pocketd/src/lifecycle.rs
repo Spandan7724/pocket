@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use pocket_proto::guest::HostReq;
-use pocket_proto::rpc::{ErrorCode, PocketInfo, PocketState};
+use pocket_proto::rpc::{ErrorCode, PocketInfo, PocketState, RpcError};
 use pocket_store::PocketRecord;
 use pocket_vmm::{SnapshotRef, StopMode};
 
@@ -29,7 +29,11 @@ impl Daemon {
         let _g = lock.lock().await;
         let live = self.running(&rec)?;
         if !live.paused.load(Ordering::SeqCst) {
-            self.backend.pause(&live.vm).await.map_err(vmm_err)?;
+            if let Err(e) = self.backend.pause(&live.vm).await {
+                // The VMM may still do it later.
+                self.go_on(&rec, &live).await?;
+                return Err(vmm_err(e));
+            }
             live.paused.store(true, Ordering::SeqCst);
             self.set_state(&rec, PocketState::Paused)?;
         }
@@ -95,22 +99,8 @@ impl Daemon {
     async fn resume_live(&self, rec: &PocketRecord, live: &Live) -> R<()> {
         let started = Instant::now();
         self.backend.resume(&live.vm).await.map_err(vmm_err)?;
+        self.unseal(rec, live).await?;
         live.paused.store(false, Ordering::SeqCst);
-        // The guest clock stood still while paused; reseed too, it costs nothing.
-        let mut meta = Self::meta(rec);
-        meta.restore_generation += 1;
-        let mid = meta.machine_id.clone().unwrap_or_default();
-        if !mid.is_empty() {
-            restore_hook(
-                &live.guest,
-                &rec.info.name,
-                &mid,
-                meta.restore_generation,
-                Restore::Own,
-            )
-            .await?;
-            self.save_meta(&rec.info.id, &meta)?;
-        }
         self.send_host_port(live).await;
         let _ = self.db(|s| s.touch(&rec.info.id, now_ms()));
         self.set_state(rec, PocketState::Running)?;
@@ -120,6 +110,67 @@ impl Daemon {
             started.elapsed().as_secs_f64() * 1e3
         );
         Ok(())
+    }
+
+    /// The guest clock stood still while paused; reseed too, it costs nothing.
+    async fn unseal(&self, rec: &PocketRecord, live: &Live) -> R<()> {
+        let mut meta = Self::meta(&self.again(rec)?);
+        meta.restore_generation += 1;
+        let mid = meta
+            .machine_id
+            .get_or_insert_with(|| crate::daemon::hex(&crate::daemon::random_bytes(16)))
+            .clone();
+        restore_hook(
+            &live.guest,
+            &rec.info.name,
+            &mid,
+            meta.restore_generation,
+            Restore::Own,
+        )
+        .await?;
+        self.save_meta(&rec.info.id, &meta)?;
+        Ok(())
+    }
+
+    /// After a VM stood still for something, or was meant to. It runs when this returns `Ok`;
+    /// otherwise it is recorded as paused, and the next use of it tries again.
+    pub(crate) async fn go_on(self: &Arc<Self>, rec: &PocketRecord, live: &Live) -> R<()> {
+        let went = async {
+            pocket_vmm::run_again(&*self.backend, &live.vm, pocket_vmm::patience())
+                .await
+                .map_err(vmm_err)?;
+            self.unseal(rec, live).await
+        }
+        .await;
+        let state = self.again(rec)?.info.state;
+        let Err(e) = went else {
+            live.paused.store(false, Ordering::SeqCst);
+            if state == PocketState::Paused {
+                self.set_state(rec, PocketState::Running)?;
+            }
+            return Ok(());
+        };
+        if !pocket_vmm::process::alive(live.vm.pid, live.vm.start_time) {
+            // That is recorded elsewhere.
+            return Err(e);
+        }
+        live.paused.store(true, Ordering::SeqCst);
+        crate::memory::stuck(self, live);
+        if state != PocketState::Paused {
+            self.set_state(rec, PocketState::Paused)?;
+        }
+        let name = &rec.info.name;
+        Err(err(
+            ErrorCode::Vmm,
+            format!(
+                "VM {name} does not answer, so it is recorded as paused: {}",
+                e.message
+            ),
+        )
+        .hint(format!(
+            "mostly the disk is very slow. Any use of the VM wakes it once it answers; \
+             `pocket stop {name}` ends it and keeps its files"
+        )))
     }
 
     async fn resume_hibernated(
@@ -249,49 +300,50 @@ impl Daemon {
             .hint("VMs with --share-dir or --net full can be paused or stopped, not hibernated"));
         }
         let started = Instant::now();
-        if live.paused.load(Ordering::SeqCst) {
-            self.backend.resume(&live.vm).await.map_err(vmm_err)?;
-            live.paused.store(false, Ordering::SeqCst);
-        }
-        slim(self, &live).await;
-        live.guest
-            .request(HostReq::Seal { account: None })
-            .await
-            .map_err(|e| err(ErrorCode::Guest, format!("seal for hibernation: {e}")))?;
         let dir_name = format!("hibernate-{}", now_ms());
         let dir = self.paths.pocket_dir(&rec.info.id).join(&dir_name);
-        let snap = async {
+        let snap: R<SnapshotRef> = async {
+            if live.paused.load(Ordering::SeqCst) {
+                self.backend.resume(&live.vm).await.map_err(vmm_err)?;
+                live.paused.store(false, Ordering::SeqCst);
+            }
+            slim(self, &live).await;
+            live.guest
+                .request(HostReq::Seal { account: None })
+                .await
+                .map_err(|e| err(ErrorCode::Guest, format!("seal for hibernation: {e}")))?;
             self.backend.pause(&live.vm).await.map_err(vmm_err)?;
             let snap = self.backend.snapshot(&live.vm, &dir).await;
             let snap = snap.map_err(vmm_err)?;
             let disk = self.paths.pocket_dir(&rec.info.id).join("disk.raw");
-            on_disk(&dir, disk).await?;
+            on_disk(&dir, disk, rec.info.memory_mib).await?;
             Ok(snap)
         }
         .await;
         let snap = match snap {
             Ok(s) => s,
             Err(e) => {
+                tracing::warn!("{}: its memory was not saved: {}", rec.info.name, e.message);
                 let _ = std::fs::remove_dir_all(&dir);
-                let _ = self.backend.resume(&live.vm).await;
-                let meta = Self::meta(&rec);
-                if let Some(mid) = &meta.machine_id {
-                    let _ = restore_hook(
-                        &live.guest,
-                        &rec.info.name,
-                        mid,
-                        meta.restore_generation + 1,
-                        Restore::Own,
-                    )
-                    .await;
-                }
-                let _ = self.set_state(&rec, PocketState::Running);
-                return Err(e);
+                self.go_on(&rec, &live).await?;
+                return Err(RpcError {
+                    message: format!(
+                        "VM {} could not be put to sleep and runs on: {}",
+                        rec.info.name, e.message
+                    ),
+                    ..e
+                });
             }
         };
         crate::templates::set_private(&dir);
         live.stopping.store(true, Ordering::SeqCst);
-        let _ = self.backend.stop(&live.vm, StopMode::Kill).await;
+        if let Err(e) = self.backend.stop(&live.vm, StopMode::Kill).await {
+            // The next start ends it first.
+            self.live.lock().unwrap().remove(&rec.info.id);
+            let reason = format!("its process could not be ended for sleep: {e}");
+            self.set_state(&rec, PocketState::Broken { reason })?;
+            return Err(vmm_err(e));
+        }
         self.live.lock().unwrap().remove(&rec.info.id);
         let mut meta = Self::meta(&self.again(&rec)?);
         meta.hibernation = Some((dir_name.clone(), snap.host_fingerprint));
@@ -310,7 +362,7 @@ impl Daemon {
 }
 
 /// Memory and disk of a VM belong together also after a power cut.
-async fn on_disk(dir: &Path, disk: PathBuf) -> R<()> {
+async fn on_disk(dir: &Path, disk: PathBuf, memory_mib: u32) -> R<()> {
     let dir = dir.to_path_buf();
     let sync = move || -> std::io::Result<()> {
         for f in std::fs::read_dir(&dir)? {
@@ -320,9 +372,11 @@ async fn on_disk(dir: &Path, disk: PathBuf) -> R<()> {
         std::fs::File::open(dir.parent().unwrap_or(&dir))?.sync_all()?;
         std::fs::File::open(disk)?.sync_data()
     };
-    tokio::task::spawn_blocking(sync)
+    let limit = pocket_vmm::write_limit(u64::from(memory_mib) << 20);
+    tokio::time::timeout(limit, tokio::task::spawn_blocking(sync))
         .await
-        .map_err(std::io::Error::other)
+        .map_err(|_| std::io::ErrorKind::TimedOut.into())
+        .and_then(|r| r.map_err(std::io::Error::other))
         .and_then(|r| r)
         .map_err(|e| {
             let what = format!("write the VM's memory to the disk: {e}");

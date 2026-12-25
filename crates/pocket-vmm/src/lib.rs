@@ -9,6 +9,7 @@ pub mod vsock;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -174,6 +175,42 @@ pub fn default_backend(binary: PathBuf) -> Result<std::sync::Arc<dyn VmmBackend>
     Ok(std::sync::Arc::new(cloud_hypervisor::CloudHypervisor::new(
         binary,
     )?))
+}
+
+/// How long nothing may happen while a VM's memory is written, and how long the VMM may take to
+/// answer again after that.
+pub fn patience() -> Duration {
+    let test = std::env::var("POCKETD_TEST_SAVE_LIMIT").ok();
+    let secs = test.and_then(|s| s.trim_end_matches('s').parse().ok());
+    Duration::from_secs(secs.unwrap_or(60))
+}
+
+/// The longest that writing `bytes` to a slow disk may take.
+pub fn write_limit(bytes: u64) -> Duration {
+    const SLOWEST_PER_S: u64 = 8 << 20;
+    patience() + Duration::from_secs(bytes / SLOWEST_PER_S)
+}
+
+/// Resumes a VM whose VMM may be busy or fail at first. An error means that it does not run, as
+/// far as anyone can tell.
+pub async fn run_again(
+    backend: &dyn VmmBackend,
+    vm: &VmHandle,
+    limit: Duration,
+) -> Result<(), VmmError> {
+    let end = tokio::time::Instant::now() + limit;
+    loop {
+        let Err(e) = backend.resume(vm).await else {
+            return Ok(());
+        };
+        if !process::alive(vm.pid, vm.start_time) {
+            return Err(VmmError::NotRunning { pid: vm.pid });
+        }
+        if tokio::time::Instant::now() >= end {
+            return Err(e);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
 }
 
 pub trait VmmBackend: Send + Sync {

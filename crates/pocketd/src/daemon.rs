@@ -1802,8 +1802,7 @@ impl Daemon {
             .await
             .map_err(|e| err(ErrorCode::Vmm, e.to_string()))?;
         let copied = pocket_image::disk::clone_disk(&disk, &tmp);
-        self.backend
-            .resume(&live.vm)
+        pocket_vmm::run_again(&*self.backend, &live.vm, pocket_vmm::patience())
             .await
             .map_err(|e| err(ErrorCode::Vmm, e.to_string()))?;
         let logins = Self::meta(&self.find_exact(&live.id)?).stand_ins();
