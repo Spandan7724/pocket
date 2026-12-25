@@ -404,6 +404,10 @@ impl Daemon {
             })?;
             q.remove(i)
         };
+        if decision != Decision::Deny {
+            // Else the beginning of another VM's name would do.
+            self.find_exact(&p.info.pocket)?;
+        }
         if let ApprovalWhat::Network { host, port, .. } = &p.info.what
             && decision != Decision::Deny
         {
