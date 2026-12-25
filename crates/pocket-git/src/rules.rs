@@ -211,17 +211,12 @@ pub fn runs_by_itself(path: &RelPath, kind: Kind) -> Option<&'static str> {
     {
         return Some("CI runs it after a push, with your repository's secrets");
     }
-    if [
-        "mise.toml",
-        ".mise.toml",
-        "mise.local.toml",
-        ".tool-versions",
-        "devenv.nix",
-        "flake.nix",
-    ]
-    .contains(&name)
-        || is(".config/mise/config.toml")
-        || is(".mise/config.toml")
+    if [".tool-versions", "devenv.nix", "flake.nix"].contains(&name)
+        || (name.ends_with(".toml")
+            && (name.starts_with("mise.")
+                || name.starts_with(".mise.")
+                || has("mise")
+                || has(".mise")))
         || is(".cargo/config.toml")
         || is(".cargo/config")
     {
@@ -316,6 +311,10 @@ mod tests {
             ".claude/settings.json",
             ".mcp.json",
             "mise.toml",
+            ".mise.local.toml",
+            ".config/mise.toml",
+            "mise/config.toml",
+            "web/.config/mise/conf.d/a.toml",
             ".gitattributes",
             "web/.vscode/settings.json",
             ".mu/config.json",
@@ -327,6 +326,7 @@ mod tests {
             "src/main.rs",
             "README.md",
             "tasks.json",
+            "promise.toml",
             "docs/workflows/a.md",
             "claude.md",
         ] {

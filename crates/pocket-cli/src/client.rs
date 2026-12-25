@@ -129,8 +129,8 @@ impl Client {
         }
     }
 
-    /// Waits until no pocketd holds the daemon lock.
-    pub fn wait_daemon_gone(timeout: Duration) -> bool {
+    /// Waits until the pocketd with `pid` is gone. Another command may start the next one at once.
+    pub fn wait_daemon_gone(pid: Option<i32>, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let path = runtime_dir().join("pocketd.lock");
         loop {
@@ -142,7 +142,8 @@ impl Client {
                 }
                 Err(_) => true,
             };
-            if free {
+            let next = pid.is_some() && Client::listener_pid().is_some_and(|p| Some(p) != pid);
+            if free || next {
                 return true;
             }
             if Instant::now() > deadline {

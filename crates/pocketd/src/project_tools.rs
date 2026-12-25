@@ -41,6 +41,7 @@ const FILES: &[(&str, Part)] = &[
     ("mise.toml", Part::All),
     (".mise.toml", Part::All),
     ("mise.local.toml", Part::All),
+    (".mise.local.toml", Part::All),
     ("mise/config.toml", Part::All),
     (".mise/config.toml", Part::All),
     (".config/mise.toml", Part::All),
@@ -103,13 +104,25 @@ fn part(file: &Path, part: &Part) -> Option<Vec<u8>> {
     }
 }
 
-/// Name and hash of everything in `folder`, and in `at` below it, that asks for tools.
+/// `top` and every folder from there down to `at`: version files hold for what is below them.
+fn between<'a>(top: &'a Path, at: Option<&'a Path>) -> Vec<&'a Path> {
+    let at = at.filter(|a| a.starts_with(top)).unwrap_or(top);
+    let mut dirs: Vec<_> = at.ancestors().take_while(|d| d.starts_with(top)).collect();
+    dirs.reverse();
+    dirs
+}
+
+/// The same for a VM, where the project is in `top`.
+pub fn dirs_inside(top: &str, at: &str) -> Vec<String> {
+    let dirs = between(Path::new(top), Some(Path::new(at)));
+    dirs.iter().map(|d| d.display().to_string()).collect()
+}
+
+/// Name and hash of everything from `folder` down to `at` that asks for tools.
 pub fn wishes(folder: &Path, at: Option<&Path>) -> Vec<(String, String)> {
     use sha2::Digest;
-    let mut dirs = vec![folder];
-    dirs.extend(at.filter(|a| *a != folder && a.starts_with(folder)));
     let mut out = vec![];
-    for d in dirs {
+    for d in between(folder, at) {
         for (name, what) in FILES {
             if let Some(b) = part(&d.join(name), what) {
                 let below = d.strip_prefix(folder).unwrap_or(d).join(name);
@@ -142,15 +155,14 @@ pub async fn check(
     }
     let live = d.running(&rec)?;
     let inside = d.dir_inside(&live, at).await?;
-    let mut dirs = vec![live.dir.clone()];
-    dirs.extend((inside != live.dir).then_some(inside));
+    let dirs = dirs_inside(&live.dir, &inside);
     ensure(&live, &dirs, progress).await;
     Ok(())
 }
 
-/// Installs what the VM lacks for the projects in `dirs`. Whether it installed something and
-/// nothing failed: a VM without a tool is still a VM, so a failure is only told.
-pub async fn ensure(live: &Live, dirs: &[String], progress: &(dyn Fn(&str) + Send + Sync)) -> bool {
+/// Installs what the VM lacks for the projects in `dirs`. A VM without a tool is still a VM, so
+/// a failure is only told.
+pub async fn ensure(live: &Live, dirs: &[String], progress: &(dyn Fn(&str) + Send + Sync)) -> Done {
     // The profile has the PATH and the certificates of a shell there.
     let start = "[ -r /etc/profile ] && . /etc/profile >/dev/null 2>&1; \
                  command -v mise >/dev/null 2>&1 || exit 0; exec /usr/local/bin/node - \"$@\"";
@@ -183,8 +195,15 @@ pub async fn ensure(live: &Live, dirs: &[String], progress: &(dyn Fn(&str) + Sen
     });
     let why = match tokio::time::timeout(LIMIT, lines).await {
         Ok(Ok(out)) => match out.status.code() {
-            0 | 11 => return false,
-            10 => return true,
+            0 => return Done::default(),
+            c @ 21..=27 => {
+                let has = |flag| (c - 20) & flag != 0;
+                return Done {
+                    installed: has(1),
+                    refused: has(2),
+                    passing: has(4),
+                };
+            }
             c => format!("status {c} {}", out.stderr_text().trim()),
         },
         Ok(Err(e)) => e.to_string(),
@@ -194,8 +213,34 @@ pub async fn ensure(live: &Live, dirs: &[String], progress: &(dyn Fn(&str) + Sen
     progress(&format!(
         "warning: the project's tools could not be checked: {why}"
     ));
-    false
+    Done {
+        passing: true,
+        ..Done::default()
+    }
 }
+
+#[derive(Clone, Copy, Default)]
+pub struct Done {
+    pub installed: bool,
+    /// Something cannot be installed; the VM remembers that.
+    pub refused: bool,
+    /// Something could not be installed this time.
+    pub passing: bool,
+}
+
+impl Done {
+    /// A template of this VM saves the next one work.
+    pub fn worth_keeping(self) -> bool {
+        self.installed || self.refused
+    }
+
+    pub fn incomplete(self) -> bool {
+        self.refused || self.passing
+    }
+}
+
+/// How long a template that lacks a tool is used; as long as `PATIENCE` in the script.
+pub const INCOMPLETE_FOR: Duration = Duration::from_secs(3600);
 
 #[cfg(test)]
 mod tests {
@@ -231,6 +276,14 @@ mod tests {
         put("web/.nvmrc", "22\n");
         let web = wishes(&d, Some(&d.join("web")));
         assert!(web.iter().any(|(n, _)| n == "web/.nvmrc"), "{web:?}");
+        // So does every folder on the way there.
+        std::fs::create_dir_all(d.join("web/src/a")).unwrap();
+        assert_eq!(wishes(&d, Some(&d.join("web/src/a"))), web);
+        assert_eq!(
+            dirs_inside("/p/x", "/p/x/a/b"),
+            ["/p/x", "/p/x/a", "/p/x/a/b"]
+        );
+        assert_eq!(dirs_inside("/p/x", "/p/xy"), ["/p/x"]);
         assert_eq!(wishes(&d, Some(Path::new("/etc"))).len(), 3);
         std::os::unix::fs::symlink("/etc/passwd", d.join(".nvmrc")).unwrap();
         let fifo = std::ffi::CString::new(d.join(".ruby-version").to_str().unwrap()).unwrap();

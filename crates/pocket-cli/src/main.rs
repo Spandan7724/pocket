@@ -935,9 +935,10 @@ fn run(cli: Cli) -> Result<u8> {
         }
         Cmd::Daemon { cmd } => match cmd {
             DaemonCmd::Stop => {
+                let pid = Client::listener_pid();
                 if let Some(mut c) = Client::connect_existing() {
                     c.request(Request::DaemonStop)?;
-                } else if let Some(pid) = Client::listener_pid() {
+                } else if let Some(pid) = pid {
                     // A pocketd of another RPC version; SIGTERM is its clean shutdown too.
                     // SAFETY: plain kill(2) on a pid owned by our uid.
                     unsafe { libc::kill(pid, libc::SIGTERM) };
@@ -945,7 +946,7 @@ fn run(cli: Cli) -> Result<u8> {
                     println!("pocketd is not running");
                     return Ok(0);
                 }
-                if !Client::wait_daemon_gone(std::time::Duration::from_secs(10)) {
+                if !Client::wait_daemon_gone(pid, std::time::Duration::from_secs(10)) {
                     return Err(CliError::daemon("pocketd did not exit within 10 s"));
                 }
                 println!("pocketd stopped");

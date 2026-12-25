@@ -717,9 +717,13 @@ impl Daemon {
         let base_key = crate::templates::base_key(self, &layers, shape, account.as_ref());
         // Between commits there is no state to come back to in a repository without any.
         let cacheable = repo.as_ref().is_none_or(|r| r.head.is_some());
-        // A template holds the secrets that were included when it was made.
+        // A template holds the secrets that were included when it was made, and a repository or not.
+        let kind = if repo.is_some() { "git" } else { "plain" };
         let at = [
-            &[project_path.clone().unwrap_or_else(|| "/work".into())][..],
+            &[
+                project_path.clone().unwrap_or_else(|| "/work".into()),
+                kind.into(),
+            ][..],
             &included,
         ]
         .concat()
@@ -747,6 +751,9 @@ impl Daemon {
             .as_ref()
             .filter(|_| snapshot_eligible && cacheable)
             .map(|s| crate::templates::project_key(&base_key, s, &at));
+        if let Some((disk, _)) = &project_disk {
+            crate::templates::expire(self, disk, project_key.as_deref());
+        }
         let made = project_disk.as_ref().is_some_and(|(p, _)| p.exists())
             || project_key
                 .as_deref()
@@ -967,20 +974,19 @@ impl Daemon {
                     progress(&format!("note: {n}"));
                 }
             }
-            let mut installed = false;
+            let mut tools = crate::project_tools::Done::default();
             if !wishes.is_empty() {
                 progress("checking the project's tools");
-                let mut dirs = vec![live.dir.clone()];
                 let at = self.dir_inside(&live, req.start_in.as_deref()).await?;
-                dirs.extend((at != live.dir).then_some(at));
-                installed = crate::project_tools::ensure(&live, &dirs, progress).await;
+                let dirs = crate::project_tools::dirs_inside(&live.dir, &at);
+                tools = crate::project_tools::ensure(&live, &dirs, progress).await;
             }
             let setup = req.setup.as_ref().filter(|_| !from_template);
             if let Some(setup) = setup {
                 progress(&format!("running setup: {}", setup.command));
                 run_setup(&live, setup).await?;
             }
-            if setup.is_some() || (installed && !from_template) {
+            if setup.is_some() || (tools.worth_keeping() && !from_template) {
                 let copied = Self::meta(&self.find(&name)?).copied_in();
                 if let (Some(what), Some(_), Some(_)) = (&copied, template, setup) {
                     progress(&format!(
@@ -992,9 +998,11 @@ impl Daemon {
                     let snapshot = project_key
                         .as_ref()
                         .map(|k| (k.as_str(), shape, &layers, preset.as_str()));
-                    self.build_template(&live, tpl, key, snapshot).await?;
+                    self.build_template(&live, tpl, key, snapshot, tools.incomplete())
+                        .await?;
                 }
             }
+            crate::provision::settings(self, &live).await?;
             if req.kind.is_leased() {
                 return Ok(());
             }
@@ -1543,6 +1551,7 @@ impl Daemon {
         tpl: &Path,
         key: &str,
         snapshot: Option<(&str, crate::templates::Shape, &Layers, &str)>,
+        incomplete: bool,
     ) -> R<()> {
         // The stand-ins of its logins stay, for this VM goes on with them; the template says
         // which ones they are.
@@ -1557,7 +1566,7 @@ impl Daemon {
         if let Some((pkey, shape, layers, preset)) = snapshot {
             let rec = self.find(&live.name)?;
             match crate::templates::snapshot_pocket(
-                self, live, &rec, pkey, shape, layers, preset, "project", None,
+                self, live, &rec, pkey, shape, layers, preset, "project", None, incomplete,
             )
             .await
             {
@@ -1589,7 +1598,7 @@ impl Daemon {
             .map_err(|e| err(ErrorCode::Vmm, e.to_string()))?;
         let logins = Self::meta(&self.find(&live.name)?).stand_ins();
         let saved = copied.map_err(|e| e.to_string()).and_then(|m| {
-            crate::templates::publish_disk(&tmp, tpl, &logins)
+            crate::templates::publish_disk(&tmp, tpl, &logins, incomplete)
                 .map(|()| m)
                 .map_err(|e| e.to_string())
         });
@@ -1766,6 +1775,7 @@ impl Daemon {
         let rec = self.with_wanted(rec)?;
         let live = self.boot(&rec, &layers, Launch::Cold).await?;
         self.db(|s| s.set_image_digest(&rec.info.id, &layers.base.digest))?;
+        crate::provision::settings(self, &live).await?;
         self.first_session(&rec, &live, t).await?;
         self.set_state(&rec, PocketState::Running)?;
         Ok(self.info(self.find(&rec.info.name)?))
@@ -2207,7 +2217,7 @@ pub fn template_key(
 ) -> String {
     use sha2::Digest;
     let mut h = sha2::Sha256::new();
-    h.update(b"pocket-project-template-v3\0");
+    h.update(b"pocket-project-template-v4\0");
     h.update(dir.as_bytes());
     h.update(b"\0");
     h.update(image.as_bytes());

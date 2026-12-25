@@ -53,6 +53,9 @@ pub struct TemplateMeta {
     /// The stand-ins for logins in its files. They belong to the VM it was made of.
     #[serde(default)]
     pub logins: Vec<crate::logins::Given>,
+    /// A tool that its project asks for could not be installed.
+    #[serde(default)]
+    pub incomplete: bool,
 }
 
 pub struct Template {
@@ -420,6 +423,7 @@ async fn build(
             built_at: now_ms(),
             project_path: None,
             logins: vec![],
+            incomplete: false,
         };
         std::fs::write(
             staging.join("meta.json"),
@@ -541,12 +545,37 @@ fn logins_file(disk: &Path) -> PathBuf {
     disk.with_extension("logins.json")
 }
 
-/// Makes `tmp` the disk template `disk`. The list goes first and neither is ever replaced: of two
+/// There while the disk template `disk` lacks a tool that could not be installed.
+fn incomplete_mark(disk: &Path) -> PathBuf {
+    disk.with_extension("incomplete")
+}
+
+/// Removes the templates of a project that lack a tool once it is time to try again.
+pub fn expire(d: &Daemon, disk: &Path, key: Option<&str>) {
+    let limit = crate::project_tools::INCOMPLETE_FOR;
+    let mark = incomplete_mark(disk);
+    let made = std::fs::metadata(&mark).and_then(|m| m.modified());
+    if made.is_ok_and(|t| t.elapsed().is_ok_and(|a| a > limit)) {
+        for f in [disk, &logins_file(disk), &mark] {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+    if let Some(t) = key.and_then(|k| read(d, k))
+        && t.meta.incomplete
+        && now_ms().saturating_sub(t.meta.built_at) > limit.as_millis() as u64
+    {
+        let _ = std::fs::remove_dir_all(&t.dir);
+        let _ = d.db(|s| s.delete_template(&t.meta.key));
+    }
+}
+
+/// Makes `tmp` the disk template `disk`. The list goes first and nothing is ever replaced: of two
 /// VMs that built the same template, the list of one must not end up with the files of the other.
 pub fn publish_disk(
     tmp: &Path,
     disk: &Path,
     logins: &[crate::logins::Given],
+    incomplete: bool,
 ) -> std::io::Result<()> {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -554,6 +583,12 @@ pub fn publish_disk(
         return std::fs::remove_file(tmp);
     }
     crate::provision::write_private(&logins_file(disk), &serde_json::to_vec(logins)?)?;
+    let mark = incomplete_mark(disk);
+    if incomplete {
+        std::fs::write(&mark, "")?;
+    } else if mark.exists() {
+        std::fs::remove_file(&mark)?;
+    }
     std::fs::rename(tmp, disk)
 }
 
@@ -572,7 +607,7 @@ pub fn logins_in(disk: &Path) -> R<Vec<crate::logins::Given>> {
 pub fn project_key(base_key: &str, setup: &pocket_proto::rpc::Setup, dir: &str) -> String {
     use sha2::Digest;
     let mut h = sha2::Sha256::new();
-    for part in [FORMAT, "project-2", base_key, dir, &setup.command] {
+    for part in [FORMAT, "project-3", base_key, dir, &setup.command] {
         h.update(part.as_bytes());
         h.update(b"\0");
     }
@@ -599,6 +634,7 @@ pub async fn snapshot_pocket(
     preset: &str,
     kind: &str,
     name: Option<&str>,
+    incomplete: bool,
 ) -> R<()> {
     let started = std::time::Instant::now();
     let staging = d.paths.templates().join(format!(
@@ -671,6 +707,7 @@ pub async fn snapshot_pocket(
         built_at: now_ms(),
         project_path: m.project_path.clone(),
         logins: m.stand_ins(),
+        incomplete,
     };
     let result = (|| {
         std::fs::write(
@@ -715,7 +752,14 @@ pub async fn snapshot_pocket(
         })
     })?;
     if let Ok(all) = d.db(|s| s.templates()) {
-        for t in all.iter().filter(|t| t.family == family && t.key != key) {
+        // A folder below may ask for other tools than the top: both keep theirs.
+        let stay = if kind == "project" { 3 } else { 0 };
+        let mut others: Vec<_> = all
+            .iter()
+            .filter(|t| t.family == family && t.key != key)
+            .collect();
+        others.sort_by_key(|t| std::cmp::Reverse(t.last_used_at));
+        for t in others.into_iter().skip(stay) {
             let _ = std::fs::remove_dir_all(dir(d, &t.key));
             let _ = d.db(|s| s.delete_template(&t.key));
             tracing::info!("template {}: replaced by {key}", t.key);
@@ -787,6 +831,7 @@ pub async fn save(d: &Arc<Daemon>, pocket: &str, name: &str) -> R<pocket_proto::
         &rec.info.preset,
         "saved",
         Some(name),
+        false,
     )
     .await?;
     let all = d.db(|s| s.templates())?;
@@ -848,7 +893,7 @@ mod disk_tests {
                 let (tmp, disk, g) = (d.join(n), disk.clone(), given(n));
                 s.spawn(move || {
                     std::fs::write(&tmp, n).unwrap();
-                    publish_disk(&tmp, &disk, &[g]).unwrap();
+                    publish_disk(&tmp, &disk, &[g], false).unwrap();
                 });
             }
         });

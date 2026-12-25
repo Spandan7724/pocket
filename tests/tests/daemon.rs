@@ -550,3 +550,36 @@ fn old_image_versions_are_removed_automatically_and_by_gc() {
     assert!(env.ok(&["gc"]).contains("nothing to remove"));
     env.ok(&["daemon", "stop"]);
 }
+
+/// Someone's next command may start a new pocketd before `daemon stop` looks again.
+#[test]
+fn stop_is_done_although_the_next_command_starts_pocketd_again() {
+    let Some(a) = kvm_or_skip() else { return };
+    let env = Env::new("stop-again", a.system.parent().unwrap());
+    env.ok(&["ls"]);
+    let over = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                while !over.load(std::sync::atomic::Ordering::SeqCst) {
+                    let _ = env.cmd("pocket").arg("ls").output();
+                }
+            });
+        }
+        let stops: Vec<_> = (0..5)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                let o = env.cmd("pocket").args(["daemon", "stop"]).output();
+                (o.unwrap(), t.elapsed())
+            })
+            .collect();
+        over.store(true, std::sync::atomic::Ordering::SeqCst);
+        for (o, took) in stops {
+            let err = String::from_utf8_lossy(&o.stderr).into_owned();
+            assert!(
+                !err.contains("did not exit") && took.as_secs() < 5,
+                "{took:?}: {err}"
+            );
+        }
+    });
+}

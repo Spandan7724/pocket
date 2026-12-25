@@ -299,14 +299,23 @@ pub async fn provision(
         )
         .await?;
     }
-    if !meta.provisioned {
-        if meta.sync_config {
-            crate::agentcfg::copy_in(d, guest, rec, meta, hooks).await?;
-            shell_settings(d, guest, rec, meta).await?;
-        }
-        meta.provisioned = true;
-    }
     Ok(())
+}
+
+/// The user's own agent and shell settings, once. Not part of a boot: a project's template is
+/// made before, for its other VMs may not be meant to have them.
+pub async fn settings(d: &Arc<Daemon>, live: &crate::daemon::Live) -> R<()> {
+    let rec = d.find(&live.name)?;
+    let mut meta = Daemon::meta(&rec);
+    if meta.provisioned {
+        return Ok(());
+    }
+    if meta.sync_config {
+        crate::agentcfg::copy_in(d, &live.guest, &rec, &meta, &live.hooks).await?;
+        shell_settings(d, &live.guest, &rec, &meta).await?;
+    }
+    meta.provisioned = true;
+    d.save_meta(&live.id, &meta)
 }
 
 /// VMs made earlier have the host's identity in their repository, where it hides the one from

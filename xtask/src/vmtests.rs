@@ -114,6 +114,18 @@ const LARGE: &[(&str, Need)] = &[
         "project_tools::an_agent_keeps_its_own_node_in_an_old_project",
         need(1500, 3000),
     ),
+    (
+        "project_tools::throw_away_vms_do_not_get_settings_through_a_template",
+        need(3000, 2300),
+    ),
+    (
+        "project_tools::one_version_for_all_folders_and_the_users_choice_stays",
+        need(1500, 2300),
+    ),
+    (
+        "project_tools::tools_come_through_the_dev_profile_and_a_chosen_java_stays",
+        need(1500, 2300),
+    ),
 ];
 /// Enough for any other test.
 const USUAL: Need = need(750, 750);
