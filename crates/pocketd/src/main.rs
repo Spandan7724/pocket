@@ -114,15 +114,38 @@ fn git_bridge(args: &[String]) -> ExitCode {
     }
 }
 
+/// `mkfs.ext4` lies where Debian has no PATH for users.
+fn find_admin_tools() {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs: Vec<_> = std::env::split_paths(&path).collect();
+    for d in ["/usr/sbin", "/sbin"].map(std::path::PathBuf::from) {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    if let Ok(p) = std::env::join_paths(dirs) {
+        // SAFETY: nothing else runs yet.
+        unsafe { std::env::set_var("PATH", p) };
+    }
+}
+
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().collect();
     if argv.get(1).map(String::as_str) == Some("git-bridge") {
         return git_bridge(&argv[2..]);
     }
+    find_admin_tools();
     let foreground = std::env::args().any(|a| a == "--foreground");
     if std::env::args().any(|a| a == "--version") {
         println!("pocketd {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
+    }
+    if argv.get(1).map(String::as_str) == Some("--base-version") {
+        println!("{}", presets::key_of_base());
+        return ExitCode::SUCCESS;
+    }
+    if !foreground {
+        pocket_vmm::cgroup::own_scope();
     }
     let paths = paths::Paths::from_env();
     if let Err(e) = paths.ensure() {
@@ -161,6 +184,12 @@ fn main() -> ExitCode {
     // An apply that is writing files gets to its end; a download would not end for long.
     rt.shutdown_timeout(std::time::Duration::from_secs(4));
     code
+}
+
+async fn session_ends() -> bool {
+    let test = cfg!(debug_assertions) && std::env::var_os("POCKETD_TEST_LOGOUT").is_some();
+    let ends = tokio::task::spawn_blocking(pocket_vmm::cgroup::session_ends);
+    test || ends.await.unwrap_or(false)
 }
 
 async fn run(paths: paths::Paths) -> ExitCode {
@@ -216,11 +245,18 @@ async fn run(paths: paths::Paths) -> ExitCode {
         _ = term.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
     }
-    // VMs keep running in their own scopes; the next pocketd re-adopts them.
-    tracing::info!("pocketd stopping; VMs keep running");
     server.abort();
     api.abort();
-    pool::drain(&d).await;
+    if session_ends().await {
+        tracing::info!("the user logs out: ending all VMs");
+        pocket_vmm::cgroup::leaving();
+        pool::drain(&d).await;
+        d.stop_all().await;
+    } else {
+        // VMs keep running in their own scopes; the next pocketd re-adopts them.
+        tracing::info!("pocketd stopping; VMs keep running");
+        pool::drain(&d).await;
+    }
     d.detach_all();
     let _ = std::fs::remove_file(&sock);
     let _ = std::fs::remove_file(&api_sock);

@@ -2339,6 +2339,22 @@ impl Daemon {
     }
 
     /// Stops every live VM's supervision without stopping VMs (daemon shutdown).
+    /// Before the computer goes down or the user logs out. systemd gives 90 s.
+    pub async fn stop_all(self: &Arc<Self>) {
+        let all: Vec<String> = self.live.lock().unwrap().keys().cloned().collect();
+        let mut stopping = tokio::task::JoinSet::new();
+        for id in all {
+            let d = self.clone();
+            stopping.spawn(async move {
+                if let Err(e) = d.stop(&id).await {
+                    tracing::warn!("{id}: not stopped cleanly: {}", e.message);
+                }
+            });
+        }
+        let done = async { while stopping.join_next().await.is_some() {} };
+        let _ = tokio::time::timeout(Duration::from_secs(60), done).await;
+    }
+
     pub fn detach_all(&self) {
         for (_, l) in self.live.lock().unwrap().drain() {
             l.stopping.store(true, Ordering::SeqCst);

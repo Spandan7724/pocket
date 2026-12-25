@@ -1,6 +1,8 @@
 //! What a stop does to the programs in a VM: those that save their work on SIGTERM get the time
 //! for it, a shell at its prompt costs none, and nothing can refuse.
 
+use std::path::Path;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use pocket_proto::guest::{HostReq, PtySize, Reply};
@@ -132,4 +134,102 @@ fn bash_keeps_its_history_and_lets_its_program_save() {
         env.ok(&["exec", "b", "--", "sh", "-c", read]),
         "all of it\n1\n"
     );
+}
+
+/// Bash misses a hangup now and then, when it comes just before the prompt.
+#[test]
+fn a_shell_that_misses_the_first_hangup_still_saves() {
+    let Some(a) = kvm_or_skip() else { return };
+    let env = Env::new("hangup", a.system.parent().unwrap());
+    env.ok(&["new", "h", "--no-repo", "--detach"]);
+    let shell = "trap '' TERM; n=0; trap 'n=$((n+1)); [ $n -lt 2 ] || { echo $n > ~/saved; exit; }' HUP; \
+                 echo up > ~/up; while :; do sleep 0.01; done";
+    env.ok(&[
+        "exec",
+        "h",
+        "--",
+        "bash",
+        "-c",
+        &format!("({shell}) >/dev/null 2>&1 &"),
+    ]);
+    let ready = "until [ -e ~/up ]; do sleep 0.05; done";
+    env.ok(&["exec", "h", "--", "bash", "-c", ready]);
+    env.ok(&["stop", "h"]);
+    env.ok(&["start", "h"]);
+    let read = "cat ~/saved";
+    assert_eq!(env.ok(&["exec", "h", "--", "sh", "-c", read]), "2\n");
+}
+
+/// At a logout, and when the computer goes down, systemd ends all that is the user's: pocketd
+/// first, which has the VMs write their files and power off.
+#[test]
+fn a_logout_costs_no_files() {
+    let Some(a) = kvm_or_skip() else { return };
+    let env = Env::new("logout", a.system.parent().unwrap()).set("POCKETD_TEST_LOGOUT", "1");
+    let host = env.root.join("shared");
+    std::fs::create_dir_all(&host).unwrap();
+    let share = format!("{}:/mnt/shared", host.display());
+    env.ok(&[
+        "new",
+        "awake",
+        "--no-repo",
+        "--detach",
+        "--share-dir",
+        &share,
+    ]);
+    env.ok(&["new", "paused", "--no-repo", "--detach"]);
+    // Written, but only to the memory of the VM.
+    let write = "sudo sh -c 'echo 90000 > /proc/sys/vm/dirty_writeback_centisecs; \
+                 echo 90000 > /proc/sys/vm/dirty_expire_centisecs'; echo kept > ~/note";
+    for vm in ["awake", "paused"] {
+        env.ok(&["exec", vm, "--", "sh", "-c", write]);
+    }
+    let last = "(trap 'echo saved > /mnt/shared/last; exit' TERM; echo > ~/up; \
+                while :; do sleep 0.05; done) >/dev/null 2>&1 &";
+    env.ok(&["exec", "awake", "--", "sh", "-c", last]);
+    env.ok(&[
+        "exec",
+        "awake",
+        "--",
+        "sh",
+        "-c",
+        "until [ -e ~/up ]; do sleep 0.05; done",
+    ]);
+    env.ok(&["pause", "paused"]);
+
+    let pid = env.daemon_pid();
+    let group = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+    assert!(group.contains("/pocketd.slice/"), "not of its own: {group}");
+    let units = Command::new("systemctl")
+        .args(["--user", "show", "-p", "Before", "pocket-awake-*.scope"])
+        // SAFETY: getuid has no preconditions.
+        .env(
+            "XDG_RUNTIME_DIR",
+            format!("/run/user/{}", unsafe { libc::getuid() }),
+        )
+        .output()
+        .unwrap();
+    let units = String::from_utf8_lossy(&units.stdout).into_owned();
+    assert!(units.contains("pocketd.slice"), "{units}");
+    // SAFETY: plain kill(2) on the daemon of this test.
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    let end = Instant::now() + Duration::from_secs(20);
+    while Path::new(&format!("/proc/{pid}")).exists() {
+        assert!(Instant::now() < end, "pocketd did not end");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        std::fs::read_to_string(host.join("last")).unwrap(),
+        "saved\n"
+    );
+    for p in env.json(&["ls"]).as_array().unwrap() {
+        assert_eq!(p["state"], "Stopped", "{p}");
+    }
+    for vm in ["awake", "paused"] {
+        env.ok(&["start", vm]);
+        assert_eq!(
+            env.ok(&["exec", vm, "--", "sh", "-c", "cat ~/note"]),
+            "kept\n"
+        );
+    }
 }

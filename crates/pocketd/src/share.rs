@@ -150,7 +150,7 @@ pub async fn start_virtiofsd(
     // no sandbox only where namespaces are unavailable.
     for sandbox in ["namespace", "none"] {
         let _ = std::fs::remove_file(&sock);
-        let mut c = tokio::process::Command::new(&bin);
+        let mut c = tokio::process::Command::from(pocket_vmm::cgroup::helper(&bin));
         c.arg("--socket-path")
             .arg(&sock)
             .arg("--shared-dir")

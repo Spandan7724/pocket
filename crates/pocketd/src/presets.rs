@@ -153,6 +153,11 @@ fn key(p: &Preset) -> String {
     hex(&h.finalize())
 }
 
+/// For `cargo xtask release`, which publishes that image.
+pub fn key_of_base() -> String {
+    find(BASE).map(key).unwrap_or_default()
+}
+
 /// The digest new pockets of a built-in preset use (`None` for unknown names).
 pub fn current_digest(name: &str) -> Option<String> {
     find(name).map(|p| format!("sha256:{}", key(p)))

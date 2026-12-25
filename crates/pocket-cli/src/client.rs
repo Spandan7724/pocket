@@ -39,6 +39,8 @@ pub struct Client {
     s: UnixStream,
     next_id: u64,
     pub daemon_version: String,
+    /// Print pocketd's notes, also for requests that show no progress.
+    notes: bool,
 }
 
 fn uid() -> u32 {
@@ -103,12 +105,27 @@ impl Client {
                 s,
                 next_id: 1,
                 daemon_version,
+                notes: false,
             }),
             DaemonMsg::Response { result: Err(e), .. } => Err(e.into()),
             other => Err(CliError::daemon(format!(
                 "unexpected handshake reply {other:?}"
             ))),
         }
+    }
+
+    /// For commands that talk to a person, unlike the dashboard, which draws on the screen.
+    pub fn connect_aloud() -> Result<Client> {
+        let mut c = Client::connect()?;
+        c.notes = true;
+        if c.daemon_version != env!("CARGO_PKG_VERSION") {
+            eprintln!(
+                "note: pocketd {} still runs; `pocket daemon stop` switches to {} (VMs keep running)",
+                c.daemon_version,
+                env!("CARGO_PKG_VERSION")
+            );
+        }
+        Ok(c)
     }
 
     /// Connects, starting pocketd if nothing listens yet.
@@ -225,7 +242,12 @@ impl Client {
     }
 
     pub fn request(&mut self, req: Request) -> Result<Response> {
-        self.request_with(req, |_| {})
+        let notes = self.notes;
+        self.request_with(req, |s| {
+            if notes && s.starts_with("note: ") {
+                eprintln!("{s}");
+            }
+        })
     }
 
     pub fn subscribe(&mut self, topics: Vec<Topic>) -> Result<()> {

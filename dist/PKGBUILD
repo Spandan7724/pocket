@@ -1,0 +1,26 @@
+# Maintainer: Spandan Chavan
+pkgname=pocketvm-bin
+pkgver=@PKGVER@
+pkgrel=1
+pkgdesc="Virtual machines for projects, coding agents and programs, each in under a second"
+arch=('x86_64')
+url="https://github.com/Spandan7724/pocket"
+license=('Apache-2.0')
+depends=('erofs-utils' 'e2fsprogs' 'git')
+optdepends=('virtiofsd: share host folders with a VM'
+            'passt: full network of a VM'
+            'libsecret: keep secrets in the desktop keyring'
+            'openssh: pocket ssh')
+provides=('pocketvm')
+conflicts=('pocketvm')
+options=('!strip')
+source=("@URL@/@VERSION@/pocketvm-@VERSION@-x86_64-linux.tar.gz")
+sha256sums=('@SHA256_x86_64@')
+
+package() {
+  cd "pocketvm-@VERSION@-x86_64-linux"
+  install -Dm755 -t "$pkgdir/usr/bin" bin/pocket bin/pocketd
+  install -d "$pkgdir/usr/share"
+  cp -R share/pocket "$pkgdir/usr/share/pocket"
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE NOTICE
+}

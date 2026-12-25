@@ -1,66 +1,58 @@
-//! `cargo xtask release`: builds the release artifacts locally into `target/dist/` —
-//! static x86_64 and aarch64 binaries, tarballs (x86_64 with the kernel, system image and
-//! VMM bundled), an install script, a PKGBUILD, SHA256SUMS and a signature made with a
-//! throwaway test key. Nothing is uploaded or published.
+//! `cargo xtask release`: everything that is published, made in `target/dist` and not uploaded.
+//! `POCKET_DOWNLOAD_URL` is where `site/` will be, `POCKET_RELEASE_KEY` the Ed25519 key (PEM)
+//! that signs images. The version is that of the workspace. `POCKET_RELEASE_QUICK=1` leaves out
+//! the build for aarch64, which is only a check.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::util::{Result, fetch, out, root, run, sha256, step};
+use crate::util::{Result, fetch, fresh_dir, out, output, root, run, sha256, step};
 use crate::{assets, bail};
 
-/// musl headers and crt for the C parts (SQLite, ring): Alpine's musl-dev, pinned.
-const MUSL_DEV: &[(&str, &str, &str)] = &[
-    (
-        "x86_64",
-        "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/musl-dev-1.2.6-r2.apk",
-        "6831e8b9e4821dae2c9121f0641f81e543f4ac27c03144c4876980ee84e6988f",
-    ),
-    (
-        "aarch64",
-        "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/musl-dev-1.2.6-r2.apk",
-        "ca72b84f4eb3c36bbbec04d919eb10159d414c7a43413cc2253841d301fa9486",
-    ),
-];
+/// For the C parts (SQLite, ring); Rust brings the library itself.
+const MUSL: &str = "https://musl.libc.org/releases/musl-1.2.6.tar.gz";
+const MUSL_SHA256: &str = "d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a";
 
-fn version() -> String {
-    std::env::var("POCKET_VERSION").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string())
-}
-
-fn sysroot(arch: &str) -> Result<PathBuf> {
-    let (_, url, sha) = MUSL_DEV.iter().find(|(a, _, _)| *a == arch).unwrap();
-    let apk = out().join("cache").join(format!("musl-dev-{arch}.apk"));
-    fetch(url, sha, &apk)?;
+fn headers(arch: &str) -> Result<PathBuf> {
     let dir = out()
         .join("cache")
-        .join(format!("sysroot-{arch}-{}", &sha[..12]));
-    if !dir.join("usr/include/stdio.h").exists() {
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir)?;
-        // An apk is concatenated gzip tar streams; GNU tar warns about the signature headers.
-        let _ = Command::new("tar")
-            .arg("-xzf")
-            .arg(&apk)
-            .arg("-C")
-            .arg(&dir)
-            .arg("--warning=no-unknown-keyword")
-            .status()?;
-        if !dir.join("usr/include/stdio.h").exists() {
-            bail!("musl-dev for {arch} did not unpack into {}", dir.display());
-        }
+        .join(format!("musl-{arch}-{}", &MUSL_SHA256[..12]));
+    if dir.join("usr/include/stdio.h").exists() {
+        return Ok(dir);
     }
+    let tgz = out().join("cache/musl.tar.gz");
+    fetch(MUSL, MUSL_SHA256, &tgz)?;
+    let src = out().join("src").join(format!("musl-{arch}"));
+    fresh_dir(&src)?;
+    run(Command::new("tar")
+        .arg("-xzf")
+        .arg(&tgz)
+        .args(["--strip-components=1", "-C"])
+        .arg(&src))?;
+    run(Command::new("make")
+        .current_dir(&src)
+        .arg("-s")
+        .arg(format!("ARCH={arch}"))
+        .arg(format!("prefix={}", dir.join("usr").display()))
+        .arg("install-headers"))?;
     Ok(dir)
 }
 
-fn build(arch: &str) -> Result<PathBuf> {
+/// For the CI: a function that musl lacks shows only when the static programs are linked.
+pub fn static_programs() -> Result {
+    build("x86_64", &[]).map(drop)
+}
+
+fn build(arch: &str, env: &[(&str, &str)]) -> Result<PathBuf> {
     let target = format!("{arch}-unknown-linux-musl");
     step(&format!("static pocket + pocketd for {target}"));
-    let sr = sysroot(arch)?;
+    let sr = headers(arch)?;
     let t = target.replace('-', "_");
     let mut c = Command::new(env!("CARGO"));
     c.current_dir(root())
+        .envs(env.iter().copied())
         .env(format!("CC_{t}"), "clang")
         .env(
             format!("CFLAGS_{t}"),
@@ -101,243 +93,184 @@ fn copy(src: &Path, dst: &Path, mode: u32) -> Result {
     Ok(())
 }
 
-const INSTALL: &str = r#"#!/bin/sh
-# pocket installer, no root needed.
-#   ./install.sh pocket-VERSION-ARCH-linux.tar.gz   verify against SHA256SUMS (and, with
-#                                                 POCKET_ALLOWED_SIGNERS, its signature), install
-#   pocket-VERSION-ARCH-linux/install.sh            install an already extracted release
-# PREFIX (default ~/.local) receives bin/; assets go to $XDG_DATA_HOME/pocket.
-set -eu
-fail() { echo "pocket: $*" >&2; exit 1; }
-if [ $# -ge 1 ]; then
-  tgz=$1
-  dir=$(cd "$(dirname "$tgz")" && pwd)
-  base=$(basename "$tgz")
-  if [ -f "$dir/SHA256SUMS" ]; then
-    if [ -n "${POCKET_ALLOWED_SIGNERS:-}" ]; then
-      ssh-keygen -Y verify -f "$POCKET_ALLOWED_SIGNERS" -I release@pocket.invalid -n pocket-release \
-        -s "$dir/SHA256SUMS.sig" < "$dir/SHA256SUMS" >/dev/null || fail "bad signature on SHA256SUMS"
-    fi
-    (cd "$dir" && grep "  $base\$" SHA256SUMS | sha256sum -c - >/dev/null) || fail "checksum mismatch for $base"
-  else
-    echo "pocket: warning: no SHA256SUMS next to $base; not verified" >&2
-  fi
-  tmp=$(mktemp -d)
-  trap 'rm -rf "$tmp"' EXIT
-  tar -xzf "$tgz" -C "$tmp"
-  here=$(echo "$tmp"/pocket-*-linux)
-else
-  here=$(cd "$(dirname "$0")" && pwd)
-fi
-[ -x "$here/bin/pocket" ] || fail "no pocket binaries in $here"
-prefix=${PREFIX:-$HOME/.local}
-data=${XDG_DATA_HOME:-$HOME/.local/share}/pocket
-install -d "$prefix/bin"
-install -m 755 "$here/bin/pocket" "$here/bin/pocketd" "$prefix/bin/"
-if [ -d "$here/share/pocket" ]; then
-  mkdir -p "$data"
-  cp -R "$here/share/pocket/." "$data/"
-  chmod 700 "$data"
-fi
-echo "installed pocket $("$prefix/bin/pocket" --version | cut -d' ' -f2) to $prefix/bin"
-case ":$PATH:" in *":$prefix/bin:"*) ;; *) echo "add $prefix/bin to PATH" ;; esac
-[ -w /dev/kvm ] || echo "note: /dev/kvm is not writable for you; see \`pocket doctor\`"
-command -v mkfs.erofs >/dev/null || echo "note: install erofs-utils (mkfs.erofs) to build images"
-echo "next: pocket doctor"
-"#;
+/// Cloud Hypervisor is built against this machine's glibc. Newer symbols than Ubuntu 22.04
+/// (2.35) has would keep it from starting there.
+const NEWEST_GLIBC: u32 = 35;
 
-fn pkgbuild(ver: &str, sums: &[(String, String)]) -> String {
-    let sum = |a: &str| {
-        sums.iter()
-            .find(|(n, _)| n == &format!("pocket-{ver}-{a}-linux.tar.gz"))
-            .map(|(_, s)| s.clone())
-            .unwrap_or_default()
-    };
-    let pkgver = ver.replace('-', "_");
-    format!(
-        r#"# Maintainer: pocket contributors
-pkgname=pocket-bin
-pkgver={pkgver}
-pkgrel=1
-pkgdesc="Disposable microVM sandboxes for coding agents"
-arch=('x86_64' 'aarch64')
-url="https://github.com/Spandan7724/pocket"
-license=('Apache-2.0')
-depends=('erofs-utils' 'e2fsprogs' 'git')
-optdepends=('virtiofsd: --share-dir' 'libsecret: Secret Service secret storage' 'openssh: ssh-agent forwarding')
-provides=('pocket')
-conflicts=('pocket')
-source_x86_64=("pocket-{ver}-x86_64-linux.tar.gz")
-source_aarch64=("pocket-{ver}-aarch64-linux.tar.gz")
-sha256sums_x86_64=('{x}')
-sha256sums_aarch64=('{a}')
+fn check_glibc(bin: &Path) -> Result {
+    let data = fs::read(bin)?;
+    let mut newest = 0;
+    for (i, _) in data
+        .windows(8)
+        .enumerate()
+        .filter(|(_, w)| w == b"GLIBC_2.")
+    {
+        let digits = data[i + 8..].iter().take_while(|b| b.is_ascii_digit());
+        newest = newest.max(digits.fold(0, |n, b| n * 10 + u32::from(b - b'0')));
+    }
+    if newest > NEWEST_GLIBC {
+        bail!("{} needs glibc 2.{newest}", bin.display());
+    }
+    eprintln!("{}: glibc 2.{newest} or newer", bin.display());
+    Ok(())
+}
 
-package() {{
-  cd "$srcdir/pocket-{ver}-$CARCH-linux"
-  install -Dm755 bin/pocket "$pkgdir/usr/bin/pocket"
-  install -Dm755 bin/pocketd "$pkgdir/usr/bin/pocketd"
-  if [ -d share/pocket ]; then
-    install -d "$pkgdir/usr/share/pocket"
-    cp -R share/pocket/. "$pkgdir/usr/share/pocket/"
-  fi
-  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
-  install -Dm644 NOTICE "$pkgdir/usr/share/licenses/$pkgname/NOTICE"
-}}
-"#,
-        x = sum("x86_64"),
-        a = sum("aarch64")
-    )
+/// The release key: `POCKET_RELEASE_KEY`, else a throwaway one for trying things out.
+fn key() -> Result<PathBuf> {
+    if let Some(k) = std::env::var_os("POCKET_RELEASE_KEY") {
+        return Ok(k.into());
+    }
+    let k = out().join("test-release-key.pem");
+    if !k.exists() {
+        run(Command::new("openssl")
+            .args(["genpkey", "-algorithm", "ed25519", "-out"])
+            .arg(&k))?;
+        fs::set_permissions(&k, fs::Permissions::from_mode(0o600))?;
+    }
+    eprintln!(
+        "signing with a test key: {} (not for publishing)",
+        k.display()
+    );
+    Ok(k)
+}
+
+/// As pocketd wants it: base64 of the 32 bytes at the end of the DER form.
+fn public(key: &Path) -> Result<String> {
+    let script = "set -e; openssl pkey -in \"$1\" -pubout -outform DER | tail -c 32 | base64 -w0";
+    let mut c = Command::new("sh");
+    let text = output(c.args(["-c", script, "sh"]).arg(key))?;
+    if text.trim().len() != 44 {
+        bail!("{} is not an Ed25519 key", key.display());
+    }
+    Ok(text.trim().into())
+}
+
+fn fill(name: &str, values: &[(&str, &str)]) -> Result<String> {
+    let mut text = fs::read_to_string(root().join("dist").join(name))?;
+    for (k, v) in values {
+        text = text.replace(&format!("@{k}@"), v);
+    }
+    Ok(text)
+}
+
+fn wheel(ver: &str, to: &Path) -> Result {
+    step("Python package");
+    // From a copy, as it gets the version of the release.
+    let src = out().join("sdk");
+    let _ = fs::remove_dir_all(&src);
+    run(Command::new("cp")
+        .arg("-R")
+        .arg(root().join("sdk/python"))
+        .arg(&src))?;
+    let wire = src.join("pocketvm/_wire.py");
+    let text = fs::read_to_string(&wire)?;
+    let set = text.replace(
+        "__version__ = \"0.0.0\"",
+        &format!("__version__ = \"{ver}\""),
+    );
+    if set == text && ver != "0.0.0" {
+        bail!("no version to replace in {}", wire.display());
+    }
+    fs::write(&wire, set)?;
+    run(Command::new("uv")
+        .args(["build", "--quiet", "--out-dir"])
+        .arg(to)
+        .arg(&src))
 }
 
 pub fn release() -> Result {
-    let ver = version();
+    let ver = env!("CARGO_PKG_VERSION");
     let dist = root().join("target/dist");
     let _ = fs::remove_dir_all(&dist);
-    fs::create_dir_all(&dist)?;
-    // The guest side of the x86_64 bundle: current kernel, system image and VMM.
-    crate::kernel::build(false)?;
-    assets::vmm()?;
-    assets::system()?;
-    let mut tarballs = vec![];
-    for arch in ["x86_64", "aarch64"] {
-        let bins = build(arch)?;
-        let name = format!("pocket-{ver}-{arch}-linux");
-        let stage = dist.join(&name);
-        copy(&bins.join("pocket"), &stage.join("bin/pocket"), 0o755)?;
-        copy(&bins.join("pocketd"), &stage.join("bin/pocketd"), 0o755)?;
-        for f in ["LICENSE", "NOTICE"] {
-            copy(&root().join(f), &stage.join(f), 0o644)?;
-        }
-        fs::write(stage.join("install.sh"), INSTALL)?;
-        fs::set_permissions(stage.join("install.sh"), fs::Permissions::from_mode(0o755))?;
-        if arch == "x86_64" {
-            let share = stage.join("share/pocket");
-            copy(
-                &out().join("kernel/vmlinux"),
-                &share.join("kernel/vmlinux"),
-                0o644,
-            )?;
-            copy(&assets::system_image(), &share.join("system.erofs"), 0o644)?;
-            copy(
-                &out().join("bin/cloud-hypervisor"),
-                &share.join("bin/cloud-hypervisor"),
-                0o755,
-            )?;
-            fs::write(
-                stage.join("README"),
-                format!(
-                    "pocket {ver} for x86_64 Linux with KVM. Run ./install.sh, then `pocket doctor`.\n"
-                ),
-            )?;
-        } else {
-            fs::write(
-                stage.join("README"),
-                format!(
-                    "pocket {ver} for aarch64 Linux: CLI and daemon only. Build the guest kernel, system image and Cloud Hypervisor on an arm64 host with `cargo xtask assets` and point POCKET_ASSETS_DIR at them.\n"
-                ),
-            )?;
-        }
-        let tgz = dist.join(format!("{name}.tar.gz"));
-        run(Command::new("tar")
-            .arg("--owner=0")
-            .arg("--group=0")
-            .arg("--sort=name")
-            .arg("-czf")
-            .arg(&tgz)
-            .arg("-C")
-            .arg(&dist)
-            .arg(&name))?;
-        tarballs.push(tgz);
-    }
-    fs::write(dist.join("install.sh"), INSTALL)?;
-    fs::set_permissions(dist.join("install.sh"), fs::Permissions::from_mode(0o755))?;
-    let mut sums = vec![];
-    for t in &tarballs {
-        sums.push((
-            t.file_name().unwrap().to_string_lossy().into_owned(),
-            sha256(t)?,
-        ));
-    }
-    fs::write(dist.join("PKGBUILD"), pkgbuild(&ver, &sums))?;
-    for f in ["install.sh", "PKGBUILD"] {
-        sums.push((f.to_string(), sha256(&dist.join(f))?));
-    }
-    let list: String = sums.iter().map(|(n, s)| format!("{s}  {n}\n")).collect();
-    fs::write(dist.join("SHA256SUMS"), &list)?;
+    let site = dist.join("site");
+    let files = site.join(ver);
+    fs::create_dir_all(&files)?;
+    let url =
+        std::env::var("POCKET_DOWNLOAD_URL").unwrap_or_else(|_| "https://downloads.invalid".into());
+    let url = url.trim_end_matches('/');
+    let key = key()?;
+    let public = public(&key)?;
 
-    step("sign SHA256SUMS (throwaway test key)");
-    let keydir = dist.join("test-signing-key");
-    fs::create_dir_all(&keydir)?;
-    let key = keydir.join("pocket-test");
-    run(Command::new("ssh-keygen")
-        .args([
-            "-q",
-            "-t",
-            "ed25519",
-            "-N",
-            "",
-            "-C",
-            "pocket test release key (not for distribution)",
-            "-f",
-        ])
-        .arg(&key))?;
-    run(Command::new("ssh-keygen")
-        .args(["-Y", "sign", "-n", "pocket-release", "-f"])
-        .arg(&key)
-        .arg(dist.join("SHA256SUMS")))?;
-    let pubkey = fs::read_to_string(key.with_extension("pub"))?;
-    let signers = keydir.join("allowed_signers");
-    fs::write(&signers, format!("release@pocket.invalid {pubkey}"))?;
-    let verify = Command::new("ssh-keygen")
-        .args([
-            "-Y",
-            "verify",
-            "-I",
-            "release@pocket.invalid",
-            "-n",
-            "pocket-release",
-            "-f",
-        ])
-        .arg(&signers)
-        .arg("-s")
-        .arg(dist.join("SHA256SUMS.sig"))
-        .stdin(fs::File::open(dist.join("SHA256SUMS"))?)
-        .output()?;
-    eprint!("{}", String::from_utf8_lossy(&verify.stdout));
-    if !verify.status.success() {
+    // The guest side: current kernel, system image and VMM.
+    crate::kernel::build(false)?;
+    let vmm = assets::vmm()?;
+    check_glibc(&vmm)?;
+    assets::system()?;
+    // Compiled in, so that it is known what a program downloads and whom it trusts.
+    let of = [
+        ("POCKET_DOWNLOAD_URL", url),
+        ("POCKET_DOWNLOAD_KEY", &public),
+    ];
+    let bins = build("x86_64", &of)?;
+    // Only shows that it builds: its guest side needs an arm64 computer.
+    if std::env::var_os("POCKET_RELEASE_QUICK").is_none() {
+        build("aarch64", &of)?;
+    }
+
+    let name = format!("pocketvm-{ver}-x86_64-linux");
+    let stage = dist.join("stage").join(&name);
+    let share = stage.join("share/pocket");
+    for (from, to, mode) in [
+        (bins.join("pocket"), stage.join("bin/pocket"), 0o755),
+        (bins.join("pocketd"), stage.join("bin/pocketd"), 0o755),
+        (root().join("LICENSE"), stage.join("LICENSE"), 0o644),
+        (root().join("NOTICE"), stage.join("NOTICE"), 0o644),
+        (
+            out().join("kernel/vmlinux"),
+            share.join("kernel/vmlinux"),
+            0o644,
+        ),
+        (assets::system_image(), share.join("system.erofs"), 0o644),
+        (vmm, share.join("bin/cloud-hypervisor"), 0o755),
+    ] {
+        copy(&from, &to, mode)?;
+    }
+    let tgz = files.join(format!("{name}.tar.gz"));
+    run(Command::new("tar")
+        .args(["--owner=0", "--group=0", "--sort=name", "-czf"])
+        .arg(&tgz)
+        .arg("-C")
+        .arg(dist.join("stage"))
+        .arg(&name))?;
+    fs::remove_dir_all(dist.join("stage"))?;
+
+    let sum = sha256(&tgz)?;
+    let pkgver = ver.replace('-', "_");
+    let values = [
+        ("URL", url),
+        ("VERSION", ver),
+        ("PKGVER", &pkgver),
+        ("SHA256_x86_64", &sum),
+    ];
+    fs::write(site.join("install.sh"), fill("install.sh", &values)?)?;
+    fs::create_dir_all(dist.join("aur"))?;
+    fs::write(dist.join("aur/PKGBUILD"), fill("PKGBUILD", &values)?)?;
+    wheel(ver, &dist.join("python"))?;
+
+    step("base system");
+    let mut c = Command::new(bins.join("pocketd"));
+    let base = output(c.arg("--base-version"))?;
+    let base = base.trim();
+    let presets =
+        std::env::var_os("POCKET_PRESET_CACHE").map_or(out().join("presets"), PathBuf::from);
+    let image = presets.join(format!("base-{}.erofs", &base[..16]));
+    if !image.exists() {
         bail!(
-            "signature verification failed: {}",
-            String::from_utf8_lossy(&verify.stderr)
+            "{} is missing: `POCKET_PRESET_CACHE={} pocket pull base` builds it",
+            image.display(),
+            presets.display()
         );
     }
+    run(Command::new(root().join("dist/image.sh"))
+        .arg(&image)
+        .args(["base", base, "x86_64"])
+        .args([&key, &site]))?;
 
-    step("install check (temporary prefix)");
-    let tmp = dist.join("install-check");
-    let name = format!("pocket-{ver}-x86_64-linux");
-    run(Command::new(dist.join("install.sh"))
-        .arg(dist.join(format!("{name}.tar.gz")))
-        .env("POCKET_ALLOWED_SIGNERS", &signers)
-        .env("PREFIX", tmp.join("prefix"))
-        .env("XDG_DATA_HOME", tmp.join("data")))?;
-    let v = Command::new(tmp.join("prefix/bin/pocket"))
-        .arg("--version")
-        .output()?;
-    eprintln!("installed: {}", String::from_utf8_lossy(&v.stdout).trim());
-    if !tmp.join("data/pocket/kernel/vmlinux").exists() {
-        bail!("install.sh did not install the assets");
-    }
-    let _ = fs::remove_dir_all(&tmp);
-
-    eprintln!(
-        "\nrelease artifacts in {} (local only, nothing published):",
-        dist.display()
-    );
-    for e in fs::read_dir(&dist)?.flatten() {
-        let m = e.metadata()?;
-        if m.is_file() {
-            eprintln!("  {:>12}  {}", m.len(), e.file_name().to_string_lossy());
-        }
-    }
-    eprint!("{list}");
-    Ok(())
+    eprintln!("\nin {} (nothing is published):", dist.display());
+    eprintln!("  site/    everything at {url}");
+    eprintln!("  aur/     the package pocketvm-bin");
+    eprintln!("  python/  the package pocketvm, for PyPI");
+    run(Command::new("find")
+        .current_dir(&dist)
+        .args([".", "-type", "f", "-printf", "%12s  %P\\n"]))
 }

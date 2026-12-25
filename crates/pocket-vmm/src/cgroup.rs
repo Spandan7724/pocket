@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +28,63 @@ fn user_bus(c: &mut Command) -> &mut Command {
         c.env("XDG_RUNTIME_DIR", real);
     }
     c
+}
+
+/// Where pocketd itself runs. At a logout systemd ends everything of the user; as VMs are ordered
+/// before this slice, pocketd ends first and has shut them down by then. Without that they would
+/// be killed with files not yet written.
+const DAEMON_SLICE: &str = "pocketd.slice";
+static LEAVING: AtomicBool = AtomicBool::new(false);
+
+/// From now on nothing waits for a scope to go: systemd does not end it before pocketd.
+pub fn leaving() {
+    LEAVING.store(true, Ordering::SeqCst);
+}
+
+/// Whether everything of this user is about to end.
+pub fn session_ends() -> bool {
+    user_bus(&mut Command::new("systemctl"))
+        .args(["--user", "is-system-running"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|o| o.stdout.starts_with(b"stopping"))
+}
+
+/// Takes this process out of the terminal or login session it was started from. Call it before
+/// there are threads: without a session bus it replaces the process with a new one.
+pub fn own_scope() {
+    const DONE: &str = "POCKETD_IN_SCOPE";
+    if std::env::var_os(DONE).is_some() || !systemd_scopes_available() {
+        return;
+    }
+    let pid = std::process::id();
+    let unit = format!("pocketd-{pid}");
+    if !busctl_available() {
+        use std::os::unix::process::CommandExt;
+        // `user_bus` would leave the new process with another runtime folder.
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+        if !runtime.is_some_and(|d| d.join("systemd/private").exists()) {
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let _ = user_bus(&mut Command::new("systemd-run"))
+            .args(["--user", "--scope", "--quiet", "--collect"])
+            .arg(format!("--unit={unit}"))
+            .arg(format!("--slice={DAEMON_SLICE}"))
+            .arg("--")
+            .arg(exe)
+            .args(std::env::args_os().skip(1))
+            .env(DONE, "1")
+            .exec();
+        return;
+    }
+    let slice = ["Slice", "s", DAEMON_SLICE];
+    if let Ok(mut c) = scope(&unit, pid, &[&slice]) {
+        std::thread::spawn(move || c.wait());
+    }
 }
 
 /// Whether `systemd-run --user --scope` works here (cached).
@@ -54,9 +112,25 @@ pub fn wrap(spec: &CgroupSpec, inner: &Command) -> Command {
         .arg(format!("--property=CPUQuota={}%", spec.cpu_quota_pct))
         .arg(format!("--property=MemoryMax={}", spec.memory_max_bytes))
         .arg(format!("--property=TasksMax={}", spec.tasks_max))
+        .arg(format!("--property=Before={DAEMON_SLICE}"))
         .arg("--")
         .arg(inner.get_program())
         .args(inner.get_args());
+    c
+}
+
+/// For a program that a VM needs to its end, such as one that writes its shared folders.
+pub fn helper(program: &std::path::Path) -> Command {
+    if !systemd_scopes_available() {
+        return Command::new(program);
+    }
+    let mut c = Command::new("systemd-run");
+    user_bus(&mut c);
+    c.args(["--user", "--scope", "--quiet", "--collect"])
+        .arg("--slice=pocket.slice")
+        .arg(format!("--property=Before={DAEMON_SLICE}"))
+        .arg("--")
+        .arg(program);
     c
 }
 
@@ -64,6 +138,22 @@ pub fn wrap(spec: &CgroupSpec, inner: &Command) -> Command {
 /// `systemd-run --scope` makes, issued with `busctl` so the VMM can start in parallel
 /// instead of after it (~15 ms on the start path). The caller waits for the child.
 pub fn adopt(spec: &CgroupSpec, pid: u32) -> std::io::Result<std::process::Child> {
+    let (memory, tasks) = (
+        spec.memory_max_bytes.to_string(),
+        spec.tasks_max.to_string(),
+    );
+    let cpu = (spec.cpu_quota_pct as u64 * 10_000).to_string();
+    let props: [&[&str]; 5] = [
+        &["Slice", "s", &spec.slice],
+        &["MemoryMax", "t", &memory],
+        &["CPUQuotaPerSecUSec", "t", &cpu],
+        &["TasksMax", "t", &tasks],
+        &["Before", "as", "1", DAEMON_SLICE],
+    ];
+    scope(&spec.unit, pid, &props)
+}
+
+fn scope(unit: &str, pid: u32, props: &[&[&str]]) -> std::io::Result<std::process::Child> {
     let mut c = Command::new("busctl");
     user_bus(&mut c);
     c.args([
@@ -75,19 +165,12 @@ pub fn adopt(spec: &CgroupSpec, pid: u32) -> std::io::Result<std::process::Child
         "StartTransientUnit",
         "ssa(sv)a(sa(sv))",
     ])
-    .arg(format!("{}.scope", spec.unit))
+    .arg(format!("{unit}.scope"))
     .arg("fail")
-    .arg("6")
+    .arg((props.len() + 2).to_string())
     .args(["PIDs", "au", "1"])
     .arg(pid.to_string())
-    .args(["Slice", "s"])
-    .arg(&spec.slice)
-    .args(["MemoryMax", "t"])
-    .arg(spec.memory_max_bytes.to_string())
-    .args(["CPUQuotaPerSecUSec", "t"])
-    .arg((spec.cpu_quota_pct as u64 * 10_000).to_string())
-    .args(["TasksMax", "t"])
-    .arg(spec.tasks_max.to_string())
+    .args(props.concat())
     .args(["CollectMode", "s", "inactive-or-failed"])
     .arg("0")
     .stdin(Stdio::null())
@@ -96,12 +179,20 @@ pub fn adopt(spec: &CgroupSpec, pid: u32) -> std::io::Result<std::process::Child
     .spawn()
 }
 
-/// Whether `busctl` can create scopes (cached); otherwise `wrap` is used.
+/// Whether `busctl` can create scopes (cached); otherwise `wrap` is used. Not on a Debian without
+/// a desktop: it has no session bus.
 pub fn busctl_available() -> bool {
     static OK: OnceLock<bool> = OnceLock::new();
     *OK.get_or_init(|| {
         user_bus(&mut Command::new("busctl"))
-            .args(["--user", "--version"])
+            .args([
+                "--user",
+                "get-property",
+                "org.freedesktop.systemd1",
+                "/org/freedesktop/systemd1",
+                "org.freedesktop.systemd1.Manager",
+                "Version",
+            ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -112,7 +203,9 @@ pub fn busctl_available() -> bool {
 
 pub fn stop_scope(unit: &str) {
     let _ = user_bus(&mut Command::new("systemctl"))
-        .args(["--user", "stop", &format!("{unit}.scope")])
+        .args(["--user", "stop"])
+        .args(LEAVING.load(Ordering::SeqCst).then_some("--no-block"))
+        .arg(format!("{unit}.scope"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -165,6 +258,7 @@ mod tests {
                 "--property=CPUQuota=200%",
                 "--property=MemoryMax=1073741824",
                 "--property=TasksMax=512",
+                "--property=Before=pocketd.slice",
                 "--",
                 "/bin/vmm",
                 "--x"

@@ -85,6 +85,7 @@ fn inner() -> Result {
         "--locked",
     ]))?;
     cross_aarch64()?;
+    crate::release::static_programs()?;
     kernel::build(false)?;
     assets::vmm()?;
     assets::passt()?;

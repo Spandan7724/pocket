@@ -967,7 +967,7 @@ fn run(cli: Cli) -> Result<u8> {
             },
         },
         cmd => {
-            let mut c = Client::connect()?;
+            let mut c = Client::connect_aloud()?;
             command(&mut c, cmd, j)
         }
     }

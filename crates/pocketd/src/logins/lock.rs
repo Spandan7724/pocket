@@ -149,8 +149,10 @@ fn put_back(from: &Path, to: &Path) -> std::io::Result<()> {
     let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes());
     let (from, to) = (c(from)?, c(to)?);
     // SAFETY: both are NUL-terminated paths that live through the call.
+    // Not `libc::renameat2`, which musl lacks.
     let r = unsafe {
-        libc::renameat2(
+        libc::syscall(
+            libc::SYS_renameat2,
             libc::AT_FDCWD,
             from.as_ptr(),
             libc::AT_FDCWD,

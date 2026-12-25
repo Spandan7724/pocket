@@ -21,20 +21,16 @@ fn xdg(var: &str, home_rel: &str) -> PathBuf {
         })
 }
 
-/// The data dir when assets were installed there, else next to the binary
-/// (`<prefix>/bin/pocketd` → `<prefix>/share/pocket`, packages), else the data dir.
+/// Next to the binary (`<prefix>/bin/pocketd` → `<prefix>/share/pocket`), for they belong
+/// together; then those of an earlier installation, else the data dir.
 fn default_assets(data: &std::path::Path) -> PathBuf {
-    let has = |d: &std::path::Path| d.join("kernel/vmlinux").exists();
-    if has(data) {
-        return data.to_path_buf();
-    }
     let beside = std::env::current_exe()
         .ok()
         .and_then(|e| e.parent()?.parent().map(|p| p.join("share/pocket")));
     beside
         .into_iter()
-        .chain([PathBuf::from("/usr/share/pocket")])
-        .find(|d| has(d))
+        .chain([data.to_path_buf(), PathBuf::from("/usr/share/pocket")])
+        .find(|d| d.join("kernel/vmlinux").exists())
         .unwrap_or_else(|| data.to_path_buf())
 }
 

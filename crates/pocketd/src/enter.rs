@@ -10,6 +10,10 @@ use pocket_store::PocketRecord;
 use crate::daemon::{Daemon, Live, R, err, guest_err, list_sessions};
 use crate::lease::Lease;
 
+/// What was running in it is gone, so nobody should look for it.
+pub const STARTED_AGAIN: &str = "note: its memory could not be used, as pocket or this machine's \
+    kernel is another one now; it was started again from its disk";
+
 pub struct Terminal {
     pub at: PathBuf,
     pub rows: u16,
@@ -60,10 +64,7 @@ pub async fn enter(
                     progress("waking the VM");
                     if !d.wake_in(&r.info.name, Some(&t)).await? {
                         fresh = true;
-                        progress(
-                            "note: its memory could not be used, as pocket or this machine's \
-                             kernel is another one now; it was started again from its disk",
-                        );
+                        progress(STARTED_AGAIN);
                     }
                 }
                 _ => {

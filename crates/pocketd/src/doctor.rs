@@ -166,7 +166,7 @@ pub fn checks(d: &Daemon) -> Vec<Check> {
     ));
     for (tool, arg, fix) in [
         ("mkfs.ext4", "-V", "install e2fsprogs"),
-        ("mkfs.erofs", "-V", "install erofs-utils (≥ 1.8)"),
+        ("mkfs.erofs", "-V", "install erofs-utils (≥ 1.7)"),
         ("git", "--version", "install git"),
     ] {
         let path = d.paths.tool(tool);

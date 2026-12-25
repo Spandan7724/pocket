@@ -513,3 +513,29 @@ fn commits_in_a_project_have_the_name_from_setup() {
     unnamed("app");
     assert_eq!(commits("app"), "Host Name <host@example.com>");
 }
+
+/// What is missing comes before a long download, all of it at once, and the answers stay.
+#[test]
+fn setup_says_what_the_computer_lacks() {
+    let Some(a) = kvm_or_skip() else { return };
+    let env = untouched("lacks", a.system.parent().unwrap())
+        .set("POCKET_DOCTOR_KVM", "/nonexistent/kvm")
+        .set("PATH", "/nonexistent");
+    let o = env.pocket(&["setup", "--yes", "--agents", "none", "--cpus", "3"]);
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(7), "{said}");
+    for part in ["no VM can run", "usermod -aG kvm", "your answers are saved"] {
+        assert!(said.contains(part), "{said}");
+    }
+    let config = std::fs::read_to_string(env.config()).unwrap();
+    assert!(config.contains("cpus = 3"), "{config}");
+    // Debian's users have no /usr/sbin in their PATH, where it has this.
+    let all: serde_json::Value =
+        serde_json::from_slice(&env.pocket(&["doctor", "--json"]).stdout).unwrap();
+    let ext4 = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "mkfs.ext4");
+    assert_eq!(ext4.unwrap()["ok"], true, "{all}");
+}

@@ -67,10 +67,14 @@ pub async fn read_msg(r: &mut OwnedReadHalf) -> Result<Option<GuestMsg>, GuestCo
 }
 
 /// Debug builds are a pocketd of another version while the file in `POCKETD_TEST_OTHER_PROTO`
-/// exists.
+/// exists, or for one VM if it says `once`.
 fn version() -> u32 {
-    let other = || std::env::var_os("POCKETD_TEST_OTHER_PROTO");
-    match cfg!(debug_assertions) && other().is_some_and(|f| Path::new(&f).exists()) {
+    let other = || {
+        let f = std::env::var_os("POCKETD_TEST_OTHER_PROTO")?;
+        let text = std::fs::read_to_string(&f).ok()?;
+        (text != "once" || std::fs::remove_file(&f).is_ok()).then_some(())
+    };
+    match cfg!(debug_assertions) && other().is_some() {
         true => PROTO_VERSION + 1,
         false => PROTO_VERSION,
     }

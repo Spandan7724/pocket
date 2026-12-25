@@ -44,7 +44,7 @@ fn ignores_sigterm(pid: i32) -> bool {
 }
 
 fn wait_gone(deadline: Instant) -> bool {
-    let mut hung_up = false;
+    let mut hung_up = None::<Instant>;
     loop {
         reaper::reap_all();
         let left = user_processes();
@@ -52,9 +52,12 @@ fn wait_gone(deadline: Instant) -> bool {
             return true;
         }
         // Not before the others are done: a shell passes the hangup on to its jobs, and one
-        // still saving its work after SIGTERM would die of it.
-        if !hung_up && left.iter().all(|&p| ignores_sigterm(p)) {
-            hung_up = true;
+        // still saving its work after SIGTERM would die of it. More than once, as bash misses it
+        // now and then when it comes just before the prompt.
+        if hung_up.is_none_or(|t| t.elapsed() > Duration::from_millis(200))
+            && left.iter().all(|&p| ignores_sigterm(p))
+        {
+            hung_up = Some(Instant::now());
             for p in left {
                 let _ = sys::kill(p, libc::SIGHUP);
             }

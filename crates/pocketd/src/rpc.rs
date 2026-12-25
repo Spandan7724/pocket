@@ -132,7 +132,10 @@ async fn connection(
             tracing::debug!("client {client}");
             let _ = tx.send(DaemonMsg::Hello {
                 proto_version: RPC_VERSION,
-                daemon_version: env!("CARGO_PKG_VERSION").into(),
+                daemon_version: std::env::var("POCKETD_TEST_VERSION")
+                    .ok()
+                    .filter(|_| cfg!(debug_assertions))
+                    .unwrap_or_else(|| env!("CARGO_PKG_VERSION").into()),
             });
         }
         Some(ClientMsg::Hello { proto_version, .. }) => {
@@ -207,6 +210,8 @@ async fn connection(
 fn wakes(req: &Request) -> Option<&str> {
     match req {
         Request::Exec { pocket, .. }
+        | Request::Start { pocket }
+        | Request::Resume { pocket }
         | Request::SessionCreate { pocket, .. }
         | Request::SessionList {
             pocket,
@@ -239,8 +244,10 @@ async fn handle(
     lease: &Lease,
     progress: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<Response, RpcError> {
-    if let Some(p) = wakes(&req) {
-        d.wake(p).await?;
+    if let Some(p) = wakes(&req)
+        && !d.wake(p).await?
+    {
+        progress(crate::enter::STARTED_AGAIN);
     }
     Ok(match req {
         Request::NewPocket(n) if n.kind.is_leased() => {

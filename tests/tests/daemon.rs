@@ -229,6 +229,43 @@ fn a_vm_of_another_version_never_shares_its_disk_and_never_stays_behind() {
         "kept\n"
     );
     assert!(runs(pids[3]));
+
+    // Asleep during the update: its files are there, and whoever comes first is told the rest.
+    for args in [
+        &["exec", &vms[3], "--", "cat", "/root/mark"][..],
+        &["start", &vms[3]],
+    ] {
+        env.ok(&[
+            "exec",
+            &vms[3],
+            "--",
+            "sh",
+            "-c",
+            "sleep 1000 & echo kept > /root/mark",
+        ]);
+        env.ok(&["hibernate", &vms[3]]);
+        std::fs::write(&other, "once").unwrap();
+        let o = env.pocket(args);
+        let said = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(o.status.success(), "{said}");
+        assert!(!other.exists());
+        assert!(said.contains("started again from its disk"), "{said}");
+        let look = "cat /root/mark; pgrep sleep || echo gone";
+        let left = env.ok(&["exec", &vms[3], "--", "sh", "-c", look]);
+        assert_eq!(left, "kept\ngone\n");
+    }
+}
+
+/// The new version speaks to the old pocketd, but its fixes are not at work yet.
+#[test]
+fn a_pocketd_from_before_an_update_is_named() {
+    let Some(assets) = assets() else { return };
+    let env = Env::new("oldd", &assets).set("POCKETD_TEST_VERSION", "0.0.0-old");
+    let o = env.pocket(&["ls"]);
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(o.status.success());
+    assert!(said.contains("pocketd 0.0.0-old still runs"), "{said}");
+    assert!(said.contains("pocket daemon stop"), "{said}");
 }
 
 #[test]

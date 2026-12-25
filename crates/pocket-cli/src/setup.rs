@@ -303,6 +303,9 @@ fn save(c: &mut Client, info: &SetupInfo, a: Answers, build: bool, j: bool) -> R
     let old = &info.settings;
     let layer = |s: &Settings| (s.agents.clone(), s.languages.clone(), s.docker);
     let tools = layer(&new) != layer(old);
+    if build {
+        host_is_ready(c)?;
+    }
     if build || tools {
         let r = c.request_with(Request::Prepare, progress_printer(j));
         end_progress();
@@ -316,6 +319,29 @@ fn save(c: &mut Client, info: &SetupInfo, a: Answers, build: bool, j: bool) -> R
         })?;
     }
     Ok(())
+}
+
+/// Better now than after a long download, or with the first VM.
+fn host_is_ready(c: &mut Client) -> Result<()> {
+    let Response::Doctor(checks) = c.request(Request::Doctor)? else {
+        return Ok(());
+    };
+    let missing: Vec<String> = checks
+        .into_iter()
+        .filter(|c| !c.ok && !c.warn)
+        .map(|c| format!("- {}: {}", c.detail, c.fix.unwrap_or_default()))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(CliError::new(
+        "host_setup",
+        7,
+        format!("no VM can run on this computer yet\n{}", missing.join("\n")),
+    )
+    .hint(
+        "your answers are saved; `pocket setup --yes` goes on, `pocket doctor` shows every check",
+    ))
 }
 
 fn github(c: &mut Client, j: bool) -> Result<()> {
