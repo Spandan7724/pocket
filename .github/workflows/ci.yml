@@ -111,6 +111,7 @@ jobs:
         with:
           path: |
             ${{ env.POCKET_BUILD_DIR }}/presets/tools-*.erofs
+            ${{ env.POCKET_BUILD_DIR }}/presets/.layers-*
             ${{ env.POCKET_BUILD_DIR }}/presets/registry
           key: tools-${{ runner.os }}-${{ steps.key.outputs.tools }}
 
@@ -161,6 +162,7 @@ jobs:
         with:
           path: |
             ${{ env.POCKET_BUILD_DIR }}/presets/tools-*.erofs
+            ${{ env.POCKET_BUILD_DIR }}/presets/.layers-*
             ${{ env.POCKET_BUILD_DIR }}/presets/registry
           key: tools-${{ runner.os }}-${{ steps.key.outputs.tools }}
 

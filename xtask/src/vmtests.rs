@@ -11,7 +11,7 @@ use std::time::Instant;
 use serde_json::Value;
 
 use crate::bail;
-use crate::util::{Result, out, output, root, step};
+use crate::util::{Result, out, output, root, sha256, step};
 
 /// These measure latency: they run at the end, with nothing else going on.
 const ALONE: &[&str] = &[
@@ -181,6 +181,20 @@ const LARGE: &[(&str, Need)] = &[
         need(300, 2600),
     ),
 ];
+/// Tests that use a layer of agents or tools. When the base or the install scripts changed, each
+/// builds its own again, and several at once overran the folder.
+const BUILD: &[&str] = &[
+    "docker::",
+    "hostport::one_host_port_",
+    "layers::two_vms_",
+    "logins::",
+    "project_tools::an_agent_keeps_",
+    "setup::",
+    "tui::base_has_",
+    "usability::sidekernel_",
+];
+/// The builder's memory, its disk and the archive that is made of it.
+const BUILDING: Need = need(6500, 4300);
 /// Enough for any other test.
 const USUAL: Need = need(750, 750);
 
@@ -189,15 +203,36 @@ struct Test {
     name: String,
     /// `<test file>::<name>`
     id: String,
+    need: Need,
 }
 
-impl Test {
-    fn need(&self) -> Need {
-        LARGE
-            .iter()
-            .find(|(id, _)| *id == self.id)
-            .map_or(USUAL, |(_, n)| *n)
+fn need_of(test: &str, layers_built: bool) -> Need {
+    let n = LARGE.iter().find(|(id, _)| *id == test);
+    let n = n.map_or(USUAL, |(_, n)| *n);
+    if layers_built || !BUILD.iter().any(|b| test.starts_with(b)) {
+        return n;
     }
+    need(n.tmp + BUILDING.tmp, n.memory + BUILDING.memory)
+}
+
+/// Exists once all tests passed with the layers that today's base and scripts give.
+fn layers_mark() -> Result<PathBuf> {
+    let mut of = vec![root().join("crates/pocketd/src/tools.rs")];
+    for e in fs::read_dir(root().join("guest/tools"))? {
+        of.push(e?.path());
+    }
+    of.sort();
+    let presets = out().join("presets");
+    let bases = fs::read_dir(&presets).into_iter().flatten().flatten();
+    let newest = bases
+        .filter(|e| e.file_name().to_string_lossy().starts_with("base-"))
+        .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
+    let mut all = newest.map_or_else(String::new, |e| e.file_name().to_string_lossy().into());
+    for f in of {
+        all.push_str(&sha256(&f)?);
+    }
+    let sum = output(Command::new("sh").args(["-c", "printf %s \"$1\" | sha256sum", "sh", &all]))?;
+    Ok(presets.join(format!(".layers-{}", &sum[..16])))
 }
 
 /// The tests still to start, and what the running ones may need.
@@ -211,21 +246,21 @@ impl Queue {
     /// The first test there is room for; with nothing running, the first in any case.
     fn take(&mut self, room: Need) -> Option<Test> {
         let fits = |t: &Test| {
-            let n = t.need();
+            let n = t.need;
             self.running == 0
                 || (self.used.tmp + n.tmp <= room.tmp && self.used.memory + n.memory <= room.memory)
         };
         let t = self.waiting.remove(self.waiting.iter().position(fits)?);
         self.running += 1;
-        self.used.tmp += t.need().tmp;
-        self.used.memory += t.need().memory;
+        self.used.tmp += t.need.tmp;
+        self.used.memory += t.need.memory;
         Some(t)
     }
 
     fn done(&mut self, t: &Test) {
         self.running -= 1;
-        self.used.tmp -= t.need().tmp;
-        self.used.memory -= t.need().memory;
+        self.used.tmp -= t.need.tmp;
+        self.used.memory -= t.need.memory;
     }
 }
 
@@ -314,14 +349,21 @@ pub fn run(env: &[(&str, &Path)]) -> Result {
             .stdin(Stdio::null());
         c
     };
+    let mark = layers_mark()?;
+    let built_before = mark.exists();
+    if !built_before {
+        eprintln!("the layers of agents and tools are built anew: those tests take turns");
+    }
     let mut tests = vec![];
     for (file, binary) in binaries(&built) {
         let list = output(command(&binary).args(["--list", "--format", "terse"]))?;
         for name in list.lines().filter_map(|l| l.strip_suffix(": test")) {
+            let id = format!("{file}::{name}");
             tests.push(Test {
                 binary: binary.clone(),
                 name: name.into(),
-                id: format!("{file}::{name}"),
+                need: need_of(&id, built_before),
+                id,
             });
         }
     }
@@ -331,6 +373,12 @@ pub fn run(env: &[(&str, &Path)]) -> Result {
         .find(|(id, _)| tests.iter().all(|t| t.id != *id))
     {
         bail!("{id} was renamed or is gone: update LARGE");
+    }
+    if let Some(b) = BUILD
+        .iter()
+        .find(|b| !tests.iter().any(|t| t.id.starts_with(*b)))
+    {
+        bail!("no test begins with {b}: update BUILD");
     }
     let (alone, mut pool): (Vec<_>, Vec<_>) = tests
         .into_iter()
@@ -411,6 +459,10 @@ pub fn run(env: &[(&str, &Path)]) -> Result {
     }
     let times: BTreeMap<&String, f64> = results.iter().map(|(id, (s, _))| (id, *s)).collect();
     fs::write(times_file, serde_json::to_vec_pretty(&times)?)?;
+    if let Some(presets) = mark.parent() {
+        fs::create_dir_all(presets)?;
+    }
+    fs::write(mark, "")?;
     Ok(())
 }
 
@@ -423,6 +475,7 @@ mod tests {
             binary: "x".into(),
             name: id.rsplit("::").next().unwrap().into(),
             id: id.to_string(),
+            need: need_of(id, true),
         };
         ids.iter().map(test).collect()
     }
@@ -452,6 +505,14 @@ mod tests {
         // Too little for even one: it is tried, not waited for forever.
         q.running = 0;
         assert_eq!(q.take(need(10, 10)).unwrap().id, c);
+    }
+
+    #[test]
+    fn tests_that_build_layers_need_more_until_those_are_there() {
+        let id = "docker::hello_world_and_a_compose_project_with_a_database";
+        assert_eq!(need_of(id, true), need(300, 2600));
+        assert_eq!(need_of(id, false), need(6800, 6900));
+        assert_eq!(need_of("exec::exit_codes", false), USUAL);
     }
 
     #[test]
