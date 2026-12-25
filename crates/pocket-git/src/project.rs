@@ -65,6 +65,8 @@ pub struct Changed {
 
 #[derive(Debug)]
 pub struct Review {
+    /// What both sides last agreed on, which the changes are counted from.
+    pub base: Files,
     pub merged: Merged,
     pub ours: Files,
     pub incoming: Incoming,
@@ -306,6 +308,7 @@ impl Project {
             merged = self.merge(&base, &ours, &incoming.files)?;
         }
         Ok(Review {
+            base,
             merged,
             ours,
             incoming,

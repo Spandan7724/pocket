@@ -355,6 +355,29 @@ fn discard_takes_back_the_commits_of_the_vm_and_no_others() {
 }
 
 #[test]
+fn discard_leaves_a_commit_that_came_after_the_question() {
+    let Some(env) = env("late") else { return };
+    let dir = project(&env, "late");
+    git(&dir, &["init", "-q", "-b", "main"]);
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "first"]);
+    let mut p = terminal(&env, &dir, &[]);
+    line(&mut p, "echo x > made.txt; echo did $((1 + 1))", "did 2");
+    p.write(b"exit\r");
+    p.wait_for("[a]pply", 0, T);
+    p.write(b"d\r");
+    p.wait_for("[y/N]", 0, T);
+    let commit = "git -c user.name=V -c user.email=v@x commit -q --allow-empty -m late";
+    env.ok(&["exec", "late", "--", "sh", "-c", commit]);
+    p.write(b"y\r");
+    p.wait_for("changed since the review", 0, T);
+    p.wait_exit(T);
+    let log = env.ok(&["exec", "late", "--", "git", "log", "--format=%s"]);
+    assert_eq!(log, "late\nfirst\n");
+    env.ok(&["exec", "late", "--", "test", "-f", "made.txt"]);
+}
+
+#[test]
 fn a_sparse_checkout_is_not_a_deletion() {
     let Some(env) = env("sparse") else { return };
     let dir = project(&env, "mono");

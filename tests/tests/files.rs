@@ -374,6 +374,42 @@ fn questions_and_an_edit_made_meanwhile() {
     assert_eq!(read(&dir, "extra.txt"), "x\n");
 }
 
+#[test]
+fn a_sync_in_another_terminal_ends_an_open_review() {
+    let Some(a) = kvm_or_skip() else { return };
+    let env = Env::new("two", a.system.parent().unwrap());
+    let dir = folder(&env.root, Of::Git);
+    git(&dir, &["config", "user.name", "Sam"]);
+    git(&dir, &["config", "user.email", "sam@example.com"]);
+    let vm = format!("two-{}", std::process::id());
+    new_vm(&env, &vm, &dir);
+    let wait = Duration::from_secs(20);
+    for (i, more) in [&[][..], &["--commits"]].iter().enumerate() {
+        let name = format!("vm{i}.txt");
+        let make = format!("echo x > {name}; git add {name}; git commit -qm {name}");
+        env.ok(&["exec", &vm, "--", "sh", "-ec", &make]);
+        let mine = format!("my edit {i}\n");
+        put(&dir, "README.md", &mine);
+
+        let mut c = env.cmd("pocket");
+        c.args(["apply", &vm]).args(*more);
+        let mut t = Pty::spawn(c, 40, 100);
+        t.wait_for("[Y/n]", 0, wait);
+        env.ok(&["sync", &vm]);
+        let m = t.mark();
+        t.write(b"y\n");
+        t.wait_for("changed since the review", m, wait);
+        assert!(!t.wait_exit(wait).success());
+        assert_eq!(read(&dir, "README.md"), mine);
+        assert!(!dir.join(&name).exists());
+
+        let out = env.ok(&[&["apply", &vm][..], more].concat());
+        assert!(out.contains(&name) && !out.contains("README"), "{out}");
+        assert_eq!(read(&dir, "README.md"), mine);
+        assert_eq!(read(&dir, &name), "x\n");
+    }
+}
+
 /// Root in the VM replaces pocket's helper and hands the host trees made by hand.
 #[test]
 fn a_hostile_vm_cannot_leave_the_folder() {

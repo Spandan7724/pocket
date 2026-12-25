@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pocket_git::commits::{CommitsError, Plan};
-use pocket_git::files::{Files, RelPath};
+use pocket_git::files::{Entry, Files, RelPath};
 use pocket_git::merge::{self, Conflict, Why};
 use pocket_git::project::{Changed, HeldWhy, Project, Review};
 use pocket_git::store::{LeftOut, Skipped, Store};
@@ -492,10 +492,12 @@ fn commits_err(e: CommitsError) -> RpcError {
     }
 }
 
-/// Stands for everything a review was made from.
-fn token(r: &Review, tree: &str, want: ReviewOf, plan: Option<&Plan>) -> String {
+/// Stands for everything a review showed and an answer to it depends on. `commits` is
+/// [`newest`] where the VM's commits go.
+fn token(r: &Review, tree: &str, want: ReviewOf, plan: Option<&Plan>, commits: &str) -> String {
     use sha2::Digest;
     let mut h = sha2::Sha256::new();
+    // With its length and place, so that nothing can stand for something else.
     let mut add = |b: &[u8]| {
         h.update((b.len() as u64).to_le_bytes());
         h.update(b);
@@ -507,17 +509,45 @@ fn token(r: &Review, tree: &str, want: ReviewOf, plan: Option<&Plan>) -> String 
         ReviewOf::Discard => b"discard",
     });
     add(tree.as_bytes());
-    for (p, e) in &r.ours {
-        add(p.bytes());
-        add(e.kind.mode().as_bytes());
-        add(e.oid.as_bytes());
+    add(commits.as_bytes());
+    let entry = |e: &Option<Entry>| match e {
+        Some(e) => format!("{} {}", e.kind.mode(), e.oid),
+        None => "-".into(),
+    };
+    for files in [&r.base, &r.ours, &r.incoming.files, &r.merged.files] {
+        add(&files.len().to_le_bytes());
+        for (p, e) in files {
+            add(p.bytes());
+            add(e.kind.mode().as_bytes());
+            add(e.oid.as_bytes());
+        }
     }
+    add(&r.incoming.held.len().to_le_bytes());
+    for l in &r.incoming.held {
+        add(l.path.as_bytes());
+        add(held(l.why).as_bytes());
+    }
+    add(&r.conflicts().len().to_le_bytes());
     for c in r.conflicts() {
         add(c.path.bytes());
+        add(why(c).as_bytes());
+        for e in [&c.ours, &c.theirs, &c.both] {
+            add(entry(e).as_bytes());
+        }
     }
+    // `moved.new` differs each time commits are replayed; what is in it does not.
     if let Some(p) = plan {
-        add(p.moved.old.as_deref().unwrap_or_default().as_bytes());
-        add(p.theirs.as_bytes());
+        for id in [&p.moved.old, &p.moved.vm_base, &Some(p.theirs.clone())] {
+            add(id.as_deref().unwrap_or("-").as_bytes());
+        }
+        for (id, subject) in &p.commits {
+            add(id.as_bytes());
+            add(subject.as_bytes());
+        }
+        for (p, e) in &p.files {
+            add(p.bytes());
+            add(entry(e).as_bytes());
+        }
     }
     crate::daemon::hex(&h.finalize()[..16])
 }
@@ -647,6 +677,8 @@ pub async fn review(d: &Arc<Daemon>, pocket: &str, want: ReviewOf) -> R<FolderRe
     let rec = d.find(pocket)?;
     let live = d.running(&rec)?;
     let l = locked(d, &rec).await?;
+    // An apply this waited for can have changed where the VM's commits begin.
+    let rec = d.find(&rec.info.id)?;
     let commits = if want == ReviewOf::Commits {
         need_git(&l.project, &rec.info.name)?;
         Some(crate::review::fetch(d, &rec, false).await?)
@@ -659,9 +691,9 @@ pub async fn review(d: &Arc<Daemon>, pocket: &str, want: ReviewOf) -> R<FolderRe
         _lock,
     } = l;
     let (p, tree, missing) = fetch(project, &live).await?;
-    let lost = match want {
-        ReviewOf::Discard => own_commits(&live, &rec).await,
-        _ => 0,
+    let (newest, lost) = match want {
+        ReviewOf::Discard => (newest(&live, &rec).await?, own_commits(&live, &rec).await),
+        _ => (String::new(), 0),
     };
     let id = rec.info.id.clone();
     tokio::task::spawn_blocking(move || {
@@ -705,7 +737,7 @@ pub async fn review(d: &Arc<Daemon>, pocket: &str, want: ReviewOf) -> R<FolderRe
         }
         Ok(FolderReview {
             folder: p.folder.clone(),
-            token: token(&r, &tree, want, plan.as_ref()),
+            token: token(&r, &tree, want, plan.as_ref(), &newest),
             changes: changes.iter().map(change).collect(),
             conflicts: r
                 .conflicts()
@@ -808,6 +840,18 @@ async fn untouched(
     Ok(None)
 }
 
+/// The newest commits of what is checked out in the VM and of its own branch.
+async fn newest(live: &Live, rec: &PocketRecord) -> R<String> {
+    let Some(branch) = &rec.info.branch else {
+        return Ok(String::new());
+    };
+    let branch = format!("refs/heads/{branch}");
+    // Fails, but says the rest, if one of them has no commit yet.
+    let argv = ["git", "-C", &live.dir, "rev-parse", "HEAD", &branch];
+    let o = guest(live, &argv).await?;
+    Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
 /// Commits on the VM's branch that the host does not have.
 async fn own_commits(live: &Live, rec: &PocketRecord) -> u32 {
     if rec.info.branch.is_none() {
@@ -880,6 +924,14 @@ pub async fn apply(
         saved,
         _lock,
     } = locked(d, &rec).await?;
+    // An apply this waited for can have changed where the VM's commits begin.
+    let rec = d.find(&rec.info.id)?;
+    let newest = if want == ReviewOf::Discard {
+        let live = d.running(&rec)?;
+        newest(&live, &rec).await?
+    } else {
+        String::new()
+    };
     let branch = rec
         .info
         .branch
@@ -902,11 +954,11 @@ pub async fn apply(
         } else {
             None
         };
-        if token(&r, &tree, want, plan.as_ref()) != wanted {
+        if token(&r, &tree, want, plan.as_ref(), &newest) != wanted {
             return Err(err(
                 ErrorCode::InvalidState,
                 format!(
-                    "{} changed since the review; nothing was written",
+                    "{} or {name} changed since the review, here or from another terminal; nothing was written",
                     p.folder.display()
                 ),
             )
@@ -1107,5 +1159,134 @@ mod missing_tests {
         // What did not fit may have been anything.
         let cut = vec![b'x'; super::MAX_TOLD];
         assert_eq!(super::missing(&cut)[0].0, "more files");
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::*;
+
+    struct Lab(PathBuf, Project);
+
+    impl Drop for Lab {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn rel(s: &str) -> RelPath {
+        RelPath::new(s.as_bytes()).unwrap()
+    }
+
+    impl Lab {
+        fn new(tag: &str) -> Lab {
+            let top =
+                std::env::temp_dir().join(format!("pocket-token-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&top);
+            let folder = top.join("f");
+            std::fs::create_dir_all(&folder).unwrap();
+            for f in ["a", "b", "c"] {
+                std::fs::write(folder.join(f), "old\n").unwrap();
+            }
+            let p = Project {
+                store: Store::open(&top.join("s.git")).unwrap(),
+                folder,
+                is_git: false,
+                include: BTreeSet::new(),
+            };
+            let (base, _) = p.ours(&Files::new(), &Files::new()).unwrap();
+            p.agree("v1", &base).unwrap();
+            Lab(top, p)
+        }
+
+        /// The agreed files with these contents in the VM.
+        fn tree(&self, l: &[(&str, &str)]) -> String {
+            let mut files = self.1.base("v1").unwrap();
+            for (path, text) in l {
+                let oid = self.1.store.put_blob(text.as_bytes()).unwrap();
+                let kind = pocket_git::files::Kind::File;
+                files.insert(rel(path), pocket_git::files::Entry { kind, oid });
+            }
+            self.1.store.write_tree(&files).unwrap()
+        }
+
+        fn token(&self, tree: &str, want: ReviewOf) -> (Review, String) {
+            let r = self.1.review("v1", tree).unwrap();
+            let t = token(&r, tree, want, None, "");
+            (r, t)
+        }
+    }
+
+    #[test]
+    fn a_sync_after_the_review_makes_it_void() {
+        for want in [ReviewOf::Apply, ReviewOf::Sync, ReviewOf::Discard] {
+            let l = Lab::new("sync");
+            let tree = l.tree(&[("b", "vm\n")]);
+            std::fs::write(l.1.folder.join("a"), "my edit\n").unwrap();
+            let (r, before) = l.token(&tree, want);
+            assert_eq!(l.token(&tree, want).1, before, "nothing changed");
+            // Another terminal brings the edit into the VM, whose files are not fetched since.
+            l.1.agree("v1", &r.ours).unwrap();
+            let (now, after) = l.token(&tree, want);
+            assert_eq!(now.changes().len(), 2, "it would take the edit back");
+            assert_ne!(before, after, "{want:?}");
+        }
+    }
+
+    #[test]
+    fn whatever_the_result_depends_on_is_part_of_it() {
+        let l = Lab::new("parts");
+        std::fs::write(l.1.folder.join("a"), "host\n").unwrap();
+        let tree = l.tree(&[("a", "vm\n"), (".env", "KEY=1"), ("new", "x\n")]);
+        let (mut r, first) = l.token(&tree, ReviewOf::Apply);
+        assert_eq!((r.conflicts().len(), r.incoming.held.len()), (1, 1));
+        let mut seen = BTreeSet::from([first]);
+        let mut other = |r: &Review, what: &str| {
+            let t = token(r, &tree, ReviewOf::Apply, None, "");
+            assert!(seen.insert(t), "{what}");
+        };
+        r.incoming.held.clear();
+        other(&r, "what is held back");
+        r.merged.files.remove(&rel("new"));
+        other(&r, "the merged files");
+        r.merged.conflicts[0].why = Why::Whole;
+        other(&r, "why it asks");
+        r.merged.conflicts[0].both = None;
+        other(&r, "the merged text of a question");
+        r.merged.conflicts[0].theirs = None;
+        other(&r, "the VM's side of a question");
+        r.merged.conflicts.clear();
+        other(&r, "the question");
+        r.incoming.files.remove(&rel("c"));
+        other(&r, "the VM's files");
+        r.base.remove(&rel("c"));
+        other(&r, "the agreed files");
+        assert_ne!(
+            token(&r, &tree, ReviewOf::Discard, None, "1"),
+            token(&r, &tree, ReviewOf::Discard, None, "2"),
+            "the VM's commits"
+        );
+
+        let plan = |base: Option<&str>, entry: Option<pocket_git::files::Entry>| Plan {
+            moved: pocket_git::commits::Moved {
+                old: Some("1".into()),
+                new: "differs each time".into(),
+                vm_base: base.map(String::from),
+            },
+            theirs: "2".into(),
+            commits: vec![],
+            files: vec![(rel("a"), entry)],
+        };
+        let of = |p: &Plan| token(&r, &tree, ReviewOf::Commits, Some(p), "");
+        let a = plan(None, None);
+        assert_ne!(
+            of(&a),
+            of(&plan(Some("1"), None)),
+            "where its commits begin"
+        );
+        assert_ne!(of(&a), of(&plan(None, r.ours.get(&rel("a")).cloned())));
+        let mut again = plan(None, None);
+        again.moved.new = "replayed a second later".into();
+        assert_eq!(of(&a), of(&again));
     }
 }
