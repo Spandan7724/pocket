@@ -789,7 +789,7 @@ impl MitmHooks for PocketHooks {
                 if let Some(resp) = g.check(host, req, body, complete) {
                     return respond(resp);
                 }
-                push = g.forward(host, req);
+                push = g.forward(host, req, body, complete);
             }
             if Self::is_refresh(host, req)
                 && let Some(r) = self.token_service(req, body).await
@@ -843,13 +843,8 @@ impl MitmHooks for PocketHooks {
             }
             let mut replace = hide.0;
             replace.extend(push.replace.map(|(a, b)| (a.to_vec(), b.to_vec())));
-            (
-                Action::Forward { injected },
-                Answer {
-                    replace,
-                    reader: None,
-                },
-            )
+            let reader = push.report.map(|r| Box::new(r) as _);
+            (Action::Forward { injected }, Answer { replace, reader })
         })
     }
 }
