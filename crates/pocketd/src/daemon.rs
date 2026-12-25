@@ -1633,6 +1633,15 @@ impl Daemon {
         self.used_up(rec, None).map(drop)
     }
 
+    /// A VM that ended after it began to wake starts from its disk next.
+    fn ended_waking(&self, rec: &PocketRecord) {
+        tracing::warn!("{}: ended after it began to wake", rec.info.name);
+        match self.used_up(rec, None) {
+            Ok(_) => crate::lifecycle::remove_hibernations(self, &rec.info.id, None),
+            Err(e) => tracing::error!("{}: {}", rec.info.name, e.message),
+        }
+    }
+
     /// After a daemon restart: re-adopt VMs that still run, mark the rest broken.
     pub async fn readopt(self: &Arc<Self>) {
         let recs = match self.db(|s| s.pockets()) {
@@ -1683,13 +1692,7 @@ impl Daemon {
                         .as_ref()
                         .is_some_and(|vm| pocket_vmm::process::alive(vm.pid, vm.start_time)) => {}
                 PocketState::Hibernated if rec.vm_json.is_some() => {
-                    tracing::warn!("{}: ended after it began to wake", rec.info.name);
-                    match self.used_up(&rec, None) {
-                        Ok(_) => {
-                            crate::lifecycle::remove_hibernations(self, &rec.info.id, None);
-                        }
-                        Err(e) => tracing::error!("{}: {}", rec.info.name, e.message),
-                    }
+                    self.ended_waking(&rec);
                     continue;
                 }
                 PocketState::Hibernated | PocketState::Stopped => {
@@ -1699,6 +1702,7 @@ impl Daemon {
                 }
                 PocketState::Broken { .. } => continue,
             }
+            let process = vm.as_ref().map(|vm| (vm.pid, vm.start_time));
             let result = async {
                 let vm = vm.ok_or_else(|| err(ErrorCode::Internal, "no VM recorded"))?;
                 self.backend
@@ -1739,6 +1743,17 @@ impl Daemon {
                     tracing::info!("{}: re-adopted running VM", rec.info.name)
                 }
                 Err(e) => {
+                    // A process that is just ending still counts as alive, but does not answer.
+                    if let (PocketState::Hibernated, Some((pid, start))) =
+                        (&rec.info.state, process)
+                    {
+                        let end = pocket_vmm::process::wait_exit(pid, start);
+                        if let Ok(Ok(())) = tokio::time::timeout(Duration::from_secs(2), end).await
+                        {
+                            self.ended_waking(&rec);
+                            continue;
+                        }
+                    }
                     let _ = self.set_state(
                         &rec,
                         PocketState::Broken {

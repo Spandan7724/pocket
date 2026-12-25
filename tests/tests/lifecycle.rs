@@ -705,6 +705,26 @@ fn memory_a_vm_went_on_from_is_never_used_again() {
     assert!(said.contains("started again from its disk"), "{said}");
     assert!(after > before + 10, "{before}, then {after}");
 
+    // It ends while the next pocketd takes it over.
+    env.ok(&["exec", "web", "--", "sh", "-c", count]);
+    wake_and_kill_pocketd(&mut env, "POCKETD_TEST_WAKING");
+    let vm = vmms(&env);
+    assert_eq!(vm.len(), 1);
+    kill(vm[0], libc::SIGSTOP);
+    let begun = env.log().matches("listening on").count();
+    let mut c = env.cmd("pocket");
+    let c = c.args(["exec", "web", "--", "true"]).stderr(Stdio::piped());
+    let wakes = c.spawn().unwrap();
+    wait("the next pocketd", 30, || {
+        env.log().matches("listening on").count() > begun
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    kill(vm[0], libc::SIGKILL);
+    let o = wakes.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(o.status.success(), "{said}");
+    assert!(said.contains("started again from its disk"), "{said}");
+
     for at in ["POCKETD_TEST_LOADED", "POCKETD_TEST_WAKING"] {
         wake_and_kill_pocketd(&mut env, at);
         assert_eq!(vmms(&env).len(), 1);
