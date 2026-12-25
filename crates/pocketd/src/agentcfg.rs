@@ -4,7 +4,8 @@
 //! confirmation of exactly the content shown. Guest-modified config can carry hooks and MCP
 //! commands that would run on the host, so everything read back is hostile input.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Component, Path};
 use std::sync::Arc;
@@ -388,12 +389,34 @@ fn is_json(rel: &str) -> bool {
     rel.ends_with(".json") || rel.ends_with(".jsonc")
 }
 
+fn tangled(hits: &[keys::Hit]) -> bool {
+    hits.first().is_some_and(|h| h.name == keys::TANGLED)
+}
+
+/// The line each hit is in.
+fn lines_of(text: &str, hits: &[keys::Hit]) -> Vec<usize> {
+    let (mut line, mut from) = (1, 0);
+    hits.iter()
+        .map(|h| {
+            line += text[from..h.at.start].matches('\n').count();
+            from = h.at.start;
+            line
+        })
+        .collect()
+}
+
+/// How much text the names that lead to a value are.
+fn length(at: &[String]) -> usize {
+    at.iter().map(|n| n.len() + 1).sum()
+}
+
 /// What a host file looks like inside the pocket; `None` when it stays out.
 pub fn strip(rel: &str, data: &[u8], repl: &[(String, String)]) -> Option<Vec<u8>> {
     clean(rel, data, repl, true, &mut vec![]).ok()
 }
 
 const COMMENT: &str = "a comment";
+const TANGLED: &str = "it is too tangled to look for keys in";
 
 /// The file without secrets, or why it cannot be had without them. `whole`: a setting goes as a whole when there is a
 /// secret in it. `names`: what was blanked.
@@ -432,13 +455,17 @@ fn clean(
         }
         let kind = keys::Kind::of(rel, &text);
         let hits = keys::find(&text, kind, &keep);
+        if tangled(&hits) {
+            return Err(TANGLED);
+        }
         if hits.iter().any(|h| text[h.at.clone()].contains('\n')) {
             return Err("it holds a secret over several lines");
         }
-        let line = |at: usize| text[..at].matches('\n').count() + 1;
+        let lines = lines_of(&text, &hits);
         names.extend(
             hits.iter()
-                .map(|h| format!("{} (line {})", h.name, line(h.at.start))),
+                .zip(lines)
+                .map(|(h, line)| format!("{} (line {line})", h.name)),
         );
         let out = keys::blank(&text, &hits, BLANK);
         return match keys::find(&out, kind, &keep).is_empty() {
@@ -447,9 +474,19 @@ fn clean(
         };
     }
     let mut named = false;
+    let steps = keys::Steps::of(text.len());
+    let (mut seen, mut checked) = (HashSet::new(), HashSet::new());
     let mut hide = |at: &[String], before: Option<&str>, v: &str| {
-        let holds = |n: &String| !keys::find(&without(n), keys::Kind::Values, &[]).is_empty();
-        named |= at.iter().any(holds);
+        if !steps.go(length(at)) {
+            return None;
+        }
+        // Many settings can be below one name.
+        for n in at {
+            if !checked.contains(n) {
+                named |= !keys::find(&without(n), keys::Kind::Values, &[]).is_empty();
+                checked.insert(n.clone());
+            }
+        }
         if !secret(at, before, v, &keep) {
             return None;
         }
@@ -459,7 +496,7 @@ fn clean(
             .filter(|n| n.parse::<usize>().is_err())
             .collect();
         let name = name.join(".");
-        if !names.contains(&name) {
+        if seen.insert(name.clone()) {
             names.push(name);
         }
         let hits = keys::find(v, kind_of(at), &keep);
@@ -475,6 +512,9 @@ fn clean(
         // Comments are left behind: they can hold a key that was switched off.
         let mut v = jsonc(&text).ok_or(UNREADABLE)?;
         visit_json(&mut v, &mut vec![], None, &mut hide);
+        if steps.over() {
+            return Err(TANGLED);
+        }
         let out = serde_json::to_string_pretty(&v).map_err(|_| UNREADABLE)?;
         return match named || in_names(&v, &without) {
             true => Err(NAMED),
@@ -483,16 +523,21 @@ fn clean(
     }
     let mut doc: toml_edit::DocumentMut = text.parse().map_err(|_| UNREADABLE)?;
     visit_toml(doc.as_table_mut(), &mut vec![], &mut hide);
+    if steps.over() {
+        return Err(TANGLED);
+    }
     if named {
         return Err(NAMED);
     }
     let mut out = String::new();
+    let mut commented = false;
     for line in doc.to_string().split_inclusive('\n') {
         let comment = line.split_once('#').map(|(_, c)| c).unwrap_or("");
         let rest = without(comment);
         if keys::has_key(&rest) || !keys::find(&rest, keys::Kind::Values, &[]).is_empty() {
-            if !names.iter().any(|n| n == COMMENT) {
+            if !commented {
                 names.push(COMMENT.into());
+                commented = true;
             }
             // A `#` can also be part of a value; then the line stays only if it is not a comment.
             if line.trim_start().starts_with('#') {
@@ -722,7 +767,11 @@ fn restore(
     }
     // Only values that were hidden on the way in, each at its own place.
     let mut known: BTreeMap<Vec<String>, (String, String)> = BTreeMap::new();
+    let steps = keys::Steps::of(host.len());
     let mut learn = |at: &[String], before: Option<&str>, v: &str| {
+        if !steps.go(length(at)) {
+            return None;
+        }
         let part = mask.iter().fold(v.to_string(), |t, (r, w)| t.replace(r, w));
         if secret(at, before, v, &[]) || secret(at, before, &part, &[]) {
             known.insert(at.to_vec(), (REDACTED.into(), v.to_string()));
@@ -783,6 +832,17 @@ fn restore_lines(
     let (g, h) = (blanked(&guest)?, blanked(host)?);
     let lines = |t: &str| -> Vec<String> { t.split_inclusive('\n').map(String::from).collect() };
     let (g, h, real) = (lines(&g), lines(&h), lines(host));
+    // Where each line is in the host's file, and whether what was hidden in it differs.
+    let mut places: HashMap<&str, (Vec<usize>, bool)> = HashMap::new();
+    for (i, l) in h.iter().enumerate() {
+        let (at, differ) = places.entry(l).or_default();
+        *differ |= at.first().is_some_and(|f| real[*f] != real[i]);
+        at.push(i);
+    }
+    let mut count: HashMap<&str, usize> = HashMap::new();
+    for l in &g {
+        *count.entry(l).or_default() += 1;
+    }
     let mut out = String::new();
     let mut from = 0;
     for (n, line) in guest.split_inclusive('\n').enumerate() {
@@ -790,12 +850,12 @@ fn restore_lines(
             out.push_str(line);
             continue;
         }
-        let same = |i: &usize| h[*i] == g[n];
-        let values: BTreeSet<&String> = (0..h.len()).filter(same).map(|i| &real[i]).collect();
+        let (at, differ) = places.get(g[n].as_str()).ok_or(LOST)?;
         // Which of several, if one of them is gone?
-        let all = values.len() < 2
-            || g.iter().filter(|l| **l == g[n]).count() == (0..h.len()).filter(same).count();
-        let i = (from..h.len()).find(same).filter(|_| all).ok_or(LOST)?;
+        if *differ && count[g[n].as_str()] != at.len() {
+            return Err(LOST.into());
+        }
+        let i = *at.get(at.partition_point(|i| *i < from)).ok_or(LOST)?;
         out.push_str(&real[i]);
         from = i + 1;
     }
@@ -803,28 +863,35 @@ fn restore_lines(
 }
 
 /// Every value in a settings file with the names that lead to it. A list's new entry does not
-/// name the list it is in.
-fn values(rel: &str, text: &str) -> Vec<(String, String)> {
-    fn json(v: &serde_json::Value, at: &str, out: &mut Vec<(String, String)>) {
+/// name the list it is in. `None` when the names are too much text to repeat for each value.
+fn values(rel: &str, text: &str) -> Option<Vec<(String, String)>> {
+    let steps = keys::Steps::of(text.len());
+    fn json(v: &serde_json::Value, at: &str, out: &mut Vec<(String, String)>, steps: &keys::Steps) {
+        if !steps.go(at.len() + 1) {
+            return;
+        }
         match v {
             serde_json::Value::Object(m) => {
                 for (k, x) in m {
-                    json(x, &format!("{at}/{k}"), out);
+                    json(x, &format!("{at}/{k}"), out, steps);
                 }
             }
-            serde_json::Value::Array(a) => a.iter().for_each(|x| json(x, at, out)),
+            serde_json::Value::Array(a) => a.iter().for_each(|x| json(x, at, out, steps)),
             v => out.push((at.into(), v.to_string())),
         }
     }
     let mut out = vec![];
     if is_json(rel) {
         if let Some(v) = jsonc(text) {
-            json(&v, "", &mut out);
+            json(&v, "", &mut out, &steps);
         }
     } else if rel.ends_with(".toml")
         && let Ok(mut d) = text.parse::<toml_edit::DocumentMut>()
     {
         let mut add = |at: &[String], _: Option<&str>, v: &str| {
+            if !steps.go(length(at)) {
+                return None;
+            }
             let names: Vec<&str> = at.iter().map(String::as_str).collect();
             let names: Vec<&str> = names
                 .into_iter()
@@ -835,7 +902,7 @@ fn values(rel: &str, text: &str) -> Vec<(String, String)> {
         };
         visit_toml(d.as_table_mut(), &mut vec![], &mut add);
     }
-    out
+    (!steps.over()).then_some(out)
 }
 
 struct Sides<'a> {
@@ -847,17 +914,25 @@ struct Sides<'a> {
 /// in it, a hidden value that is a command looks the same before and after. Only names leave here.
 fn risky(rel: &str, shown: &Sides, real: &Sides) -> Vec<String> {
     let h = shown.host.unwrap_or("");
-    let lines = shown.guest.lines();
-    let changed: Vec<&str> = lines
-        .filter(|l| !h.lines().any(|x| x == *l))
-        .chain(h.lines().filter(|l| !shown.guest.lines().any(|x| x == *l)))
+    let (old, new): (HashSet<&str>, HashSet<&str>) =
+        (h.lines().collect(), shown.guest.lines().collect());
+    let changed: Vec<&str> = (shown.guest.lines().filter(|l| !old.contains(l)))
+        .chain(h.lines().filter(|l| !new.contains(l)))
         .collect();
+    let over = Cell::new(false);
+    let get = |t: &str| {
+        values(rel, t).unwrap_or_else(|| {
+            over.set(true);
+            vec![]
+        })
+    };
     let moved = |s: &Sides| -> Vec<String> {
-        let (old, new) = (values(rel, s.host.unwrap_or("")), values(rel, s.guest));
-        let gone = old.iter().filter(|v| !new.contains(v));
+        let (old, new) = (get(s.host.unwrap_or("")), get(s.guest));
+        let (had, has): (HashSet<_>, HashSet<_>) = (old.iter().collect(), new.iter().collect());
+        let gone = old.iter().filter(|v| !has.contains(v));
         let mut at: Vec<String> = new
             .iter()
-            .filter(|v| !old.contains(v))
+            .filter(|v| !had.contains(v))
             .chain(gone)
             .map(|(at, _)| at.clone())
             .collect();
@@ -865,15 +940,16 @@ fn risky(rel: &str, shown: &Sides, real: &Sides) -> Vec<String> {
         at
     };
     let (seen, all) = (moved(shown), moved(real));
-    let before = values(rel, h);
-    let hidden: Vec<String> = values(rel, shown.guest)
+    let before: HashSet<_> = get(h).into_iter().collect();
+    let hidden: HashSet<String> = get(shown.guest)
         .into_iter()
         .filter(|v| v.1.trim_matches('"') == REDACTED && !before.contains(v))
         .map(|(at, _)| at)
         .collect();
+    let low: Vec<String> = all.iter().map(|at| at.to_lowercase()).collect();
     let named = |k: &&str| {
         let k = k.to_lowercase();
-        all.iter().any(|at| at.to_lowercase().contains(&k))
+        low.iter().any(|at| at.contains(&k))
     };
     let mut hit: Vec<&str> = RISKY
         .iter()
@@ -888,27 +964,32 @@ fn risky(rel: &str, shown: &Sides, real: &Sides) -> Vec<String> {
         .into_iter()
         .chain(hit.iter().filter(whole).map(|k| k.to_string()))
         .collect();
-    for at in all
-        .iter()
-        .filter(|at| !seen.contains(at) || hidden.contains(at))
+    let seen: HashSet<&String> = seen.iter().collect();
+    let mut noted = HashSet::new();
+    for at in (all.iter())
+        .filter(|at| !seen.contains(at) || hidden.contains(*at))
+        .filter(|at| noted.insert(*at))
     {
         let at = pocket_git::files::printable_text(at.trim_start_matches('/').as_bytes());
-        let note = format!("{at} (its value is hidden here, and it changed)");
-        if !out.contains(&note) {
-            out.push(note);
-        }
+        out.push(format!("{at} (its value is hidden here, and it changed)"));
     }
     if !is_json(rel) && !rel.ends_with(".toml") {
-        let old = real.host.unwrap_or("");
-        for h in keys::find(real.guest, keys::Kind::of(rel, real.guest), &[]) {
-            if !old.contains(&real.guest[h.at.clone()]) {
-                let line = real.guest[..h.at.start].matches('\n').count() + 1;
+        let find = |t| keys::find(t, keys::Kind::of(rel, t), &[]);
+        let host = real.host.unwrap_or("");
+        let known: HashSet<&str> = (find(host).into_iter()).map(|h| &host[h.at]).collect();
+        let hits = find(real.guest);
+        over.set(over.get() || tangled(&hits));
+        for (h, line) in hits.iter().zip(lines_of(real.guest, &hits)) {
+            if !tangled(&hits) && !known.contains(&real.guest[h.at.clone()]) {
                 let name = pocket_git::files::printable_text(h.name.as_bytes());
                 out.push(format!(
                     "{name} in line {line} (its value is hidden here, and it changed)"
                 ));
             }
         }
+    }
+    if over.get() {
+        out.push(keys::TANGLED.into());
     }
     out
 }
@@ -1052,6 +1133,9 @@ pub async fn pull(
                 c,
                 Some("has comments on the host, which would be lost; edit it there".to_string()),
             ),
+            Ok(c) if clean(&rel, c.as_bytes(), &mask, true, &mut vec![]) == Err(TANGLED) => {
+                (gtext.clone(), Some(TANGLED.to_string()))
+            }
             Ok(c) => (c, None),
             Err(why) => (gtext.clone(), Some(why)),
         };
@@ -1705,6 +1789,98 @@ tokens = ["HIDDEN-list"]
             ".claude/projects/x",
         ] {
             assert!(!synced(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn large_files_take_no_longer_for_what_is_in_them() {
+        let many = |n: usize, f: &dyn Fn(usize) -> String| -> String {
+            let mut s = String::new();
+            for i in 0.. {
+                if s.len() >= n {
+                    break;
+                }
+                s += &f(i);
+            }
+            s
+        };
+        let secrets = |n| many(n, &|i| format!("API_KEY{i}=abc{i}d\n"));
+        type Make<'a> = &'a dyn Fn(usize) -> String;
+        let files: [(&str, Make); 11] = [
+            ("a.env", &secrets),
+            ("a.env", &|n| many(n, &|_| format!("A_KEY={BLANK}\n"))),
+            ("a.env", &|n| many(n, &|i| format!("API_KEY{i}={BLANK}\n"))),
+            ("a.md", &|n| many(n, &|i| format!("line {i}\n"))),
+            ("a.md", &|n| "a=[x,".repeat(n / 5)),
+            ("a.json", &|n| {
+                let list = "\"a\",".repeat(n / 8);
+                format!("{{\"{}\":[{list}\"b\"]}}", "k".repeat(n / 2))
+            }),
+            ("a.json", &|n| {
+                let all = many(n, &|i| format!("\"API_KEY{i}\":\"abc{i}d\","));
+                format!("{{{all}\"b\":1}}")
+            }),
+            ("a.json", &|n| {
+                let all = many(n, &|i| format!("\"API_KEY{i}\":\"{REDACTED}\","));
+                format!("{{{all}\"b\":1}}")
+            }),
+            ("a.toml", &|n| {
+                many(n, &|i| format!("API_KEY{i} = \"abc{i}d\" # A_KEY=b{i}\n"))
+            }),
+            ("a.toml", &|n| {
+                let list = "\"a\",".repeat(n / 8);
+                format!("{} = [{list}\"b\"]", "k".repeat(n / 2))
+            }),
+            ("a.toml", &|n| {
+                many(n, &|i| format!("[a.b{i}]\nc = \"d\"\n"))
+            }),
+        ];
+        for (i, (rel, make)) in files.iter().enumerate() {
+            let time = |n: usize| {
+                let (guest, host) = (make(n), secrets(n));
+                let start = std::time::Instant::now();
+                for host in [&guest, &host] {
+                    let _ = clean(rel, guest.as_bytes(), &[], false, &mut vec![]);
+                    let _ = restore(rel, &guest, Some(host), &[], &[]);
+                    let s = Sides {
+                        host: Some(host),
+                        guest: &guest,
+                    };
+                    risky(rel, &s, &s);
+                    loses_comments(rel, &guest, &[]);
+                }
+                start.elapsed().as_secs_f64()
+            };
+            let ok = (0..5).any(|_| time(40_000) < 24.0 * time(5_000));
+            assert!(ok, "{i}: {rel}");
+        }
+    }
+
+    #[test]
+    fn a_tangled_file_stays_out_and_is_not_taken_back() {
+        let t = "a=[x,".repeat(5000);
+        let why = |rel: &str, t: &str| clean(rel, t.as_bytes(), &[], true, &mut vec![]).err();
+        assert_eq!(why("a.md", &t), Some(TANGLED));
+        let long = format!(
+            "{{\"{}\":[{}\"b\"]}}",
+            "k".repeat(50_000),
+            "\"a\",".repeat(9000)
+        );
+        assert_eq!(why("a.json", &long), Some(TANGLED));
+        // In settings, only the value goes.
+        let json = format!("{{\"a\":\"{t}\",\"b\":\"c\"}}");
+        let out = clean("a.json", json.as_bytes(), &[], true, &mut vec![]).unwrap();
+        let out: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(out, serde_json::json!({"a": REDACTED, "b": "c"}));
+        for (rel, t) in [("a.md", &t), ("a.json", &long)] {
+            let s = Sides {
+                host: Some(""),
+                guest: t,
+            };
+            assert!(
+                risky(rel, &s, &s).iter().any(|r| r == keys::TANGLED),
+                "{rel}"
+            );
         }
     }
 }

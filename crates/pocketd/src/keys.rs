@@ -1,5 +1,6 @@
 //! Telling keys and passwords from other text in settings that go into a VM.
 
+use std::cell::Cell;
 use std::ops::Range;
 
 /// Whether a setting of this name usually holds a secret.
@@ -59,8 +60,9 @@ pub fn secret_var(name: &str) -> bool {
 /// Whether an address in the text has a secret in it, such as `?api_key=abc`.
 pub fn in_address(text: &str) -> bool {
     let mut out = vec![];
-    addresses(text, &mut out);
-    !out.is_empty()
+    let steps = Steps::of(text.len());
+    addresses(text, &mut out, &steps);
+    !out.is_empty() || steps.over()
 }
 
 /// How the keys of well-known services start, and how long the rest is at least.
@@ -209,6 +211,29 @@ pub struct Hit {
     pub at: Range<usize>,
 }
 
+/// How far a search may go in a text. Values can begin inside each other, and a VM can write a file in which they all do.
+pub struct Steps(Cell<usize>);
+
+impl Steps {
+    pub fn of(len: usize) -> Steps {
+        Steps(Cell::new(len * 16 + 4000))
+    }
+
+    /// `false` when they are used up.
+    pub fn go(&self, n: usize) -> bool {
+        let left = self.0.get().checked_sub(n);
+        self.0.set(left.unwrap_or(0));
+        left.is_some()
+    }
+
+    pub fn over(&self) -> bool {
+        self.0.get() == 0
+    }
+}
+
+/// The name of the only hit in a text that took too many steps: all of it counts as a secret.
+pub const TANGLED: &str = "text that is too tangled to look for keys in";
+
 /// Whether the text has a private key, not only the line one begins with.
 pub fn private_key(text: &str) -> bool {
     text.split("PRIVATE KEY-----").skip(1).any(|t| {
@@ -228,9 +253,16 @@ pub fn private_key(text: &str) -> bool {
 /// Every secret in a text, apart from private keys, in order and without overlaps. `ok`: stand-ins, which may stay.
 pub fn find(text: &str, kind: Kind, ok: &[&str]) -> Vec<Hit> {
     let mut out = vec![];
-    named(text, kind, &mut out);
-    options(text, kind, &mut out);
-    addresses(text, &mut out);
+    let steps = Steps::of(text.len());
+    named(text, kind, &mut out, &steps);
+    options(text, kind, &mut out, &steps);
+    addresses(text, &mut out, &steps);
+    if steps.over() {
+        return vec![Hit {
+            name: TANGLED.into(),
+            at: 0..text.len(),
+        }];
+    }
     let mut at = 0;
     for w in text.split(|c: char| !in_word(c)) {
         if shaped(w) && !w.contains("xxxx") {
@@ -275,29 +307,26 @@ pub fn blank(text: &str, hits: &[Hit], with: &str) -> String {
 
 /// Whether anything is left of a value without its variables and commands.
 pub fn literal(value: &str) -> bool {
-    let mut v = scheme(value.trim()).1;
-    // `session=$ID`, as in cookies
-    if let Some((name, rest)) = v.split_once('=')
-        && name.chars().all(in_word)
-        && rest.starts_with(['$', '{'])
-    {
-        v = rest;
-    }
-    let mut left = String::new();
+    let mut v = bare(value.trim());
+    let mut left = false;
     while let Some(c) = v.chars().next() {
         let to = |end: &str| v.find(end).map_or(v.len(), |i| i + end.len());
         let skip = if v.starts_with("$(") {
             closing(v, 1)
-        } else if v.starts_with("${") {
-            let n = closing(v, 1);
-            // `${NAME:-value}`
-            let other = v[..n].split_once(":-").map_or("", |(_, d)| d);
-            if literal(other.strip_suffix('}').unwrap_or(other)) {
-                return true;
-            }
-            n
-        } else if v.starts_with("{{") {
+        } else if v.starts_with("{{") || v.starts_with("${{") {
             to("}}")
+        } else if let Some(name) = v.strip_prefix("${") {
+            let end = name.find(['{', '}']).unwrap_or(name.len());
+            // `${NAME:-value}`
+            if let Some(i) = name[..end].find(":-") {
+                v = bare(&name[i + 2..]);
+                continue;
+            }
+            // `${NAME:+${OTHER:-value}}`
+            match name[..end].ends_with('$') && name[end..].starts_with('{') {
+                true => 2 + end - 1,
+                false => (2 + end + 1).min(v.len()),
+            }
         } else if v.starts_with("{env:") || v.starts_with("{file:") || template(v) {
             to("}")
         } else if let Some(rest) = v.strip_prefix('`') {
@@ -308,19 +337,26 @@ pub fn literal(value: &str) -> bool {
         } else if v.starts_with("\\t") || v.starts_with("\\n") {
             2
         } else {
-            left.push(c);
+            left |= c.is_alphanumeric();
             c.len_utf8()
         };
         v = &v[skip..];
     }
-    left.chars().any(char::is_alphanumeric)
+    left
+}
+
+/// A value without `Bearer ` and, as in cookies, without the name in `session=$ID`.
+fn bare(v: &str) -> &str {
+    let v = scheme(v).1;
+    let rest = v.trim_start_matches(in_word).strip_prefix('=');
+    rest.filter(|r| r.starts_with(['$', '{'])).unwrap_or(v)
 }
 
 /// `{name}` or `{self.name}`
 fn template(v: &str) -> bool {
-    let inner = v.strip_prefix('{').and_then(|v| v.split_once('}'));
-    inner.is_some_and(|(n, _)| {
-        n.starts_with(|c: char| !c.is_ascii_digit()) && n.chars().all(in_word)
+    v.strip_prefix('{').is_some_and(|v| {
+        v.starts_with(|c: char| in_word(c) && !c.is_ascii_digit())
+            && v.trim_start_matches(in_word).starts_with('}')
     })
 }
 
@@ -345,13 +381,13 @@ fn scheme(v: &str) -> (usize, &str) {
     const SCHEMES: [&str; 8] = [
         "bearer", "basic", "token", "bot", "apikey", "api-key", "key", "digest",
     ];
-    let Some((s, rest)) = v.split_once(' ') else {
+    let known = |s: &&&str| {
+        v.get(..s.len()).is_some_and(|v| v.eq_ignore_ascii_case(s)) && v[s.len()..].starts_with(' ')
+    };
+    let Some(s) = SCHEMES.iter().find(known) else {
         return (0, v);
     };
-    if !SCHEMES.contains(&s.to_ascii_lowercase().as_str()) {
-        return (0, v);
-    }
-    let rest = rest.trim_start();
+    let rest = v[s.len()..].trim_start();
     (v.len() - rest.len(), rest)
 }
 
@@ -421,6 +457,8 @@ pub fn plain(name: &str, value: &str) -> bool {
         || (v.starts_with('<') && v.ends_with('>'))
         || (low.starts_with("http://") || low.starts_with("https://"))
             && !v.contains(char::is_whitespace)
+            // Addresses in addresses in addresses are odd enough.
+            && v.matches("://").nth(4).is_none()
             && !in_address(v)
 }
 
@@ -445,7 +483,7 @@ fn judge(name: &str, value: &str, kind: Kind, quoted: bool) -> bool {
 }
 
 /// `NAME=value`, `name: value`, `"name": "value"`, `${NAME:-value}` and lists of them.
-fn named(text: &str, kind: Kind, out: &mut Vec<Hit>) {
+fn named(text: &str, kind: Kind, out: &mut Vec<Hit>, steps: &Steps) {
     let b = text.as_bytes();
     let get = |i: usize| b.get(i).copied().unwrap_or(b'\n');
     for i in 1..b.len() {
@@ -517,6 +555,9 @@ fn named(text: &str, kind: Kind, out: &mut Vec<Hit>) {
                 break;
             }
             let (v, quoted, next) = value(text, k, default);
+            if !steps.go(next.max(v.end) - k + 8) {
+                return;
+            }
             let (cut, bare) = scheme(&text[v.clone()]);
             let mut at = v.start + cut..v.end;
             // A name that is written like a variable is one, also in prose.
@@ -537,6 +578,9 @@ fn named(text: &str, kind: Kind, out: &mut Vec<Hit>) {
             if hit {
                 if !quoted && list.is_none() && kind == Kind::Lines {
                     let line = text[at.end..].lines().next().unwrap_or("");
+                    if !steps.go(line.len()) {
+                        return;
+                    }
                     at.end += line.split(" #").next().unwrap_or("").trim_end().len();
                 }
                 out.push(Hit {
@@ -554,6 +598,22 @@ fn named(text: &str, kind: Kind, out: &mut Vec<Hit>) {
 
 /// The value that starts at `k`: its place without quotes, whether it has some, and what follows.
 fn value(text: &str, k: usize, default: bool) -> (Range<usize>, bool, usize) {
+    let mut from = k;
+    loop {
+        let (at, quoted, next) = word(text, from, default);
+        // `Bearer abc`
+        let more = !quoted && text[at.end..].starts_with(' ') && scheme(&text[from..=at.end]).0 > 0;
+        if !more {
+            return match from == k {
+                true => (at, quoted, next),
+                false => (k..at.end, false, next),
+            };
+        }
+        from = at.end + 1;
+    }
+}
+
+fn word(text: &str, k: usize, default: bool) -> (Range<usize>, bool, usize) {
     let b = text.as_bytes();
     let rest = &text[k..];
     for q in ["\\\"", "\\'", "\"\"\"", "\"", "'", "`"] {
@@ -586,17 +646,11 @@ fn value(text: &str, k: usize, default: bool) -> (Range<usize>, bool, usize) {
         }
         i += 1;
     }
-    // `Bearer abc`
-    let first = &text[k..i];
-    if !first.is_empty() && b.get(i) == Some(&b' ') && scheme(&text[k..=i]).0 > 0 {
-        let (v, _, next) = value(text, i + 1, default);
-        return (k..v.end, false, next);
-    }
-    (k..i, false, i.max(k))
+    (k..i, false, i)
 }
 
 /// `--api-key value`, `curl -u me:value`, `set -gx NAME value`, `sshpass -p value`, `.netrc`.
-fn options(text: &str, kind: Kind, out: &mut Vec<Hit>) {
+fn options(text: &str, kind: Kind, out: &mut Vec<Hit>, steps: &Steps) {
     let mut base = 0;
     for line in text.split_inclusive('\n') {
         let mut words: Vec<Range<usize>> = vec![];
@@ -628,14 +682,21 @@ fn options(text: &str, kind: Kind, out: &mut Vec<Hit>) {
             }
         };
         for n in 0..words.len() {
+            if steps.over() {
+                return;
+            }
             let (w, next) = (word(n), words.get(n + 1).cloned());
             let after_quote = |at: usize| {
                 at.checked_sub(1)
                     .is_some_and(|i| b"\"'".contains(&text.as_bytes()[i]))
             };
-            let whole = |r: Range<usize>| match after_quote(r.start) {
-                true => value(text, r.start - 1, false).0,
-                false => r,
+            let whole = |r: Range<usize>| {
+                let r = match after_quote(r.start) {
+                    true => value(text, r.start - 1, false).0,
+                    false => r,
+                };
+                steps.go(r.len());
+                r
             };
             if let Some(name) = w.strip_prefix("--").filter(|w| !w.contains(['=', ':']))
                 && !name.starts_with("no-")
@@ -674,6 +735,9 @@ fn options(text: &str, kind: Kind, out: &mut Vec<Hit>) {
             let sshpass = program == "sshpass";
             if sshpass || ["mysql", "mysqldump", "mariadb"].contains(&program) {
                 for m in n + 1..words.len() {
+                    if !steps.go(8) {
+                        return;
+                    }
                     let r = words[m].clone();
                     if word(m) == "-p" && sshpass {
                         if let Some(v) = words.get(m + 1) {
@@ -692,12 +756,15 @@ fn options(text: &str, kind: Kind, out: &mut Vec<Hit>) {
             }
             if w == "set" && kind != Kind::Prose {
                 let mut m = n + 1;
-                while word(m).starts_with('-') {
+                while word(m).starts_with('-') && steps.go(8) {
                     m += 1;
                 }
                 let name = word(m);
                 if secret_var(name) {
                     for r in words.iter().skip(m + 1) {
+                        if !steps.go(r.len() + 8) {
+                            return;
+                        }
                         // The output of a command.
                         if text.as_bytes()[r.start - 1] == b'(' {
                             break;
@@ -721,7 +788,7 @@ fn options(text: &str, kind: Kind, out: &mut Vec<Hit>) {
 }
 
 /// Logins, parameters and the addresses that are a secret as a whole.
-fn addresses(text: &str, out: &mut Vec<Hit>) {
+fn addresses(text: &str, out: &mut Vec<Hit>, steps: &Steps) {
     let mut push = |name: &str, v: &str| {
         let start = v.as_ptr() as usize - text.as_ptr() as usize;
         out.push(Hit {
@@ -733,6 +800,9 @@ fn addresses(text: &str, out: &mut Vec<Hit>) {
         let rest = &text[i + 3..];
         let ends = |c: char| c.is_whitespace() || "\"'`<>\\".contains(c);
         let all = &rest[..rest.find(ends).unwrap_or(rest.len())];
+        if !steps.go(all.len() + 8) {
+            return;
+        }
         let (auth, tail) = all.split_at(all.find(['/', '?', '#']).unwrap_or(all.len()));
         let host = match auth.rsplit_once('@') {
             Some((who, host)) => {
@@ -883,5 +953,178 @@ mod tests {
         ] {
             assert!(!reference(no), "{no}");
         }
+    }
+
+    #[test]
+    fn variables_with_defaults() {
+        for yes in [
+            "${A:-abc}",
+            "${A:-${B:-abc}}",
+            "${A:+${B:-abc}}",
+            "${A:-Bearer abc}",
+            "${A}abc",
+        ] {
+            assert!(literal(yes), "{yes}");
+        }
+        for no in [
+            "${A:-}",
+            "${A:-$B}",
+            "${A:-${B:-${C}}}",
+            "${A:+${B}}",
+            "${A:-Bearer $B}",
+            "${A:-$(cat b)}",
+            "${{ secrets.ABC }}",
+            "session=${A}",
+        ] {
+            assert!(!literal(no), "{no}");
+        }
+    }
+
+    /// What values, lists, brackets, addresses and commands begin with, and what they are made of.
+    const BITS: &[&str] = &[
+        "a=[",
+        "a=",
+        "a:-",
+        "a=\"",
+        "a='\\",
+        "a=\"\"\"",
+        "a=`",
+        "a=[x,",
+        "a={x,",
+        "KEY=(",
+        "API_KEY=[a ",
+        "API_KEY=x ",
+        "A_KEY: ",
+        "API_KEY = \\\n",
+        "a=x1y2z3",
+        "KEY=[http://a/?key=b,",
+        "a=http://b?k=",
+        "${",
+        "$(",
+        "a=$(",
+        "a=${",
+        "${A:-",
+        "${A:-$",
+        "${A:+${",
+        "${{:-",
+        "{{",
+        "{a",
+        "{env:",
+        "$",
+        "`",
+        "}",
+        ")",
+        "]",
+        "\"",
+        "'",
+        "\\",
+        "\\n",
+        " ",
+        ",",
+        "http://",
+        "http://a?",
+        "http://mcp.x/a1",
+        "://a@",
+        "?k=",
+        "mcp/",
+        "hooks.slack.com/services/T1/B2/abcd12345",
+        "Bearer ",
+        "a=Bearer ",
+        "token ",
+        "-u ",
+        "--api-key ",
+        "--api-key \"",
+        "set ",
+        "set - ",
+        "set A_KEY ",
+        "mysql ",
+        "sshpass -",
+        "curl -u a:b ",
+        "PRIVATE KEY-----",
+        "eyJ",
+        "ghp_abcdefghij0123456789",
+        "x1y2z3a4b5c6d7e8f9",
+        "\u{e9}",
+        "\u{85}",
+        "\r",
+        "\n",
+    ];
+
+    fn numbers() -> impl FnMut(usize) -> usize {
+        let mut s = 88172645463325252u64;
+        move |n| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s % n as u64) as usize
+        }
+    }
+
+    /// The seconds that every search in a text takes.
+    fn search(text: &str, kind: Kind) -> f64 {
+        let start = std::time::Instant::now();
+        blank(text, &find(text, kind, &["x1y2"]), "B");
+        let _ = (private_key(text), has_key(text), literal(text));
+        let _ = (plain("n", text), in_address(text));
+        start.elapsed().as_secs_f64()
+    }
+
+    #[test]
+    fn any_text_can_be_searched() {
+        let mut r = numbers();
+        for _ in 0..10_000 {
+            let t: String = (0..1 + r(14)).map(|_| BITS[r(BITS.len())]).collect();
+            for kind in [Kind::Values, Kind::Lines, Kind::Prose] {
+                search(&t, kind);
+            }
+        }
+    }
+
+    #[test]
+    fn time_grows_with_the_text_only() {
+        const KINDS: [Kind; 3] = [Kind::Values, Kind::Lines, Kind::Prose];
+        let mut r = numbers();
+        let mut units: Vec<String> = BITS
+            .iter()
+            .flat_map(|b| [b.to_string(), format!("{b}\n")])
+            .collect();
+        for _ in 0..40 {
+            units.push((0..2 + r(4)).map(|_| BITS[r(BITS.len())]).collect());
+        }
+        // Eight times the text: 64 times the time if it grew with the square. The best of a few, as others use the machine.
+        for (i, unit) in units.iter().enumerate() {
+            let time = |n: usize| search(&unit.repeat(n / unit.len() + 1), KINDS[i % 3]);
+            let ok = (0..5).any(|_| time(4_000) < 24.0 * time(500));
+            assert!(ok, "{unit:?}");
+        }
+        // As large as a file may be.
+        let n = 1 << 20;
+        let all: String = (units.iter())
+            .map(|u| u.repeat(n / units.len() / u.len()))
+            .collect();
+        let part = &all[..all.floor_char_boundary(n / 16)];
+        let ok = (0..3).any(|_| search(&all, Kind::Lines) < 48.0 * search(part, Kind::Lines));
+        assert!(ok);
+        // Recursion would end the program.
+        for unit in ["a=Bearer ", "${A:-"] {
+            search(&unit.repeat(30_000), Kind::Values);
+        }
+    }
+
+    #[test]
+    fn a_tangled_text_counts_as_a_secret() {
+        for unit in ["a=[x,", "a:-", "?k=", "http://", "mysql ", "a=$("] {
+            let t = unit.repeat(20_000);
+            let hits = find(&t, Kind::Values, &[]);
+            assert_eq!(hits.len(), 1, "{unit}");
+            assert_eq!(
+                (hits[0].name.as_str(), &hits[0].at),
+                (TANGLED, &(0..t.len()))
+            );
+        }
+        // Large, but not tangled.
+        let t = "export A=\"b c\" # see http://a.example/?b=c\nx = [1, 2, {\"a\": \"b\"}]\n"
+            .repeat(9000);
+        assert_eq!(find(&t, Kind::Values, &[]), vec![]);
     }
 }
