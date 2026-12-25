@@ -26,6 +26,17 @@ pub fn cpu_ticks(pid: u32, start: u64) -> Option<u64> {
     Some(f.get(11)?.parse::<u64>().ok()? + f.get(12)?.parse::<u64>().ok()?)
 }
 
+/// Memory of a process that no file on disk backs, in MiB.
+pub fn memory_mib(pid: u32) -> u64 {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    let kib = |field: &str| -> u64 {
+        let line = text.lines().find_map(|l| l.strip_prefix(field));
+        let n = line.and_then(|l| l.split_whitespace().next()?.parse().ok());
+        n.unwrap_or(0)
+    };
+    (kib("RssAnon:") + kib("RssShmem:")) >> 10
+}
+
 pub fn clock_ticks_per_sec() -> u64 {
     // SAFETY: sysconf has no preconditions.
     let n = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };

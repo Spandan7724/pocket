@@ -1,0 +1,124 @@
+//! Folder VMs that nobody used for 30 days are deleted, unless they hold work that never reached
+//! the project (V12). The host cannot read a VM's disk, so an old VM is started once to find out.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use pocket_proto::rpc::{PocketKind, PocketState};
+use pocket_store::PocketRecord;
+
+use crate::daemon::{Daemon, R, now_ms};
+
+const EVERY: Duration = Duration::from_secs(3600);
+/// A VM that could not be looked at is tried again after this long.
+const RETRY: Duration = Duration::from_secs(24 * 3600);
+
+/// Tests let time pass with this.
+fn later_ms() -> Option<u64> {
+    let v = std::env::var("POCKETD_TEST_LATER").ok()?;
+    pocket_proto::rpc::parse_duration_ms(&v)
+}
+
+pub fn spawn(d: &Arc<Daemon>) {
+    let weak = Arc::downgrade(d);
+    let tested = later_ms().is_some();
+    tokio::spawn(async move {
+        let mut failed: HashMap<String, Instant> = HashMap::new();
+        loop {
+            // Not while the user waits for the first command after starting the computer.
+            tokio::time::sleep(if tested {
+                Duration::from_secs(1)
+            } else {
+                EVERY
+            })
+            .await;
+            let Some(d) = weak.upgrade() else { return };
+            once(&d, &mut failed).await;
+        }
+    });
+}
+
+async fn once(d: &Arc<Daemon>, failed: &mut HashMap<String, Instant>) {
+    let limit = d.config.delete_after_ms;
+    if limit == 0 {
+        return;
+    }
+    let now = now_ms() + later_ms().unwrap_or(0);
+    let old = |t: u64| now.saturating_sub(t) > limit;
+    failed.retain(|_, t| t.elapsed() < RETRY);
+    for rec in d.db(|s| s.pockets()).unwrap_or_default() {
+        let checked = Daemon::meta(&rec).kept_since == Some(rec.info.last_active_at);
+        let asleep = matches!(
+            rec.info.state,
+            PocketState::Hibernated | PocketState::Stopped
+        );
+        if rec.info.kind != PocketKind::Folder
+            || !asleep
+            || checked
+            || !old(rec.info.last_active_at)
+            || failed.contains_key(&rec.info.id)
+        {
+            continue;
+        }
+        if let Err(e) = look(d, &rec).await {
+            tracing::warn!(
+                "{}: unused for long; it could not be checked for unapplied changes: {}",
+                rec.info.name,
+                e.message
+            );
+            failed.insert(rec.info.id.clone(), Instant::now());
+        }
+    }
+    let d = d.clone();
+    let _ =
+        tokio::task::spawn_blocking(move || crate::templates::drop_unused(&d, limit, now)).await;
+}
+
+/// Deletes the VM, or puts it back as it was if it holds unapplied work.
+async fn look(d: &Arc<Daemon>, rec: &PocketRecord) -> R<()> {
+    let name = &rec.info.name;
+    let used = rec.info.last_active_at;
+    match rec.info.state {
+        PocketState::Stopped => d.start(name).await.map(drop)?,
+        _ => d.wake(name).await.map(drop)?,
+    }
+    let touched = d.find(name)?.info.last_active_at;
+    let work = crate::project::unapplied(d, name).await;
+    let lock = d.op_lock(&rec.info.id);
+    let guard = lock.lock().await;
+    let now = d.find(name)?;
+    if now.info.last_active_at != touched || attached(d, &now).await {
+        // Someone came back to it just now.
+        return Ok(());
+    }
+    if matches!(work, Ok(None)) {
+        tracing::info!("{name}: unused for long and without unapplied changes; removed");
+        return d.remove_locked(&now).await;
+    }
+    drop(guard);
+    match rec.info.state {
+        PocketState::Stopped => d.stop(name).await.map(drop)?,
+        _ => d.hibernate(name).await.map(drop)?,
+    }
+    d.db(|s| s.touch(&rec.info.id, used))?;
+    if let Some(why) = work? {
+        tracing::info!("{name}: unused for long, but kept: {why}");
+        let mut meta = Daemon::meta(&d.find(name)?);
+        meta.kept_since = Some(used);
+        d.save_meta(&rec.info.id, &meta)?;
+    }
+    Ok(())
+}
+
+async fn attached(d: &Daemon, rec: &PocketRecord) -> bool {
+    use pocket_proto::guest::{HostReq, Reply};
+    let Some(live) = d.live(&rec.info.id) else {
+        return false;
+    };
+    let ask = live.guest.request(HostReq::SessionList);
+    match tokio::time::timeout(Duration::from_secs(5), ask).await {
+        Ok(Ok(Reply::Sessions(l))) => l.iter().any(|s| s.attached > 0),
+        _ => true,
+    }
+}

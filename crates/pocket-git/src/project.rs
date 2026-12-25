@@ -153,6 +153,13 @@ impl Project {
         }
     }
 
+    /// Whether a tree fetched from a VM is what both sides last agreed on.
+    pub fn is_base(&self, vm: &str, tree: &str) -> Result<bool, GitError> {
+        let base = self.base(vm)?;
+        let theirs = self.incoming(&base, tree)?;
+        Ok(theirs.held.is_empty() && theirs.files == base)
+    }
+
     pub fn agree(&self, vm: &str, files: &Files) -> Result<String, GitError> {
         let c = self.store.commit(&self.store.write_tree(files)?, None)?;
         self.store.set_ref(&Self::base_ref(vm)?, &c)?;

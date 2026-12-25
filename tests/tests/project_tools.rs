@@ -7,9 +7,7 @@ use std::time::Duration;
 
 use pocket_tests::cli::Env;
 use pocket_tests::kvm_or_skip;
-use pocket_tests::pty::Pty;
-
-const T: Duration = Duration::from_secs(400);
+use pocket_tests::pty::{enter, shell};
 
 fn env(tag: &str) -> Option<Env> {
     let a = kvm_or_skip()?;
@@ -44,31 +42,6 @@ fn repository(dir: &Path) {
         let o = c.args(who).args(a).current_dir(dir).status();
         assert!(o.unwrap().success());
     }
-}
-
-fn enter(env: &Env, dir: &Path) -> Pty {
-    let mut c = env.cmd("pocket");
-    c.current_dir(dir).env("TERM", "xterm-256color");
-    Pty::spawn(c, 40, 160)
-}
-
-/// Runs `cmd` in the shell of `p` and returns what the terminal showed since pocket began.
-fn shell(p: &mut Pty, cmd: &str) -> String {
-    p.wait_for("$ ", 0, T);
-    let mark = p.mark();
-    p.write(format!("{cmd}; echo status=$?=\r").as_bytes());
-    p.wait_for("status=0=", mark, T);
-    p.write(b"exit\r");
-    // A lock file is a change; Enter keeps it in the VM.
-    while p.child.try_wait().unwrap().is_none() {
-        if p.text_since(mark).contains("[k]eep") {
-            p.write(b"\r");
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    p.wait_exit(T);
-    p.text_since(0)
 }
 
 fn run(env: &Env, dir: &Path, cmd: &str) -> Output {

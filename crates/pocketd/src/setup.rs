@@ -275,15 +275,18 @@ pub async fn prepare(d: &Arc<Daemon>, progress: &(dyn Fn(&str) + Send + Sync)) -
 pub struct Wanted {
     pub cpus: u8,
     pub memory_mib: u32,
+    pub disk_mib: u64,
     pub shell: Option<String>,
 }
 
 pub fn wanted(rec: &PocketRecord, meta: &Meta) -> Wanted {
+    let disk_mib = (rec.info.disk_bytes >> 20).max(meta.own_disk_mib.unwrap_or(0));
     // Nothing changes because of a file that cannot be read.
     let Some(default) = config::vm_size() else {
         return Wanted {
             cpus: rec.info.vcpus,
             memory_mib: rec.info.memory_mib,
+            disk_mib,
             shell: None,
         };
     };
@@ -298,6 +301,7 @@ pub fn wanted(rec: &PocketRecord, meta: &Meta) -> Wanted {
             None if meta.follows_settings => default.memory_mib,
             None => rec.info.memory_mib,
         },
+        disk_mib,
         shell: meta
             .account
             .as_ref()
@@ -319,6 +323,9 @@ pub fn after_restart(rec: &PocketRecord, meta: &Meta) -> Vec<String> {
     }
     if w.memory_mib != rec.info.memory_mib {
         out.push(format!("{} memory", size(w.memory_mib.into())));
+    }
+    if w.disk_mib << 20 > rec.info.disk_bytes {
+        out.push(format!("{} disk", size(w.disk_mib)));
     }
     if let (Some(s), Some(a)) = (w.shell, &meta.account)
         && s != a.shell

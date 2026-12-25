@@ -5,9 +5,12 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use crate::cli::Env;
 
 pub struct Pty {
     master: File,
@@ -213,4 +216,33 @@ impl Drop for Pty {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Tools may be downloaded before the prompt comes.
+const LONG: Duration = Duration::from_secs(400);
+
+/// `pocket` in `dir`, as a user types it.
+pub fn enter(env: &Env, dir: &Path) -> Pty {
+    let mut c = env.cmd("pocket");
+    c.current_dir(dir).env("TERM", "xterm-256color");
+    Pty::spawn(c, 40, 160)
+}
+
+/// Runs `cmd` in the shell of `p` and returns what the terminal showed since pocket began.
+pub fn shell(p: &mut Pty, cmd: &str) -> String {
+    p.wait_for("$ ", 0, LONG);
+    let mark = p.mark();
+    p.write(format!("{cmd}; echo status=$?=\r").as_bytes());
+    p.wait_for("status=0=", mark, LONG);
+    p.write(b"exit\r");
+    // A lock file is a change; Enter keeps it in the VM.
+    while p.child.try_wait().unwrap().is_none() {
+        if p.text_since(mark).contains("[k]eep") {
+            p.write(b"\r");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    p.wait_exit(LONG);
+    p.text_since(0)
 }

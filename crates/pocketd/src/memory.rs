@@ -1,0 +1,221 @@
+//! Whether another VM fits into memory (V14). A VM's size is a limit, not a reservation, so this
+//! counts what VMs really use. If the next one does not fit, idle VMs sleep, longest idle first.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use pocket_proto::rpc::{ErrorCode, PocketState};
+use pocket_store::PocketRecord;
+
+use crate::daemon::{Daemon, R, err};
+
+/// What a VM takes at least once it does something.
+const START_MIB: u64 = 384;
+/// Until a VM that just started has touched its memory, it counts with `START_MIB`.
+const SETTLES: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+pub struct Room {
+    /// One VM at a time is let in; two must not get the same memory.
+    turn: tokio::sync::Mutex<()>,
+    /// VMs that were let in a short time ago.
+    recent: std::sync::Mutex<HashMap<String, Recent>>,
+}
+
+struct Recent {
+    since: Instant,
+    /// Not in `Daemon::live` yet.
+    booting: bool,
+}
+
+fn host_mib(field: &str) -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = text.lines().find_map(|l| l.strip_prefix(field))?;
+    let kib: u64 = line
+        .trim_start_matches(':')
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    Some(kib >> 10)
+}
+
+struct Use {
+    name: Option<String>,
+    mib: u64,
+    recent: bool,
+}
+
+/// Every running VM, those kept ready included.
+fn in_use(d: &Daemon) -> Vec<Use> {
+    let mut recent = d.room.recent.lock().unwrap();
+    let mut all = vec![];
+    let live = d.live.lock().unwrap();
+    recent.retain(|id, r| r.since.elapsed() < SETTLES && (r.booting || live.contains_key(id)));
+    for l in live.values() {
+        all.push(Use {
+            name: Some(l.name.clone()),
+            mib: pocket_vmm::process::memory_mib(l.vm.pid),
+            recent: recent.contains_key(&l.id),
+        });
+    }
+    for pid in d.pool.pids() {
+        all.push(Use {
+            name: None,
+            mib: pocket_vmm::process::memory_mib(pid),
+            recent: false,
+        });
+    }
+    for _ in recent.keys().filter(|id| !live.contains_key(*id)) {
+        all.push(Use {
+            name: None,
+            mib: 0,
+            recent: true,
+        });
+    }
+    all
+}
+
+/// Memory another VM may still take, in MiB, and what limits it.
+fn free(d: &Daemon, all: &[Use]) -> (u64, &'static str) {
+    let owed: u64 = all
+        .iter()
+        .filter(|u| u.recent)
+        .map(|u| START_MIB.saturating_sub(u.mib))
+        .sum();
+    let host = match (host_mib("MemAvailable"), host_mib("MemTotal")) {
+        (Some(free), Some(total)) => free.saturating_sub(owed + (total / 20).max(512)),
+        _ => u64::MAX,
+    };
+    let Some(limit) = d.config.total_memory_mib else {
+        return (host, "this computer");
+    };
+    let used: u64 = all.iter().map(|u| u.mib.max(START_MIB)).sum();
+    let left = limit.saturating_sub(used);
+    if left < host {
+        (left, "`total_memory` in the settings")
+    } else {
+        (host, "this computer")
+    }
+}
+
+/// Whether a VM can be kept ready without being in the way.
+pub fn plenty(d: &Daemon) -> bool {
+    free(d, &in_use(d)).0 > 3 * START_MIB
+}
+
+fn gb(mib: u64) -> String {
+    format!("{:.1} GB", mib as f64 / 1024.0)
+}
+
+/// Lets the VM `id` start. Called with its lock held, or before it exists.
+pub async fn make_room(
+    d: &Arc<Daemon>,
+    id: &str,
+    name: &str,
+    memory_mib: u32,
+    progress: &(dyn Fn(&str) + Send + Sync),
+) -> R<()> {
+    let need = START_MIB.min(memory_mib.into());
+    let _turn = d.room.turn.lock().await;
+    if d.room.recent.lock().unwrap().contains_key(id) {
+        return Ok(());
+    }
+    let fits = |d: &Daemon| free(d, &in_use(d)).0 >= need;
+    if !fits(d) {
+        crate::pool::drain(d).await;
+    }
+    let mut busy = vec![];
+    if !fits(d) {
+        for rec in crate::lifecycle::longest_idle_first(d).await? {
+            if fits(d) {
+                break;
+            }
+            if rec.info.id == id {
+                continue;
+            }
+            match sleep(d, &rec, progress).await {
+                Ok(true) => {}
+                Ok(false) => busy.push(rec.info.name),
+                Err(e) => {
+                    tracing::warn!("{}: sleep to make room: {}", rec.info.name, e.message);
+                    busy.push(rec.info.name);
+                }
+            }
+        }
+    }
+    let all = in_use(d);
+    let (left, limit) = free(d, &all);
+    if left >= need {
+        let mut recent = d.room.recent.lock().unwrap();
+        let now = Recent {
+            since: Instant::now(),
+            booting: true,
+        };
+        recent.insert(id.to_string(), now);
+        return Ok(());
+    }
+    let mut names: Vec<_> = all.iter().filter_map(|u| u.name.as_deref()).collect();
+    names.sort_unstable();
+    let vms = match names.len() {
+        0 => "no other VM is running".to_string(),
+        n => format!(
+            "{n} busy VM{} use{} {}: {}",
+            if n == 1 { "" } else { "s" },
+            if n == 1 { "s" } else { "" },
+            gb(all.iter().map(|u| u.mib).sum()),
+            names.join(", ")
+        ),
+    };
+    tracing::info!("{name}: no room: {left} MiB left, {need} needed; busy: {busy:?}");
+    Err(err(
+        ErrorCode::HostSetup,
+        format!(
+            "not enough memory for {name}: it needs {} to start and {limit} leaves {}; {vms}",
+            gb(need),
+            gb(left)
+        ),
+    )
+    .hint(match (names.first(), limit.starts_with('`')) {
+        (Some(n), true) => format!(
+            "stop a VM, for example `pocket stop {n}`, or raise `total_memory` in config.toml"
+        ),
+        (Some(n), false) => {
+            format!("stop a VM, for example `pocket stop {n}`, or close other programs")
+        }
+        (None, true) => "raise `total_memory` in config.toml".into(),
+        (None, false) => "close other programs".into(),
+    }))
+}
+
+/// The VM runs now, or its start failed.
+pub fn booted(d: &Daemon, id: &str) {
+    if let Some(r) = d.room.recent.lock().unwrap().get_mut(id) {
+        r.booting = false;
+    }
+}
+
+/// Puts an idle VM to sleep; `false` if it is not idle or cannot sleep.
+async fn sleep(
+    d: &Arc<Daemon>,
+    rec: &PocketRecord,
+    progress: &(dyn Fn(&str) + Send + Sync),
+) -> R<bool> {
+    // Someone is starting, stopping or using it.
+    let lock = d.op_lock(&rec.info.id);
+    let Ok(_g) = lock.try_lock() else {
+        return Ok(false);
+    };
+    if !crate::lifecycle::can_sleep(d, rec).await? {
+        return Ok(false);
+    }
+    progress(&format!("note: {} sleeps to make room", rec.info.name));
+    tracing::info!("{}: idle; sleeps to make room", rec.info.name);
+    let rec = d.find(&rec.info.name)?;
+    d.hibernate_locked(&rec).await?;
+    Ok(matches!(
+        d.find(&rec.info.name)?.info.state,
+        PocketState::Hibernated
+    ))
+}

@@ -134,6 +134,8 @@ pub struct Daemon {
     pub builds: tokio::sync::Mutex<()>,
     pub holds: Arc<presets::Holds>,
     pub pool: crate::pool::Pool,
+    pub room: crate::memory::Room,
+    pub tracks: crate::lifecycle::Tracks,
     pub config: crate::config::DaemonConfig,
     pub events: broadcast::Sender<(u64, Event)>,
     seq: AtomicU64,
@@ -224,6 +226,11 @@ pub struct Meta {
     /// Size asked for at creation or with `pocket config --vm`.
     #[serde(default)]
     pub own_cpus: Option<u8>,
+    /// Its `last_active_at` when it was found to hold unapplied work after a long time.
+    #[serde(default)]
+    pub kept_since: Option<u64>,
+    #[serde(default)]
+    pub own_disk_mib: Option<u64>,
     #[serde(default)]
     pub own_memory_mib: Option<u32>,
     /// Otherwise its size is that of the settings, at each full start.
@@ -348,6 +355,8 @@ impl Daemon {
             builds: Default::default(),
             holds: Default::default(),
             pool: Default::default(),
+            room: Default::default(),
+            tracks: Default::default(),
             config: crate::config::DaemonConfig::load(),
         })
     }
@@ -767,6 +776,13 @@ impl Daemon {
             Some(p) => p.id.clone(),
             None => hex(&random_bytes(8)),
         };
+        let mib = shape.memory_mib;
+        if let Err(e) = crate::memory::make_room(self, &id, &name, mib, progress).await {
+            if let Some(p) = pooled {
+                crate::pool::discard(self, p).await;
+            }
+            return Err(e);
+        }
         let cid = self.db(|s| s.free_cid())?;
         let now = now_ms();
         let rec = PocketRecord {
@@ -903,6 +919,7 @@ impl Daemon {
                 let mode = pocket_image::disk::clone_disk(tpl, &dir.join("disk.raw"))
                     .map_err(|e| err(ErrorCode::HostSetup, e.to_string()))?;
                 tracing::info!("{name}: disk from project template {key} via {mode:?}");
+                crate::templates::touch_disk(tpl);
                 let mut m = Self::meta(&rec);
                 m.template = Some(key.clone());
                 m.template_logins = crate::templates::logins_in(tpl)?;
@@ -998,7 +1015,11 @@ impl Daemon {
                     let snapshot = project_key
                         .as_ref()
                         .map(|k| (k.as_str(), shape, &layers, preset.as_str()));
-                    self.build_template(&live, tpl, key, snapshot, tools.incomplete())
+                    let of = crate::templates::ProjectPart {
+                        place: &crate::project_tools::place(&wishes),
+                        incomplete: tools.incomplete(),
+                    };
+                    self.build_template(&live, tpl, key, snapshot, of)
                         .await?;
                 }
             }
@@ -1102,6 +1123,19 @@ impl Daemon {
     /// Starts the pocket's VM from `launch`; returns once the restore hook ran (restores)
     /// and the guest is configured.
     pub(crate) async fn boot(
+        self: &Arc<Self>,
+        rec: &PocketRecord,
+        layers: &Layers,
+        launch: Launch<'_>,
+    ) -> R<Arc<Live>> {
+        let (id, name, mib) = (&rec.info.id, &rec.info.name, rec.info.memory_mib);
+        crate::memory::make_room(self, id, name, mib, &|_| ()).await?;
+        let live = self.boot_now(rec, layers, launch).await;
+        crate::memory::booted(self, id);
+        live
+    }
+
+    async fn boot_now(
         self: &Arc<Self>,
         rec: &PocketRecord,
         layers: &Layers,
@@ -1482,7 +1516,12 @@ impl Daemon {
                     );
                     continue;
                 }
-                _ => continue,
+                PocketState::Hibernated | PocketState::Stopped => {
+                    let keep = Self::meta(&rec).hibernation.map(|(dir, _)| dir);
+                    crate::lifecycle::remove_hibernations(self, &rec.info.id, keep.as_deref());
+                    continue;
+                }
+                PocketState::Broken { .. } => continue,
             }
             let result = async {
                 let vm: VmHandle = rec
@@ -1494,13 +1533,13 @@ impl Daemon {
                     .adopt(&vm)
                     .await
                     .map_err(|e| err(ErrorCode::Vmm, e.to_string()))?;
+                // A paused guest cannot accept the control connection; the idle manager pauses it
+                // again if it stays idle. One that is said to run may be paused, too, if the last
+                // pocketd ended while it saved the VM's memory.
+                let resumed = self.backend.resume(&vm).await;
+                let stood_still = resumed.is_ok();
                 if rec.info.state == PocketState::Paused {
-                    // A paused guest cannot accept the control connection; the idle manager
-                    // pauses it again if it stays idle.
-                    self.backend
-                        .resume(&vm)
-                        .await
-                        .map_err(|e| err(ErrorCode::Vmm, e.to_string()))?;
+                    resumed.map_err(|e| err(ErrorCode::Vmm, e.to_string()))?;
                 }
                 let (proxy, hooks) = self.egress(&rec)?;
                 let mut tasks = net::listen(self, &rec, &vm.vsock_uds, proxy.clone())?;
@@ -1513,7 +1552,7 @@ impl Daemon {
                     &mut tasks,
                     GuestSetup {
                         configure: false,
-                        restore: None,
+                        restore: stood_still.then_some(Restore::Own),
                         pre: None,
                     },
                 )
@@ -1551,7 +1590,7 @@ impl Daemon {
         tpl: &Path,
         key: &str,
         snapshot: Option<(&str, crate::templates::Shape, &Layers, &str)>,
-        incomplete: bool,
+        of: crate::templates::ProjectPart<'_>,
     ) -> R<()> {
         // The stand-ins of its logins stay, for this VM goes on with them; the template says
         // which ones they are.
@@ -1566,7 +1605,7 @@ impl Daemon {
         if let Some((pkey, shape, layers, preset)) = snapshot {
             let rec = self.find(&live.name)?;
             match crate::templates::snapshot_pocket(
-                self, live, &rec, pkey, shape, layers, preset, "project", None, incomplete,
+                self, live, &rec, pkey, shape, layers, preset, "project", None, of,
             )
             .await
             {
@@ -1598,7 +1637,7 @@ impl Daemon {
             .map_err(|e| err(ErrorCode::Vmm, e.to_string()))?;
         let logins = Self::meta(&self.find(&live.name)?).stand_ins();
         let saved = copied.map_err(|e| e.to_string()).and_then(|m| {
-            crate::templates::publish_disk(&tmp, tpl, &logins, incomplete)
+            crate::templates::publish_disk(&tmp, tpl, &logins, of.incomplete)
                 .map(|()| m)
                 .map_err(|e| e.to_string())
         });
@@ -1806,6 +1845,20 @@ impl Daemon {
             rec.info.vcpus = w.cpus;
             rec.info.memory_mib = w.memory_mib;
         }
+        if w.disk_mib << 20 > rec.info.disk_bytes {
+            let disk = self.paths.pocket_dir(&rec.info.id).join("disk.raw");
+            let bytes = w.disk_mib << 20;
+            // Only ever longer; pocket-init makes the file system follow.
+            let grown = std::fs::OpenOptions::new().write(true).open(&disk);
+            grown
+                .and_then(|f| match f.metadata()?.len() < bytes {
+                    true => f.set_len(bytes),
+                    false => Ok(()),
+                })
+                .map_err(|e| err(ErrorCode::HostSetup, format!("{}: {e}", disk.display())))?;
+            self.db(|s| s.set_disk(&rec.info.id, bytes))?;
+            rec.info.disk_bytes = bytes;
+        }
         if let (Some(a), Some(shell)) = (&mut meta.account, w.shell)
             && a.shell != shell
         {
@@ -1821,6 +1874,7 @@ impl Daemon {
         name: &str,
         cpus: Option<u8>,
         memory_mib: Option<u32>,
+        disk_mib: Option<u64>,
         reset: bool,
     ) -> R<PocketInfo> {
         crate::setup::check_size(cpus, memory_mib)?;
@@ -1831,6 +1885,26 @@ impl Daemon {
         if reset {
             (meta.own_cpus, meta.own_memory_mib) = (None, None);
             meta.follows_settings = true;
+        }
+        if let Some(mib) = disk_mib {
+            let now = rec.info.disk_bytes >> 20;
+            if mib < now {
+                return Err(err(
+                    ErrorCode::BadRequest,
+                    format!(
+                        "{name} has a disk of {}, and a disk can only grow",
+                        crate::setup::size(now)
+                    ),
+                )
+                .hint(
+                    "it takes only the space its files need; a new VM can have a smaller disk: \
+                     `pocket config --disk SIZE`",
+                ));
+            }
+            if mib > 1 << 24 {
+                return Err(err(ErrorCode::BadRequest, "a disk can have at most 16 TB"));
+            }
+            meta.own_disk_mib = Some(mib);
         }
         meta.own_cpus = cpus.or(meta.own_cpus);
         meta.own_memory_mib = memory_mib.or(meta.own_memory_mib);
@@ -1935,7 +2009,7 @@ impl Daemon {
         self.remove_locked(&rec).await
     }
 
-    async fn remove_locked(self: &Arc<Self>, rec: &PocketRecord) -> R<()> {
+    pub(crate) async fn remove_locked(self: &Arc<Self>, rec: &PocketRecord) -> R<()> {
         if let Some(live) = self.live(&rec.info.id) {
             // Its disk goes, so only files in shared folders are worth saving.
             let shares = !Self::meta(rec).shares.is_empty();

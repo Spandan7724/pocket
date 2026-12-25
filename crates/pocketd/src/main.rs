@@ -7,6 +7,7 @@ mod config;
 mod daemon;
 mod doctor;
 mod enter;
+mod expiry;
 mod files;
 mod fullnet;
 mod guard;
@@ -18,6 +19,7 @@ mod keys;
 mod lease;
 mod lifecycle;
 mod logins;
+mod memory;
 mod net;
 mod paths;
 mod pool;
@@ -191,10 +193,12 @@ async fn run(paths: paths::Paths) -> ExitCode {
         d.backend.name(),
         d.backend.version()
     );
+    templates::drop_unfinished(&d);
     d.readopt().await;
     images::spawn_auto(&d);
     pool::spawn(&d);
     lifecycle::spawn_idle_manager(&d);
+    expiry::spawn(&d);
     let stop = Arc::new(tokio::sync::Notify::new());
     let server = tokio::spawn(rpc::serve(d.clone(), listener, stop.clone()));
     let mut term =

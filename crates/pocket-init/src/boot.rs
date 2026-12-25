@@ -165,7 +165,12 @@ pub fn boot(p: &mut Phases) -> io::Result<Cmdline> {
     p.mark("base");
 
     match c.disk.as_deref() {
-        Some(dev) => mount(dev, DISK, "ext4", libc::MS_NOATIME | libc::MS_NODEV, None)?,
+        Some(dev) => {
+            mount(dev, DISK, "ext4", libc::MS_NOATIME | libc::MS_NODEV, None)?;
+            if let Err(e) = crate::sys::fill_device(dev, DISK) {
+                log!("{dev} was made larger, but its file system was not: {e}");
+            }
+        }
         None => {
             log!("no pocket.disk=; changes live in memory only");
             mount("tmpfs", DISK, "tmpfs", libc::MS_NODEV, Some("mode=0755"))?

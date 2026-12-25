@@ -183,7 +183,11 @@ impl Daemon {
         let rec = self.find(name)?;
         let lock = self.op_lock(&rec.info.id);
         let _g = lock.lock().await;
-        let rec = self.find(&rec.info.name)?;
+        self.hibernate_locked(&self.find(&rec.info.name)?).await
+    }
+
+    pub async fn hibernate_locked(self: &Arc<Self>, rec: &PocketRecord) -> R<PocketInfo> {
+        let rec = rec.clone();
         if rec.info.state == PocketState::Hibernated {
             return Ok(self.info(rec));
         }
@@ -206,6 +210,7 @@ impl Daemon {
             self.backend.resume(&live.vm).await.map_err(vmm_err)?;
             live.paused.store(false, Ordering::SeqCst);
         }
+        slim(self, &live).await;
         live.guest
             .request(HostReq::Seal { account: None })
             .await
@@ -256,6 +261,63 @@ impl Daemon {
     }
 }
 
+/// Below this there is nothing to win.
+const WORTH_MIB: u64 = 128;
+/// For what programs in the VM take while the balloon is filled.
+const LEFT_MIB: u64 = 128;
+
+/// Gives memory back that the VM does not need, before it is written to disk. Files it has read
+/// stay in its cache for ever otherwise, and would make up most of a snapshot.
+pub async fn slim(d: &Daemon, live: &Live) {
+    let drop_cache = "sync; echo 1 > /proc/sys/vm/drop_caches; cat /proc/meminfo";
+    let req = crate::guest::ExecReq {
+        argv: &["/bin/sh", "-c", drop_cache],
+        env: vec![],
+        cwd: "/",
+        user: None,
+        stdin: None,
+    };
+    let run = live.guest.exec(req, 16 << 10);
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(20), run).await else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mib = |field: &str| -> Option<u64> {
+        let l = text.lines().find_map(|l| l.strip_prefix(field))?;
+        Some(l.split_whitespace().next()?.parse::<u64>().ok()? >> 10)
+    };
+    let (Some(total), Some(free)) = (mib("MemTotal:"), mib("MemFree:")) else {
+        return;
+    };
+    let held = pocket_vmm::process::memory_mib(live.vm.pid);
+    let take = free.saturating_sub(LEFT_MIB.max(free / 10));
+    if held.saturating_sub(total.saturating_sub(free)) < WORTH_MIB || take < WORTH_MIB {
+        return;
+    }
+    let started = Instant::now();
+    if d.backend.set_balloon(&live.vm, take << 20).await.is_ok() {
+        // Done when nothing more comes back.
+        let mut last = held;
+        while started.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let now = pocket_vmm::process::memory_mib(live.vm.pid);
+            if now < held && now + 16 > last {
+                break;
+            }
+            last = now;
+        }
+    }
+    if let Err(e) = d.backend.set_balloon(&live.vm, 0).await {
+        tracing::warn!("{}: give its memory back: {e}", live.name);
+    }
+    tracing::info!(
+        "{}: {held} MiB of memory, {} MiB needed ({:.0?})",
+        live.name,
+        pocket_vmm::process::memory_mib(live.vm.pid),
+        started.elapsed()
+    );
+}
+
 /// Removes hibernation images of a pocket except `keep`. Only called when no VM maps them.
 pub fn remove_hibernations(d: &Daemon, id: &str, keep: Option<&str>) {
     let dir = d.paths.pocket_dir(id);
@@ -267,7 +329,7 @@ pub fn remove_hibernations(d: &Daemon, id: &str, keep: Option<&str>) {
     }
 }
 
-struct Track {
+pub struct Track {
     sessions: HashMap<String, pocket_proto::rpc::SessionState>,
     cpu_ticks: Option<u64>,
     output_ms: u64,
@@ -301,30 +363,70 @@ fn thresholds(d: &Daemon, rec: &PocketRecord) -> (u64, u64) {
     )
 }
 
+/// Watched for as long as pocketd runs.
+pub type Tracks = tokio::sync::Mutex<HashMap<String, Track>>;
+
+/// VMs with shared folders or a network card have connections that sleep would cut.
+fn hibernatable(rec: &PocketRecord) -> bool {
+    let m = Daemon::meta(rec);
+    m.shares.is_empty() && m.net_mode.as_deref() != Some("full")
+}
+
+/// Running VMs that may sleep once they are idle.
+pub async fn longest_idle_first(d: &Daemon) -> R<Vec<PocketRecord>> {
+    let mut all: Vec<_> = d
+        .db(|s| s.pockets())?
+        .into_iter()
+        .filter(|r| matches!(r.info.state, PocketState::Running | PocketState::Paused))
+        .filter(|r| !r.info.kind.is_leased() && hibernatable(r))
+        .collect();
+    let tracks = d.tracks.lock().await;
+    let active = |r: &PocketRecord| tracks.get(&r.info.id).map(|t| t.last_active);
+    // One that was not looked at yet has just started.
+    all.sort_by_key(|r| (active(r).is_none(), active(r)));
+    Ok(all)
+}
+
+/// How long nothing may have happened in a VM that is put to sleep for another one.
+const QUIET_TICKS: u32 = 5;
+
+pub async fn can_sleep(d: &Daemon, rec: &PocketRecord) -> R<bool> {
+    let rec = d.find(&rec.info.name)?;
+    if rec.info.state == PocketState::Paused {
+        return Ok(d.activity(&rec.info.id).open.load(Ordering::SeqCst) == 0);
+    }
+    let Some(live) = d.live(&rec.info.id) else {
+        return Ok(false);
+    };
+    // CPU use needs some time to be measured.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (s, idle) = signals(d, &rec, &live).await;
+    let quiet = Duration::from_millis(d.config.idle_tick_ms) * QUIET_TICKS;
+    Ok(!s.active() && idle >= quiet)
+}
+
 /// Pauses pockets idle for `pause_after`, hibernates them after `hibernate_after`. A pocket
 /// with an attached client, PTY output, CPU use or open network streams is active.
 pub fn spawn_idle_manager(d: &Arc<Daemon>) {
     let weak = Arc::downgrade(d);
     let tick = Duration::from_millis(d.config.idle_tick_ms);
     tokio::spawn(async move {
-        let mut tracks: HashMap<String, Track> = HashMap::new();
         loop {
             tokio::time::sleep(tick).await;
             let Some(d) = weak.upgrade() else { return };
             let Ok(recs) = d.db(|s| s.pockets()) else {
                 continue;
             };
-            tracks.retain(|id, _| recs.iter().any(|r| &r.info.id == id));
-            for rec in recs {
-                let (pause_ms, hib_ms) = thresholds(&d, &rec);
+            let known = |id: &String| recs.iter().any(|r| &r.info.id == id);
+            d.tracks.lock().await.retain(|id, _| known(id));
+            for rec in &recs {
+                let (pause_ms, hib_ms) = thresholds(&d, rec);
                 match rec.info.state {
                     PocketState::Running => {
                         let Some(live) = d.live(&rec.info.id) else {
                             continue;
                         };
-                        let s = signals(&d, &rec, &live, &mut tracks).await;
-                        let t = &tracks[&rec.info.id];
-                        let idle = t.last_active.elapsed();
+                        let (s, idle) = signals(&d, rec, &live).await;
                         if !s.active() && pause_ms > 0 && idle >= Duration::from_millis(pause_ms) {
                             tracing::info!("{}: idle for {:.0?}; pausing", rec.info.name, idle);
                             if let Err(e) = d.pause(&rec.info.name).await {
@@ -333,32 +435,26 @@ pub fn spawn_idle_manager(d: &Arc<Daemon>) {
                         }
                     }
                     PocketState::Paused => {
-                        let Some(t) = tracks.get(&rec.info.id) else {
-                            // Paused by hand before we saw it: count from now.
-                            tracks.insert(rec.info.id.clone(), fresh(None));
-                            continue;
+                        // Paused by hand before we saw it: count from now.
+                        let idle = {
+                            let mut tracks = d.tracks.lock().await;
+                            let t = tracks.entry(rec.info.id.clone());
+                            t.or_insert_with(|| fresh(None)).last_active.elapsed()
                         };
                         let net = d.activity(&rec.info.id).open.load(Ordering::SeqCst) > 0;
-                        let m = Daemon::meta(&rec);
-                        let hibernatable =
-                            m.shares.is_empty() && m.net_mode.as_deref() != Some("full");
                         if !net
-                            && hibernatable
+                            && hibernatable(rec)
                             && hib_ms > 0
-                            && t.last_active.elapsed() >= Duration::from_millis(hib_ms)
+                            && idle >= Duration::from_millis(hib_ms)
                         {
-                            tracing::info!(
-                                "{}: idle for {:.0?}; hibernating",
-                                rec.info.name,
-                                t.last_active.elapsed()
-                            );
+                            tracing::info!("{}: idle for {idle:.0?}; hibernating", rec.info.name);
                             if let Err(e) = d.hibernate(&rec.info.name).await {
                                 tracing::warn!("{}: idle hibernate: {}", rec.info.name, e.message);
                             }
                         }
                     }
                     _ => {
-                        tracks.remove(&rec.info.id);
+                        d.tracks.lock().await.remove(&rec.info.id);
                     }
                 }
             }
@@ -378,12 +474,8 @@ fn fresh(cpu: Option<u64>) -> Track {
     }
 }
 
-async fn signals(
-    d: &Daemon,
-    rec: &PocketRecord,
-    live: &Live,
-    tracks: &mut HashMap<String, Track>,
-) -> Signals {
+/// What happens in the VM since the last look, and for how long nothing did.
+async fn signals(d: &Daemon, rec: &PocketRecord, live: &Live) -> (Signals, Duration) {
     let cpu = pocket_vmm::process::cpu_ticks(live.vm.pid, live.vm.start_time);
     let act = d.activity(&rec.info.id);
     let net_ms = act.last_ms.load(Ordering::SeqCst);
@@ -407,6 +499,7 @@ async fn signals(
         // An unresponsive guest is not evidence of idleness.
         None => (true, 0),
     };
+    let mut tracks = d.tracks.lock().await;
     let t = tracks
         .entry(rec.info.id.clone())
         .or_insert_with(|| fresh(cpu));
@@ -453,7 +546,14 @@ async fn signals(
     t.checked = Instant::now();
     if s.active() {
         t.last_active = Instant::now();
+        // For `unused for 30 days`: a VM that works on its own is used.
+        if now_ms().saturating_sub(rec.info.last_active_at) > USED_EVERY_MS {
+            t.touched = now_ms();
+            let _ = d.db(|s| s.touch(&rec.info.id, t.touched));
+        }
     }
     tracing::debug!("{}: idle signals {s:?}", rec.info.name);
-    s
+    (s, t.last_active.elapsed())
 }
+
+const USED_EVERY_MS: u64 = 3_600_000;

@@ -92,27 +92,27 @@ const LARGE: &[(&str, Need)] = &[
     // Whole toolchains on the VMs' disks.
     (
         "project_tools::node_python_and_go_projects_run_their_tests_on_first_entry",
-        need(1500, 2300),
+        need(1300, 2300),
     ),
     (
         "project_tools::rust_and_ruby_projects_run_their_tests_on_first_entry",
-        need(2700, 2300),
+        need(3300, 2300),
     ),
     (
         "project_tools::version_ranges_and_languages_without_a_version_are_served",
-        need(1500, 2300),
+        need(1400, 2300),
     ),
     (
         "project_tools::a_failed_install_gives_a_shell_and_says_why",
-        need(1200, 2300),
+        need(750, 2300),
     ),
     (
         "project_tools::throw_away_vms_do_not_download_the_tools_again",
-        need(5000, 2300),
+        need(6000, 2300),
     ),
     (
         "project_tools::an_agent_keeps_its_own_node_in_an_old_project",
-        need(1500, 3000),
+        need(750, 2600),
     ),
     (
         "project_tools::throw_away_vms_do_not_get_settings_through_a_template",
@@ -120,11 +120,31 @@ const LARGE: &[(&str, Need)] = &[
     ),
     (
         "project_tools::one_version_for_all_folders_and_the_users_choice_stays",
-        need(1500, 2300),
+        need(900, 2300),
     ),
     (
         "project_tools::tools_come_through_the_dev_profile_and_a_chosen_java_stays",
-        need(1500, 2300),
+        need(900, 2300),
+    ),
+    (
+        "lifecycle::a_disk_grows_with_everything_on_it_and_never_shrinks",
+        need(3500, 750),
+    ),
+    (
+        "lifecycle::a_pocketd_that_ends_while_a_vm_falls_asleep_costs_nothing",
+        need(1000, 750),
+    ),
+    (
+        "lifecycle::sleep_saves_what_programs_need_and_not_the_cache",
+        need(2300, 1700),
+    ),
+    (
+        "lifecycle::idle_vms_sleep_for_others_and_busy_ones_never",
+        need(750, 1300),
+    ),
+    (
+        "lifecycle::many_starts_at_once_do_not_get_the_same_memory",
+        need(750, 1300),
     ),
 ];
 /// Enough for any other test.

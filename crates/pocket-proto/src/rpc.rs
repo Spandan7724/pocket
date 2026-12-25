@@ -313,6 +313,8 @@ pub enum Request {
         pocket: String,
         cpus: Option<u8>,
         memory_mib: Option<u32>,
+        /// Only ever more than it has.
+        disk_mib: Option<u64>,
         reset: bool,
     },
     Stop {

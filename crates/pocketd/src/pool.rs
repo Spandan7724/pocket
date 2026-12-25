@@ -70,6 +70,10 @@ impl Pool {
         Some(v.remove(i))
     }
 
+    pub fn pids(&self) -> Vec<u32> {
+        self.vms.lock().unwrap().iter().map(|p| p.vm.pid).collect()
+    }
+
     pub fn kick(&self) {
         self.wake.notify_one();
     }
@@ -136,6 +140,7 @@ async fn refill(d: &Arc<Daemon>) {
             };
             if n >= d.config.pool_size
                 || mem + t.meta.shape.memory_mib as u64 > d.config.pool_max_memory_mib
+                || !crate::memory::plenty(d)
             {
                 break;
             }
@@ -256,7 +261,7 @@ fn forget(d: &Daemon, id: &str) {
     let _ = std::fs::remove_dir_all(d.paths.pocket_runtime(id));
 }
 
-async fn discard(d: &Daemon, p: PoolVm) {
+pub async fn discard(d: &Daemon, p: PoolVm) {
     let _ = d.backend.stop(&p.vm, StopMode::Kill).await;
     forget(d, &p.id);
 }

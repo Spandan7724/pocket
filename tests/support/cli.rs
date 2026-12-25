@@ -273,6 +273,18 @@ impl Env {
     pub fn log(&self) -> String {
         std::fs::read_to_string(self.root.join("state/pocket/pocketd.log")).unwrap_or_default()
     }
+
+    pub fn daemon_pid(&self) -> i32 {
+        use std::os::fd::AsRawFd;
+        let sock = std::os::unix::net::UnixStream::connect(self.socket()).unwrap();
+        // SAFETY: an all-zero ucred is valid, and the call writes at most `len` bytes to it.
+        let (mut who, mut len): (libc::ucred, _) = (unsafe { std::mem::zeroed() }, 12);
+        let (fd, level, name) = (sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED);
+        // SAFETY: as above.
+        let r = unsafe { libc::getsockopt(fd, level, name, (&raw mut who).cast(), &mut len) };
+        assert!(r == 0 && who.pid > 0);
+        who.pid
+    }
 }
 
 impl Drop for Env {

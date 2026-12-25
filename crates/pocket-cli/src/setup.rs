@@ -46,7 +46,7 @@ pub struct SettingsArgs {
     /// The most memory one VM uses, e.g. 8G.
     #[arg(long)]
     memory: Option<String>,
-    /// The most disk space of a new VM, e.g. 50G.
+    /// The most disk space, e.g. 50G. The disk of an existing VM (--vm) can only grow.
     #[arg(long)]
     disk: Option<String>,
     /// Port of a local model server that VMs may reach, or `off`.
@@ -88,12 +88,11 @@ impl SettingsArgs {
             || self.shell_settings
             || self.no_shell_settings
             || self.languages.is_some()
-            || self.disk.is_some()
             || self.model_port.is_some()
     }
 
     fn size(&self) -> bool {
-        self.cpus.is_some() || self.memory.is_some()
+        self.cpus.is_some() || self.memory.is_some() || self.disk.is_some()
     }
 
     fn memory_mib(&self) -> Result<Option<u32>> {
@@ -434,7 +433,7 @@ fn one_vm(c: &mut Client, vm: &str, args: &ConfigArgs, j: bool) -> Result<u8> {
     let s = &args.settings;
     if s.besides_size() || !(s.size() || args.reset) {
         return Err(
-            CliError::usage("--vm goes with --cpus, --memory or --reset")
+            CliError::usage("--vm goes with --cpus, --memory, --disk or --reset")
                 .hint("the other settings are for all VMs: leave out --vm"),
         );
     }
@@ -442,6 +441,7 @@ fn one_vm(c: &mut Client, vm: &str, args: &ConfigArgs, j: bool) -> Result<u8> {
         pocket: vm.into(),
         cpus: s.cpus,
         memory_mib: s.memory_mib()?,
+        disk_mib: s.disk.as_deref().map(parse_size_mib).transpose()?,
         reset: args.reset,
     })?;
     let Response::Pocket(p) = r else {

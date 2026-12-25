@@ -138,6 +138,23 @@ pub fn wishes(folder: &Path, at: Option<&Path>) -> Vec<(String, String)> {
     out
 }
 
+/// The lowest folder of the project that has wishes of its own.
+pub fn place(wishes: &[(String, String)]) -> String {
+    fn dir(name: &str) -> Option<&str> {
+        let of = |file: &str| {
+            let d = name.strip_suffix(file)?;
+            (d.is_empty() || d.ends_with('/')).then_some(d)
+        };
+        // `.config/mise.toml` ends with `mise.toml`, too.
+        FILES
+            .iter()
+            .filter_map(|(f, _)| of(f))
+            .min_by_key(|d| d.len())
+    }
+    let dirs = wishes.iter().filter_map(|(n, _)| dir(n));
+    dirs.max_by_key(|d| d.len()).unwrap_or_default().to_string()
+}
+
 /// On entry: version files may have changed since the last visit.
 pub async fn check(
     d: &Daemon,
@@ -279,6 +296,12 @@ mod tests {
         // So does every folder on the way there.
         std::fs::create_dir_all(d.join("web/src/a")).unwrap();
         assert_eq!(wishes(&d, Some(&d.join("web/src/a"))), web);
+        assert_eq!((place(&web), place(&first)), ("web/".into(), "".into()));
+        let below = |n: &str| place(&[(n.to_string(), String::new())]);
+        assert_eq!(
+            (below("a/.config/mise.toml"), below(".mise/config.toml")),
+            ("a/".into(), "".into())
+        );
         assert_eq!(
             dirs_inside("/p/x", "/p/x/a/b"),
             ["/p/x", "/p/x/a", "/p/x/a/b"]

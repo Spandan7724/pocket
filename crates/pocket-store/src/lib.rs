@@ -432,6 +432,14 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_disk(&self, id: &str, bytes: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE pockets SET disk_bytes = ?2 WHERE id = ?1",
+            params![id, bytes as i64],
+        )?;
+        Ok(())
+    }
+
     pub fn touch(&self, id: &str, now: u64) -> Result<()> {
         self.conn.execute(
             "UPDATE pockets SET last_active_at = ?2 WHERE id = ?1",

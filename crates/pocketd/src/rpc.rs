@@ -287,8 +287,9 @@ async fn handle(
             pocket,
             cpus,
             memory_mib,
+            disk_mib,
             reset,
-        } => Response::Pocket(d.resize(&pocket, cpus, memory_mib, reset).await?),
+        } => Response::Pocket(d.resize(&pocket, cpus, memory_mib, disk_mib, reset).await?),
         Request::Stop { pocket } => Response::Pocket(d.stop(&pocket).await?),
         Request::Start { pocket } => Response::Pocket(d.start(&pocket).await?),
         Request::Remove { pocket } => {

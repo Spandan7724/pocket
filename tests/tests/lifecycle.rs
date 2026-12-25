@@ -1,164 +1,387 @@
-use std::process::Command;
-use std::time::Duration;
+//! S7: limited memory, VMs nobody uses, disks that grow, and a pocketd that ends in the middle.
 
-use pocket_proto::guest::{HostReq, Reply};
-use pocket_tests::guest::{Control, sh};
-use pocket_tests::{TestVm, VmOpts, kvm_or_skip, make_ext4, scratch_dir};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
 
-const T: Duration = Duration::from_secs(10);
+use pocket_tests::cli::Env;
+use pocket_tests::kvm_or_skip;
+use pocket_tests::pty::{enter, shell};
+
+fn env(tag: &str, more: &str) -> Option<Env> {
+    let a = kvm_or_skip()?;
+    let env = Env::new(tag, a.system.parent().unwrap()).set("POCKET_IDLE_TICK", "300ms");
+    let text = format!(
+        "[shell]\nprogram = \"bash\"\n[vm]\ncpus = 1\nmemory = \"512M\"\ndisk = \"2G\"\n{more}"
+    );
+    std::fs::write(env.config(), text).unwrap();
+    Some(env)
+}
+
+fn state(env: &Env, name: &str) -> Option<String> {
+    let v = env.json(&["ls"]);
+    let all = v["pockets"].as_array().or(v.as_array()).unwrap().clone();
+    let p = all.into_iter().find(|p| p["name"] == name)?;
+    let s = &p["state"];
+    Some(match s.as_str() {
+        Some(s) => s.to_string(),
+        None => s.as_object().unwrap().keys().next().unwrap().clone(),
+    })
+}
+
+fn wait(what: &str, limit: u64, mut ok: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(limit);
+    while !ok() {
+        assert!(Instant::now() < end, "{what}: not within {limit} s");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn new(env: &Env, name: &str) -> std::process::Output {
+    env.pocket(&["new", name, "--no-files", "--detach"])
+}
+
+/// A command that uses the CPU and one that only talks.
+fn busy(env: &Env, vm: &str, what: &str) {
+    env.ok(&["run-in", vm, "--name", "agent", "--", "sh", "-c", what]);
+}
+const COMPUTES: &str = "while :; do :; done";
+const TALKS: &str = "while :; do date; sleep 0.2; done";
 
 #[test]
-fn orphans_are_reparented_to_init_and_reaped() {
-    let Some(a) = kvm_or_skip() else { return };
-    let vm = TestVm::boot(&a, "reap", VmOpts::default());
-    let u = &vm.vsock_uds;
-    let mut ctl = Control::connect(u, T);
+fn idle_vms_sleep_for_others_and_busy_ones_never() {
+    // Room for two VMs, however much of their 512 MB they use.
+    let Some(env) = env("memory", "total_memory = \"1150M\"\n") else {
+        return;
+    };
+    assert!(new(&env, "first").status.success());
+    env.ok(&["exec", "first", "--", "sh", "-c", "echo kept > /dev/shm/a"]);
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(new(&env, "second").status.success());
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(state(&env, "first").as_deref(), Some("Running"));
 
-    // Each subshell starts a sleeper and exits at once, orphaning it. The sleepers must not
-    // hold the exec's stdout open, or the exec would only finish when they do.
-    let out = sh(
-        &mut ctl,
-        u,
-        "for i in $(seq 20); do (sleep 1 </dev/null >/dev/null 2>&1 & echo $!); done",
-    );
-    let pids: Vec<&str> = out.split_whitespace().collect();
-    assert_eq!(pids.len(), 20);
-    let ppids = sh(
-        &mut ctl,
-        u,
-        &format!(
-            "for p in {}; do awk '/^PPid/ {{print $2}}' /proc/$p/status; done",
-            pids.join(" ")
-        ),
-    );
-    let ppids: Vec<&str> = ppids.split_whitespace().collect();
+    // The one that is idle for longer makes room, and the user is told.
+    let o = new(&env, "third");
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(o.status.success(), "{said}");
+    assert!(said.contains("first sleeps to make room"), "{said}");
+    assert_eq!(state(&env, "first").as_deref(), Some("Hibernated"));
+    assert_eq!(state(&env, "second").as_deref(), Some("Running"));
+
+    // A program that works, silently or not, keeps its VM awake.
+    busy(&env, "third", COMPUTES);
+    busy(&env, "second", TALKS);
+    std::thread::sleep(Duration::from_secs(3));
+    for refused in [
+        new(&env, "fourth"),
+        env.pocket(&["exec", "first", "--", "true"]),
+    ] {
+        let said = String::from_utf8_lossy(&refused.stderr).replace("\n  │ ", " ");
+        assert_eq!(refused.status.code(), Some(7), "{said}");
+        for part in [
+            "not enough memory for",
+            "`total_memory` in the settings leaves",
+            "2 busy VMs use",
+            "second, third",
+            "pocket stop second",
+            "raise `total_memory`",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+    }
+    assert_eq!(state(&env, "fourth"), None, "a refused VM leaves nothing");
+    for vm in ["second", "third"] {
+        assert_eq!(state(&env, vm).as_deref(), Some("Running"), "{vm}");
+    }
+
+    // The fix it names works, and what slept goes on.
+    env.ok(&["stop", "third"]);
     assert_eq!(
-        ppids,
-        vec!["1"; 20],
-        "orphans were not re-parented to pocket-init"
+        env.ok(&["exec", "first", "--", "cat", "/dev/shm/a"]).trim(),
+        "kept"
     );
-
-    std::thread::sleep(Duration::from_millis(2000));
-    let zombies = sh(
-        &mut ctl,
-        u,
-        "grep -l '^State:.Z' /proc/[0-9]*/status 2>/dev/null | wc -l",
-    );
-    assert_eq!(zombies.trim(), "0", "zombies left behind");
-    let alive = sh(
-        &mut ctl,
-        u,
-        &format!(
-            "n=0; for p in {}; do [ -e /proc/$p ] && n=$((n+1)); done; echo $n",
-            pids.join(" ")
-        ),
-    );
-    assert_eq!(alive.trim(), "0");
-    eprintln!("20 orphans re-parented to PID 1 and reaped; 0 zombies");
 }
 
-fn fsck(disk: &std::path::Path) -> (i32, String) {
-    let o = Command::new("e2fsck")
-        .arg("-fn")
-        .arg(disk)
-        .output()
-        .expect("e2fsck (e2fsprogs) required");
-    let text =
-        String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
-    (o.status.code().unwrap_or(-1), text)
+#[test]
+fn many_starts_at_once_do_not_get_the_same_memory() {
+    let Some(env) = env("memory-race", "total_memory = \"1150M\"\n") else {
+        return;
+    };
+    env.ok(&["ls"]);
+    let codes: Vec<_> = std::thread::scope(|s| {
+        let all: Vec<_> = (0..5)
+            .map(|i| {
+                let env = &env;
+                s.spawn(move || new(env, &format!("vm{i}")).status.code())
+            })
+            .collect();
+        all.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    let started = codes.iter().filter(|c| **c == Some(0)).count();
+    assert!((1..=2).contains(&started), "{codes:?}");
+    assert!(
+        codes.iter().all(|c| [Some(0), Some(7)].contains(c)),
+        "{codes:?}"
+    );
 }
 
-/// The ext4 `needs_recovery` feature is set while mounted and cleared by a clean unmount
-/// or read-only remount; `e2fsck -n` alone skips journal recovery and does not flag it.
-fn needs_recovery(disk: &std::path::Path) -> bool {
-    let o = Command::new("dumpe2fs")
-        .arg("-h")
-        .arg(disk)
-        .output()
+fn project(env: &Env, name: &str) -> PathBuf {
+    let dir = env.root.join("home").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+    dir
+}
+
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let who = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
+    let mut c = std::process::Command::new("git");
+    assert!(
+        c.args(who)
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn unused_folder_vms_go_after_thirty_days_unless_they_hold_work() {
+    let Some(env) = env("unused", "") else { return };
+    let clean = project(&env, "clean");
+    shell(&mut enter(&env, &clean), "echo not-a-change > ~/notes");
+    // Build output is not work, a new file is.
+    let build = project(&env, "build");
+    shell(
+        &mut enter(&env, &build),
+        "mkdir target && echo x > target/x",
+    );
+    let edited = project(&env, "edited");
+    shell(&mut enter(&env, &edited), "echo two > new.txt");
+    // Neither are commits that the host has; a stash is.
+    let stash = project(&env, "stash");
+    let same = project(&env, "same");
+    for dir in [&stash, &same] {
+        git(dir, &["init", "-q", "-b", "main"]);
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-qm", "first"]);
+        git(dir, &["branch", "other"]);
+    }
+    shell(&mut enter(&env, &same), "git status");
+    shell(&mut enter(&env, &stash), "echo two > a.txt && git stash");
+    // Its folder is gone; it has nothing that was not there.
+    let gone = project(&env, "gone");
+    shell(&mut enter(&env, &gone), "true");
+    std::fs::remove_dir_all(&gone).unwrap();
+    assert!(new(&env, "named").status.success());
+    let all = ["clean", "build", "edited", "stash", "same", "gone", "named"];
+    for (i, vm) in all.iter().enumerate() {
+        // Asleep or stopped makes no difference.
+        env.ok(&[if i % 2 == 0 { "hibernate" } else { "stop" }, vm]);
+    }
+    let used = |env: &Env, vm: &str| {
+        let v = env.json(&["ls"]);
+        let l = v["pockets"].as_array().or(v.as_array()).unwrap().clone();
+        l.iter().find(|p| p["name"] == vm).unwrap()["last_active_at"].clone()
+    };
+    let before = used(&env, "edited");
+    env.ok(&["daemon", "stop"]);
+
+    let env = env.set("POCKETD_TEST_LATER", "29d");
+    env.ok(&["ls"]);
+    std::thread::sleep(Duration::from_secs(4));
+    for vm in all {
+        assert!(state(&env, vm).is_some(), "{vm} went before its time");
+    }
+    env.ok(&["daemon", "stop"]);
+
+    let env = env.set("POCKETD_TEST_LATER", "31d");
+    let left = |vm: &str| state(&env, vm);
+    wait("old VMs removed", 60, || {
+        ["clean", "build", "same", "gone"]
+            .iter()
+            .all(|v| left(v).is_none())
+    });
+    wait("the others looked at", 60, || {
+        ["edited", "stash"].iter().all(|v| {
+            env.log()
+                .contains(&format!("{v}: unused for long, but kept"))
+        })
+    });
+    assert_eq!(left("edited").as_deref(), Some("Hibernated"));
+    assert_eq!(left("stash").as_deref(), Some("Stopped"));
+    assert_eq!(left("named").as_deref(), Some("Hibernated"));
+    assert_eq!(used(&env, "edited"), before, "being looked at is not use");
+    // They are looked at once, not every hour.
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(
+        env.log()
+            .matches("edited: unused for long, but kept")
+            .count(),
+        1
+    );
+    // Once applied, there is no reason to keep it.
+    let mut c = env.cmd("pocket");
+    let o = c
+        .args(["apply", "--yes"])
+        .current_dir(&edited)
+        .stdin(Stdio::null());
+    assert!(o.output().unwrap().status.success());
+    assert_eq!(
+        std::fs::read_to_string(edited.join("new.txt")).unwrap(),
+        "two\n"
+    );
+    env.ok(&["stop", "edited"]);
+    wait("the applied one removed", 60, || left("edited").is_none());
+}
+
+#[test]
+fn a_disk_grows_with_everything_on_it_and_never_shrinks() {
+    let Some(env) = env("disk", "") else { return };
+    assert!(new(&env, "web").status.success());
+    let sh = |s: &str| {
+        env.ok(&["exec", "web", "--", "sh", "-c", s])
+            .trim()
+            .to_string()
+    };
+    let size = || {
+        sh("df -BM --output=size ~ | tail -1 | tr -dc 0-9")
+            .parse::<u64>()
+            .unwrap()
+    };
+    sh(
+        "head -c 300M /dev/urandom > ~/big; mkdir ~/d; for i in $(seq 500); do echo $i > ~/d/$i; done; sync",
+    );
+    let sums = "cd; cat big d/* | sha256sum";
+    let (sum, small) = (sh(sums), size());
+    assert!((1500..2100).contains(&small), "{small}");
+
+    let set = |s: &str| env.pocket(&["config", "--vm", "web", "--disk", s]);
+    let o = set("1G");
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(2), "{said}");
+    assert!(
+        said.contains("web has a disk of 2 GB, and a disk can only grow"),
+        "{said}"
+    );
+
+    let o = set("30G");
+    let said = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(said.contains("30 GB disk after a restart"), "{said}");
+    assert_eq!(size(), small, "not while it runs");
+    // Sleep keeps the old size, for the memory knows the disk.
+    env.ok(&["hibernate", "web"]);
+    assert_eq!((size(), sh(sums)), (small, sum.clone()));
+    env.ok(&["stop", "web"]);
+    env.ok(&["start", "web"]);
+    assert!((28_000..31_000).contains(&size()), "{}", size());
+    assert_eq!(sh(sums), sum);
+    // More than fitted before.
+    sh("head -c 2500M /dev/zero > ~/more; sync; rm ~/more");
+    // Neither back nor by a full circle through sleep.
+    assert_eq!(set("2G").status.code(), Some(2));
+    env.ok(&["hibernate", "web"]);
+    assert_eq!(sh(sums), sum);
+    env.ok(&["stop", "web"]);
+    env.ok(&["start", "web"]);
+    assert_eq!(sh(sums), sum);
+    // The file on the host takes only what is in it.
+    let v = env.json(&["ls"]);
+    let p = &v["pockets"].as_array().or(v.as_array()).unwrap()[0];
+    assert_eq!(p["disk_bytes"], 30u64 << 30);
+}
+
+/// pocketd is killed while it writes the memory of a VM: the VM goes on, and nothing is left.
+#[test]
+fn a_pocketd_that_ends_while_a_vm_falls_asleep_costs_nothing() {
+    let Some(env) = env("cut", "") else { return };
+    assert!(new(&env, "web").status.success());
+    env.ok(&[
+        "exec",
+        "web",
+        "--",
+        "sh",
+        "-c",
+        "head -c 200M /dev/urandom > /dev/shm/a; sha256sum < /dev/shm/a > ~/sum",
+    ]);
+    let data = env.root.join("data/pocket/pockets");
+    let images = || -> Vec<PathBuf> {
+        let vm = std::fs::read_dir(&data)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let all = std::fs::read_dir(vm).unwrap().map(|e| e.unwrap().path());
+        all.filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("hibernate-")
+        })
+        .collect()
+    };
+    let pid = env.daemon_pid();
+    let mut c = env.cmd("pocket");
+    let mut sleep = c
+        .args(["hibernate", "web"])
+        .stderr(Stdio::null())
+        .spawn()
         .unwrap();
-    let text = String::from_utf8_lossy(&o.stdout);
-    let features = text
+    let end = Instant::now() + Duration::from_secs(30);
+    while !images().iter().any(|d| d.join("memory-ranges").exists()) {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // SAFETY: plain kill(2) on this environment's own daemon.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    sleep.wait().unwrap();
+    let same = "sha256sum < /dev/shm/a | cmp - ~/sum && date +%s";
+    let now = env.ok(&["exec", "web", "--", "sh", "-c", same]);
+    let host = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    assert!(now.trim().parse::<u64>().unwrap().abs_diff(host.as_secs()) < 5);
+    // The next sleep is complete, and the half one is gone.
+    env.ok(&["hibernate", "web"]);
+    assert_eq!(images().len(), 1);
+    env.ok(&["exec", "web", "--", "sh", "-c", same]);
+}
+
+/// What a VM read once is not part of what sleep writes to the disk.
+#[test]
+fn sleep_saves_what_programs_need_and_not_the_cache() {
+    let Some(env) = env("slim", "") else { return };
+    env.ok(&["new", "web", "--no-files", "--detach", "--mem", "1500M"]);
+    let read = "head -c 700M /dev/urandom > ~/f; cat ~/f > /dev/null; echo kept > /dev/shm/a; \
+                awk '/^Cached/ {print int($2 / 1024)}' /proc/meminfo";
+    let cached = env.ok(&["exec", "web", "--", "sh", "-c", read]);
+    assert!(cached.trim().parse::<u64>().unwrap() > 600, "{cached}");
+    env.ok(&["hibernate", "web"]);
+    let log = env.log();
+    let line = log
         .lines()
-        .find(|l| l.starts_with("Filesystem features:"))
-        .unwrap_or_default();
-    features.split_whitespace().any(|f| f == "needs_recovery")
-}
-
-fn debugfs_cat(disk: &std::path::Path, path: &str) -> String {
-    let o = Command::new("debugfs")
-        .args(["-R", &format!("cat {path}")])
-        .arg(disk)
-        .output()
+        .find(|l| l.contains("web: hibernated in"))
         .unwrap();
-    String::from_utf8_lossy(&o.stdout).into_owned()
-}
-
-#[test]
-fn shutdown_unmounts_cleanly_and_disk_passes_fsck() {
-    let Some(a) = kvm_or_skip() else { return };
-    let dir = scratch_dir("shutdown-disks");
-    let (clean, dirty) = (dir.join("clean.raw"), dir.join("dirty.raw"));
-    make_ext4(&clean, 128);
-    make_ext4(&dirty, 128);
-
-    let write = "echo persisted > /work/result && mkdir -p /home/dev && echo hi > /home/dev/x && \
-                 echo upper > /etc/pocket-upper && (sleep 300 </dev/null >/dev/null 2>&1 &) && echo started";
-
-    // Negative control: kill the VM without Shutdown → the journal still needs recovery.
-    let mut vm = TestVm::boot(
-        &a,
-        "dirty",
-        VmOpts {
-            pocket_disk: Some(dirty.clone()),
-            ..Default::default()
-        },
-    );
-    let mut ctl = Control::connect(&vm.vsock_uds, T);
-    sh(&mut ctl, &vm.vsock_uds, write);
-    std::thread::sleep(Duration::from_millis(300));
-    drop(ctl);
-    drop(vm);
-    eprintln!("killed VM: needs_recovery={}", needs_recovery(&dirty));
+    let mib = line
+        .split('(')
+        .nth(1)
+        .and_then(|l| l.split_whitespace().next())
+        .unwrap();
+    assert!(mib.parse::<u64>().unwrap() < 450, "{line}");
+    let after = env.ok(&[
+        "exec",
+        "web",
+        "--",
+        "sh",
+        "-c",
+        "cat /dev/shm/a; free -m | awk '/Mem/ {print $2}'",
+    ]);
+    let mut l = after.lines();
+    assert_eq!(l.next(), Some("kept"));
     assert!(
-        needs_recovery(&dirty),
-        "a killed VM should leave the journal unrecovered"
+        l.next().unwrap().trim().parse::<u64>().unwrap() > 1300,
+        "{after}"
     );
-
-    vm = TestVm::boot(
-        &a,
-        "clean",
-        VmOpts {
-            pocket_disk: Some(clean.clone()),
-            ..Default::default()
-        },
-    );
-    let mut ctl = Control::connect(&vm.vsock_uds, T);
-    sh(&mut ctl, &vm.vsock_uds, write);
-    // The background `sleep 300` must be terminated by Shutdown, not block it.
-    let id = ctl.send_req(HostReq::Shutdown { timeout_ms: 2000 });
-    assert_eq!(ctl.wait_reply(id), Ok(Reply::Done));
-    let st = vm.wait_exit(T);
-    assert!(
-        st.is_some_and(|s| s.success()),
-        "VM did not power off: {st:?}\n{}",
-        vm.logs()
-    );
-    let serial = std::fs::read_to_string(&vm.serial_log).unwrap();
-    assert!(serial.contains("pocket-init: shutdown: clean"), "{serial}");
-
-    let (rc, text) = fsck(&clean);
-    eprintln!(
-        "after Shutdown: needs_recovery={}, e2fsck -fn rc={rc}\n{text}",
-        needs_recovery(&clean)
-    );
-    assert_eq!(rc, 0, "{text}");
-    assert!(!needs_recovery(&clean), "journal not committed by Shutdown");
-    assert!(!text.contains("skipping journal recovery"), "{text}");
-    assert_eq!(debugfs_cat(&clean, "/work/result"), "persisted\n");
-    assert_eq!(debugfs_cat(&clean, "/root/upper/home/dev/x"), "hi\n");
-    assert_eq!(
-        debugfs_cat(&clean, "/root/upper/etc/pocket-upper"),
-        "upper\n"
-    );
-    std::fs::remove_dir_all(dir).unwrap();
 }

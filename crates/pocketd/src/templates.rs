@@ -569,6 +569,60 @@ pub fn expire(d: &Daemon, disk: &Path, key: Option<&str>) {
     }
 }
 
+/// Notes that a disk template was used.
+pub fn touch_disk(disk: &Path) {
+    let now = std::time::SystemTime::now();
+    if let Err(e) = std::fs::File::open(disk).and_then(|f| f.set_modified(now)) {
+        tracing::warn!("{}: {e}", disk.display());
+    }
+}
+
+/// Removes what a pocketd that ended in the middle of its work left behind.
+pub fn drop_unfinished(d: &Daemon) {
+    for f in std::fs::read_dir(d.paths.templates())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|f| f.path())
+    {
+        let name = f.file_name().unwrap_or_default().to_string_lossy();
+        if name.contains(".tmp-") && f.is_dir() {
+            let _ = std::fs::remove_dir_all(&f);
+        } else if name.ends_with(".tmp") {
+            let _ = std::fs::remove_file(&f);
+        }
+    }
+}
+
+/// Removes templates that no new VM started from for `limit_ms`. The next one makes them again;
+/// only what the user saved cannot be.
+pub fn drop_unused(d: &Daemon, limit_ms: u64, now: u64) {
+    let old = |t: u64| now.saturating_sub(t) > limit_ms;
+    for t in d.db(|s| s.templates()).unwrap_or_default() {
+        if t.kind != "saved" && old(t.last_used_at) {
+            let _ = std::fs::remove_dir_all(dir(d, &t.key));
+            let _ = d.db(|s| s.delete_template(&t.key));
+            tracing::info!("template {}: unused for long; removed", t.key);
+        }
+    }
+    let files = std::fs::read_dir(d.paths.templates());
+    for f in files.into_iter().flatten().flatten().map(|f| f.path()) {
+        let name = f.file_name().unwrap_or_default().to_string_lossy();
+        let disk = name.starts_with("project-") && name.ends_with(".raw");
+        let used = std::fs::metadata(&f)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(now, |t| t.as_millis() as u64);
+        if disk && old(used) {
+            for f in [f.clone(), logins_file(&f), incomplete_mark(&f)] {
+                let _ = std::fs::remove_file(f);
+            }
+            tracing::info!("template {name}: unused for long; removed");
+        }
+    }
+}
+
 /// Makes `tmp` the disk template `disk`. The list goes first and nothing is ever replaced: of two
 /// VMs that built the same template, the list of one must not end up with the files of the other.
 pub fn publish_disk(
@@ -620,6 +674,16 @@ pub fn project_key(base_key: &str, setup: &pocket_proto::rpc::Setup, dir: &str) 
         .collect()
 }
 
+/// What of a project a template is for.
+#[derive(Clone, Copy, Default)]
+pub struct ProjectPart<'a> {
+    /// The folder below its top that asks for tools of its own. A new template replaces the
+    /// one for the same place only.
+    pub place: &'a str,
+    /// A tool is missing in it.
+    pub incomplete: bool,
+}
+
 /// Snapshots a running pocket into a template (`project` after `sandbox.setup`, `saved` for
 /// `pocket save`). The pocket is sealed and paused for the snapshot and its disk copy, then
 /// resumed through the restore hook (it shares RNG state with every future clone otherwise).
@@ -634,7 +698,7 @@ pub async fn snapshot_pocket(
     preset: &str,
     kind: &str,
     name: Option<&str>,
-    incomplete: bool,
+    of: ProjectPart<'_>,
 ) -> R<()> {
     let started = std::time::Instant::now();
     let staging = d.paths.templates().join(format!(
@@ -648,6 +712,7 @@ pub async fn snapshot_pocket(
         )
     })?;
     set_private(&staging);
+    crate::lifecycle::slim(d, live).await;
     live.guest
         .request(HostReq::Seal { account: None })
         .await
@@ -707,7 +772,7 @@ pub async fn snapshot_pocket(
         built_at: now_ms(),
         project_path: m.project_path.clone(),
         logins: m.stand_ins(),
-        incomplete,
+        incomplete: of.incomplete,
     };
     let result = (|| {
         std::fs::write(
@@ -725,12 +790,13 @@ pub async fn snapshot_pocket(
     let family = match name {
         Some(n) => format!("saved:{n}"),
         None => format!(
-            "{kind}:{}:{}:{}:{}",
+            "{kind}:{}:{}:{}:{}:{}",
             rec.info
                 .repo_path
                 .as_deref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
+            of.place,
             shape.vcpus,
             shape.memory_mib,
             shape.disk_bytes
@@ -752,14 +818,7 @@ pub async fn snapshot_pocket(
         })
     })?;
     if let Ok(all) = d.db(|s| s.templates()) {
-        // A folder below may ask for other tools than the top: both keep theirs.
-        let stay = if kind == "project" { 3 } else { 0 };
-        let mut others: Vec<_> = all
-            .iter()
-            .filter(|t| t.family == family && t.key != key)
-            .collect();
-        others.sort_by_key(|t| std::cmp::Reverse(t.last_used_at));
-        for t in others.into_iter().skip(stay) {
+        for t in all.iter().filter(|t| t.family == family && t.key != key) {
             let _ = std::fs::remove_dir_all(dir(d, &t.key));
             let _ = d.db(|s| s.delete_template(&t.key));
             tracing::info!("template {}: replaced by {key}", t.key);
@@ -831,7 +890,7 @@ pub async fn save(d: &Arc<Daemon>, pocket: &str, name: &str) -> R<pocket_proto::
         &rec.info.preset,
         "saved",
         Some(name),
-        false,
+        ProjectPart::default(),
     )
     .await?;
     let all = d.db(|s| s.templates())?;

@@ -21,6 +21,24 @@ pub fn cstr(s: &str) -> io::Result<CString> {
 }
 
 /// `mount(2)` without added context, so `raw_os_error()` survives.
+/// Makes a mounted ext4 file system as large as its device; does nothing if it is.
+pub fn fill_device(dev: &str, at: &str) -> io::Result<()> {
+    const BLKGETSIZE64: libc::c_ulong = 0x8008_1272;
+    const EXT4_IOC_RESIZE_FS: libc::c_ulong = 0x4008_6610;
+    let mut bytes = 0u64;
+    let d = std::fs::File::open(dev)?;
+    // SAFETY: the kernel writes one u64.
+    cvt(unsafe { libc::ioctl(d.as_raw_fd(), BLKGETSIZE64 as _, &mut bytes) })?;
+    let dir = std::fs::File::open(at)?;
+    // SAFETY: an all-zero statvfs is valid, and the call fills it.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid descriptor and struct.
+    cvt(unsafe { libc::fstatvfs(dir.as_raw_fd(), &mut st) })?;
+    let blocks = bytes / st.f_frsize.max(1);
+    // SAFETY: the kernel reads one u64.
+    cvt(unsafe { libc::ioctl(dir.as_raw_fd(), EXT4_IOC_RESIZE_FS as _, &blocks) }).map(drop)
+}
+
 pub fn mount_raw(
     src: &str,
     target: &str,

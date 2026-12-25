@@ -13,6 +13,10 @@ pub struct DaemonConfig {
     pub idle_pause_ms: u64,
     pub idle_hibernate_ms: u64,
     pub idle_tick_ms: u64,
+    /// The most memory all VMs together may use; without it, what the host has to spare.
+    pub total_memory_mib: Option<u64>,
+    /// Folder VMs unused for this long are deleted; 0 = never.
+    pub delete_after_ms: u64,
 }
 
 impl Default for DaemonConfig {
@@ -24,6 +28,8 @@ impl Default for DaemonConfig {
             idle_pause_ms: 30 * 60_000,
             idle_hibernate_ms: 2 * 3_600_000,
             idle_tick_ms: 2_000,
+            total_memory_mib: None,
+            delete_after_ms: 30 * 24 * 3_600_000,
         }
     }
 }
@@ -405,6 +411,14 @@ impl DaemonConfig {
             get("idle", "hibernate_after").and_then(|v| v.as_str().and_then(parse_duration_ms))
         {
             self.idle_hibernate_ms = v;
+        }
+        if let Some(v) =
+            get("idle", "delete_after").and_then(|v| v.as_str().and_then(parse_duration_ms))
+        {
+            self.delete_after_ms = v;
+        }
+        if let Some(v) = get("vm", "total_memory").and_then(|v| v.as_str().and_then(parse_mib)) {
+            self.total_memory_mib = Some(v);
         }
     }
 

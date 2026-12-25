@@ -335,6 +335,7 @@ pub fn left_out(left: &[LeftOut]) -> Option<String> {
 }
 
 const TOLD: usize = 200;
+const BUILD: &str = "looks like build output; `!NAME/` in .gitignore takes it over";
 
 /// Brings the VM's current files into the store. The returned tree is hostile input for
 /// [`Project::review`]; with it come files the VM's side could not send, and why.
@@ -357,7 +358,7 @@ async fn fetch(p: Project, live: &Live) -> R<(Project, String, Vec<(String, Stri
             let (what, path) = l.split_once(' ')?;
             let why = match what {
                 "unreadable" => "the VM's user cannot read it",
-                "build" => "looks like build output; `!NAME/` in .gitignore takes it over",
+                "build" => BUILD,
                 _ => return None,
             };
             Some((pocket_git::files::printable(path.as_bytes()), why.into()))
@@ -719,6 +720,67 @@ pub async fn review(d: &Arc<Daemon>, pocket: &str, want: ReviewOf) -> R<FolderRe
     })
     .await
     .map_err(ws)?
+}
+
+/// What a VM holds that its project never got, or `None`.
+pub async fn unapplied(d: &Arc<Daemon>, pocket: &str) -> R<Option<String>> {
+    let rec = d.find(pocket)?;
+    let live = d.running(&rec)?;
+    let folder = rec.info.repo_path.clone().unwrap_or_default();
+    if !folder.is_dir() {
+        return untouched(d, &rec, &live, &folder).await;
+    }
+    let r = review(d, pocket, ReviewOf::Apply).await?;
+    let held = r.held.iter().filter(|(_, why)| why != BUILD);
+    let first = (r.changes.iter().map(|c| &c.path))
+        .chain(r.conflicts.iter().map(|c| &c.path))
+        .chain(held.map(|(p, _)| p))
+        .next();
+    if let Some(p) = first {
+        return Ok(Some(format!("{p} was never applied")));
+    }
+    if rec.info.branch.is_none() {
+        return Ok(None);
+    }
+    // Other branches and stashes; what is checked out was compared above.
+    let argv = [
+        "git",
+        "-C",
+        &live.dir,
+        "rev-list",
+        "--max-count=1000",
+        "--branches",
+        "--glob=refs/stash*",
+        "--not",
+        "HEAD",
+        "--remotes",
+    ];
+    let o = guest(&live, &argv).await?;
+    if o.status != ExitStatus::Code(0) {
+        return Err(ws("its git branches cannot be listed"));
+    }
+    let list = String::from_utf8_lossy(&o.stdout).into_owned();
+    let unknown = tokio::task::spawn_blocking(move || {
+        let hex = |id: &str| id.len() >= 40 && id.bytes().all(|b| b.is_ascii_hexdigit());
+        let known = |id: &str| hex(id) && pocket_git::commit(&folder, id).is_some();
+        list.lines().map(str::trim).any(|id| !known(id))
+    });
+    let unknown = unknown.await.map_err(ws)?;
+    Ok(unknown.then(|| "it has commits or stashes that are not in the project".into()))
+}
+
+/// For a project whose folder is gone: whether the VM still has what it was given.
+async fn untouched(
+    d: &Arc<Daemon>,
+    rec: &PocketRecord,
+    live: &Live,
+    folder: &Path,
+) -> R<Option<String>> {
+    let _lock = folder_lock(d, folder).await;
+    let project = open(d, folder, rec.info.branch.is_some())?;
+    let (p, tree, _) = fetch(project, live).await?;
+    let same = p.is_base(&rec.info.id, &tree).map_err(ws)?;
+    Ok((!same).then(|| format!("{} is gone, and the VM has changes", folder.display())))
 }
 
 /// Commits on the VM's branch that the host does not have.
