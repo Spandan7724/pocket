@@ -98,7 +98,7 @@ connections they have open at that moment are cut. `loginctl enable-linger` keep
 you log out; without it they are shut down cleanly.
 
 To remove pocket, delete your VMs with `pocket rm`, then the programs, `~/.local/share/pocket`,
-`~/.local/state/pocket` and `~/.config/pocket`.
+`~/.local/state/pocket`, `~/.cache/pocket` and `~/.config/pocket`.
 
 ## Development
 
