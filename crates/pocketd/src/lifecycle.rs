@@ -217,7 +217,11 @@ impl Daemon {
         let meta = Self::meta(&rec);
         let snap = meta
             .hibernation
-            .filter(|_| meta.sleep_assets == Some(crate::templates::assets(self)))
+            .filter(|_| {
+                meta.sleep_assets
+                    .as_ref()
+                    .is_some_and(|a| crate::templates::matches_assets(self, a))
+            })
             .map(|(dir, host_fingerprint)| SnapshotRef {
                 dir: self.paths.pocket_dir(&rec.info.id).join(dir),
                 backend: self.backend.name().into(),
@@ -232,7 +236,9 @@ impl Daemon {
             rec.info.tools_digest.as_deref(),
         );
         let resumed = match (snap, layers) {
-            (None, _) => Err("it was used before".into()),
+            (None, _) => {
+                Err("saved memory is unavailable or the kernel or system disk changed".into())
+            }
             (Some(snap), Ok(layers)) => self
                 .boot_now(&rec, &layers, Launch::Hibernation(snap))
                 .await
@@ -364,11 +370,7 @@ impl Daemon {
             return Err(vmm_err(e));
         }
         self.live.lock().unwrap().remove(&rec.info.id);
-        self.record_sleep(
-            &rec,
-            Some((dir_name.clone(), snap.host_fingerprint)),
-            Some(crate::templates::assets(self)),
-        )?;
+        self.record_sleep(&rec, Some((dir_name.clone(), snap.host_fingerprint)))?;
         remove_hibernations(self, &rec.info.id, Some(&dir_name));
         self.set_state(&rec, PocketState::Hibernated)?;
         tracing::info!(

@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use pocket_proto::guest::{Account, HostReq};
 use pocket_proto::rpc::ErrorCode;
@@ -83,7 +83,7 @@ impl Template {
 /// Builds in progress, by key (a key is built once at a time).
 static BUILDING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 /// sha256 of assets, by (path, size, mtime).
-type AssetId = (PathBuf, u64, i128);
+type AssetId = (PathBuf, u64, u64, i64, i64);
 static ASSET_HASH: Mutex<Option<HashMap<AssetId, String>>> = Mutex::new(None);
 
 fn hash_file(path: &Path) -> String {
@@ -91,25 +91,27 @@ fn hash_file(path: &Path) -> String {
     let Ok(md) = std::fs::metadata(path) else {
         return "missing".into();
     };
-    let mtime = md
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos() as i128)
-        .unwrap_or(-1);
-    let k = (path.to_path_buf(), md.len(), mtime);
+    use std::os::unix::fs::MetadataExt;
+    let k = (
+        path.to_path_buf(),
+        md.dev(),
+        md.ino(),
+        md.ctime(),
+        md.ctime_nsec(),
+    );
     if let Some(h) = ASSET_HASH.lock().unwrap().as_ref().and_then(|m| m.get(&k)) {
         return h.clone();
     }
     let mut h = sha2::Sha256::new();
-    if let Ok(mut f) = std::fs::File::open(path) {
-        use std::io::Read;
-        let mut buf = vec![0u8; 1 << 20];
-        while let Ok(n) = f.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            h.update(&buf[..n]);
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return "missing".into();
+    };
+    let mut buf = vec![0; 1 << 20];
+    loop {
+        match std::io::Read::read(&mut f, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => h.update(&buf[..n]),
+            Err(_) => return "missing".into(),
         }
     }
     let out: String = h.finalize()[..16]
@@ -192,6 +194,10 @@ pub(crate) fn assets(d: &Daemon) -> [String; 2] {
         hash_file(&d.paths.system_image()),
     ]
 }
+pub(crate) fn matches_assets(d: &Daemon, saved: &[String; 2]) -> bool {
+    saved.iter().all(|s| s.len() == 32) && *saved == assets(d)
+}
+
 fn sync_tree(dir: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
@@ -213,7 +219,7 @@ fn publish(staging: &Path, dest: &Path) -> std::io::Result<()> {
     std::fs::File::open(dest.parent().unwrap())?.sync_all()
 }
 fn restorable(d: &Daemon, m: &TemplateMeta) -> bool {
-    m.assets == assets(d)
+    matches_assets(d, &m.assets)
         && m.fingerprint == fingerprint(d)
         && m.guest_proto == pocket_proto::guest::PROTO_VERSION
 }
@@ -355,6 +361,7 @@ async fn build(
     account: Option<Account>,
     key: &str,
 ) -> R<Template> {
+    let boot_assets = assets(d);
     let final_dir = dir(d, key);
     let staging = d.paths.templates().join(format!(
         "snap-{key}.tmp-{}",
@@ -441,7 +448,7 @@ async fn build(
         let _ = d.backend.stop(&vm, StopMode::Kill).await;
         snap?;
         let meta = TemplateMeta {
-            assets: assets(d),
+            assets: boot_assets,
             guest_proto: pocket_proto::guest::PROTO_VERSION,
             key: key.to_string(),
             kind: "base".into(),
@@ -801,7 +808,7 @@ pub async fn snapshot_pocket(
     };
     let m = Daemon::meta(&d.again(rec)?);
     let meta = TemplateMeta {
-        assets: assets(d),
+        assets: m.sleep_assets.clone().unwrap_or_default(),
         guest_proto: pocket_proto::guest::PROTO_VERSION,
         key: key.to_string(),
         kind: kind.to_string(),

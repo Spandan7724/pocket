@@ -258,6 +258,7 @@ pub struct Meta {
     #[serde(default)]
     pub hibernation: Option<(String, pocket_vmm::HostFingerprint)>,
     #[serde(default)]
+    /// Kernel and system disk at boot. Kept through adoption and hibernation.
     pub sleep_assets: Option<[String; 2]>,
     #[serde(default)]
     pub idle_pause_ms: Option<u64>,
@@ -1310,6 +1311,7 @@ impl Daemon {
             // The restore hook runs right after the resume below.
             Launch::Pool(_) => ("pool", None, true),
         };
+        let boot_assets = crate::templates::assets(self);
         let used;
         let mut rec = rec;
         let (vm, pre) = match launch {
@@ -1408,11 +1410,18 @@ impl Daemon {
                 (vm, None)
             }
         };
-        if kind != "hibernation"
-            && let Err(e) = self.db(|s| s.set_vm(id, Some(&serde_json::to_string(&vm).unwrap())))
-        {
-            let _ = self.backend.stop(&vm, StopMode::Kill).await;
-            return Err(e);
+        let mut booted;
+        if configure {
+            booted = rec.clone();
+            let mut m = Self::meta(rec);
+            m.sleep_assets = Some(boot_assets);
+            booted.meta_json = serde_json::to_string(&m).unwrap();
+            let vm_json = serde_json::to_string(&vm).unwrap();
+            if let Err(e) = self.db(|s| s.set_vm_and_meta(id, Some(&vm_json), &booted.meta_json)) {
+                let _ = self.backend.stop(&vm, StopMode::Kill).await;
+                return Err(e);
+            }
+            rec = &booted;
         }
         let live = match self
             .attach_guest(
@@ -2233,7 +2242,6 @@ impl Daemon {
         &self,
         rec: &PocketRecord,
         snapshot: Option<(String, pocket_vmm::HostFingerprint)>,
-        assets: Option<[String; 2]>,
     ) -> R<()> {
         self.db(|s| {
             let Some(current) = s.pockets()?.into_iter().find(|r| r.info.id == rec.info.id) else {
@@ -2241,7 +2249,6 @@ impl Daemon {
             };
             let mut m = Self::meta(&current);
             m.hibernation = snapshot;
-            m.sleep_assets = assets;
             s.set_vm_and_meta(&rec.info.id, None, &serde_json::to_string(&m).unwrap())
         })
     }
@@ -2264,7 +2271,7 @@ impl Daemon {
             self.shutdown_live(&live).await?;
             self.live.lock().unwrap().remove(&rec.info.id);
         }
-        self.record_sleep(rec, None, None)?;
+        self.record_sleep(rec, None)?;
         crate::lifecycle::remove_hibernations(self, &rec.info.id, None);
         self.set_state(rec, PocketState::Stopped)?;
         crate::images::spawn_auto(self);

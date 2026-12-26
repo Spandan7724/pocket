@@ -812,3 +812,47 @@ fn a_vm_whose_memory_could_not_be_saved_goes_on() {
     env.ok(&["hibernate", "web"]);
     assert_eq!(env.ok(&memory), "kept\n");
 }
+
+#[test]
+fn hibernation_uses_the_system_disk_from_boot() {
+    let Some(mut env) = env("upgrade", "") else {
+        return;
+    };
+    let private = env.root.join("assets");
+    std::fs::create_dir(&private).unwrap();
+    for entry in std::fs::read_dir(&env.assets).unwrap() {
+        let entry = entry.unwrap();
+        std::os::unix::fs::symlink(entry.path(), private.join(entry.file_name())).unwrap();
+    }
+    env.assets = private;
+    env.ok(&["new", "web", "--no-files", "--detach"]);
+    env.ok(&[
+        "exec",
+        "web",
+        "--",
+        "sh",
+        "-c",
+        "touch ~/kept /dev/shm/transient",
+    ]);
+    let disk = env.assets.join("system.erofs");
+    let next = env.assets.join("next");
+    let size = std::fs::copy(&disk, &next).unwrap();
+    // Change the digest while keeping a bootable EROFS filesystem.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&next)
+        .unwrap()
+        .set_len(size + 4096)
+        .unwrap();
+    std::fs::rename(next, disk).unwrap();
+    env.ok(&["hibernate", "web"]);
+    env.ok(&[
+        "exec",
+        "web",
+        "--",
+        "sh",
+        "-c",
+        "test -e ~/kept && test ! -e /dev/shm/transient",
+    ]);
+    assert!(env.log().contains("booting the disk"));
+}
