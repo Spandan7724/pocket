@@ -117,7 +117,7 @@ def lost() -> PocketError:
     return PocketError(
         "pocketd closed the connection",
         "daemon",
-        "`pocket logs --daemon` or $XDG_STATE_HOME/pocket/pocketd.log says why",
+        "check $XDG_STATE_HOME/pocket/pocketd.log (default ~/.local/state/pocket/pocketd.log)",
     )
 
 
@@ -146,7 +146,7 @@ def check_peer(sock: Any) -> None:
         )
 
 
-def start_daemon() -> None:
+def start_daemon(timeout: Optional[float] = None) -> None:
     pocket = os.environ.get("POCKET") or shutil.which("pocket")
     if not pocket:
         raise PocketError(
@@ -162,6 +162,7 @@ def start_daemon() -> None:
             stdout=subprocess.DEVNULL,
             stderr=said,
             start_new_session=True,
+            timeout=timeout,
         )
         if done.returncode:
             said.seek(0)

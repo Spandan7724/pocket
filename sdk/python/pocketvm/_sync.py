@@ -3,6 +3,7 @@ from __future__ import annotations
 import collections
 import os
 import socket
+import subprocess
 import threading
 import time
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Union
@@ -11,24 +12,35 @@ from . import _wire as wire
 from ._wire import Command, CommandFailed, CommandTimeout, Data, OnOutput, PocketError, Result, Url
 
 
+def _remaining(until: Optional[float]) -> Optional[float]:
+    if until is None:
+        return None
+    left = until - time.monotonic()
+    if left <= 0:
+        raise TimeoutError()
+    return left
+
+
 class _Conn:
     """One connection to pocketd. Each operation has its own, so they never wait for each other."""
 
-    def __init__(self) -> None:
-        self.sock = self._connect()
+    def __init__(self, until: Optional[float] = None) -> None:
+        self._until = until
+        self.sock = self._connect(until)
         self.file = self.sock.makefile("rb")
         try:
-            self.sock.sendall(wire.hello())
+            self.send(wire.hello())
             self.answer(0)
         except BaseException:
             self.close()
             raise
 
     @staticmethod
-    def _connect() -> socket.socket:
+    def _connect(until: Optional[float]) -> socket.socket:
         for last in (False, True):
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
+                s.settimeout(_remaining(until))
                 s.connect(wire.socket_path())
                 wire.check_peer(s)
                 return s
@@ -36,7 +48,7 @@ class _Conn:
                 s.close()
                 if last:
                     raise PocketError(f"cannot reach pocketd: {e}", "daemon") from e
-                wire.start_daemon()
+                wire.start_daemon(_remaining(until))
             except BaseException:
                 s.close()
                 raise
@@ -44,13 +56,27 @@ class _Conn:
 
     def send(self, data: bytes) -> None:
         try:
+            if self._until is not None:
+                self.sock.settimeout(_remaining(self._until))
             self.sock.sendall(data)
         except (BrokenPipeError, ConnectionResetError) as e:
             raise wire.lost() from e
 
     def message(self) -> Dict[str, Any]:
         try:
-            return wire.parse(self.file.readline())
+            if self._until is None:
+                return wire.parse(self.file.readline())
+            # Recheck the deadline even if a peer keeps sending partial lines.
+            line = bytearray()
+            while len(line) < wire.MAX_LINE:
+                self.sock.settimeout(_remaining(self._until))
+                available = len(self.file.peek(1))
+                if not available:
+                    raise wire.lost()
+                line.extend(self.file.readline(min(available, wire.MAX_LINE - len(line))))
+                if line.endswith(b"\n"):
+                    return wire.parse(bytes(line))
+            raise wire.lost()
         except (BrokenPipeError, ConnectionResetError) as e:
             raise wire.lost() from e
 
@@ -142,11 +168,12 @@ class Process:
     """A command that runs in the VM while the program does other things."""
 
     def __init__(
-        self, command: Command, fields: Dict[str, Any], output: wire.Output, stdin: bool, stays: bool
+        self, command: Command, fields: Dict[str, Any], output: wire.Output, stdin: bool, stays: bool,
+        until: Optional[float] = None,
     ):
         self.command = command
         self._out = output
-        self._conn = _Conn()
+        self._conn = _Conn(until)
         self._sending = threading.Lock()
         self._changed = threading.Condition()
         self._waiting: Dict[int, Optional[PocketError]] = {}
@@ -158,6 +185,8 @@ class Process:
         try:
             self._conn.send(wire.line(1, "run", stdin=stdin, keep_running=stays, **fields))
             m = self._conn.message()
+            self._conn._until = None
+            self._conn.sock.settimeout(None)
             if "error" in m:
                 raise wire.error(m["error"])
         except BaseException:
@@ -295,10 +324,10 @@ class Process:
             assert self._result
             return self._result
 
-    def _abandon(self) -> None:
+    def _abandon(self, until: Optional[float]) -> None:
         """Ends the connection, and with it a command that does not stay."""
         self._hang_up()
-        self._reader.join(5)
+        self._reader.join(5 if until is None else max(0.0, until - time.monotonic()))
 
 
 class Sandbox:
@@ -393,7 +422,10 @@ class Sandbox:
         until = None if timeout is None else time.monotonic() + timeout
         fields = wire.run_fields(self._vm(), command, cwd, env, root)
         output = wire.Output(on_stdout, on_stderr, None)
-        p = Process(command, fields, output, input is not None, False)
+        try:
+            p = Process(command, fields, output, input is not None, False, until)
+        except (TimeoutError, subprocess.TimeoutExpired):
+            raise CommandTimeout(command, timeout or 0, "", "") from None
         try:
             if input is not None:
                 feeder = threading.Thread(target=_feed, args=(p, input), daemon=True)
@@ -403,7 +435,7 @@ class Sandbox:
         except CommandTimeout as e:
             raise CommandTimeout(command, timeout or 0, e.stdout, e.stderr) from None
         finally:
-            p._abandon()
+            p._abandon(until)
         if check and not result.ok:
             raise CommandFailed(command, result)
         return result

@@ -310,7 +310,13 @@ class AsyncSandbox:
         until = None if timeout is None else time.monotonic() + timeout
         fields = wire.run_fields(self._vm(), command, cwd, env, root)
         output = wire.Output(on_stdout, on_stderr, None)
-        p = await AsyncProcess._start(command, fields, output, input is not None, False)
+        try:
+            left = None if until is None else max(0.0, until - time.monotonic())
+            p = await asyncio.wait_for(
+                AsyncProcess._start(command, fields, output, input is not None, False), left
+            )
+        except asyncio.TimeoutError:
+            raise CommandTimeout(command, timeout or 0, "", "") from None
         feeder = None
         try:
             if input is not None:
