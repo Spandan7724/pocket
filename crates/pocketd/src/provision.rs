@@ -158,8 +158,9 @@ pub async fn sh_args(
 ) -> R<String> {
     let mut argv = vec!["/bin/sh", "-c", script, "sh"];
     argv.extend_from_slice(args);
-    let out = guest
-        .exec(
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        guest.exec(
             ExecReq {
                 argv: &argv,
                 env: vec![],
@@ -168,9 +169,16 @@ pub async fn sh_args(
                 stdin: Some(stdin),
             },
             1 << 20,
+        ),
+    )
+    .await
+    .map_err(|_| {
+        err(
+            ErrorCode::Guest,
+            format!("{what}: guest did not respond within 20 seconds"),
         )
-        .await
-        .map_err(|e| err(ErrorCode::Guest, format!("{what}: {e}")))?;
+    })?
+    .map_err(|e| err(ErrorCode::Guest, format!("{what}: {e}")))?;
     if !out.ok() {
         return Err(err(
             ErrorCode::Guest,
@@ -191,8 +199,9 @@ pub async fn sh(
     stdin: Vec<u8>,
     what: &str,
 ) -> R<String> {
-    let out = guest
-        .exec(
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        guest.exec(
             ExecReq {
                 argv: &["/bin/sh", "-c", script],
                 env: vec![],
@@ -201,9 +210,16 @@ pub async fn sh(
                 stdin: Some(stdin),
             },
             1 << 20,
+        ),
+    )
+    .await
+    .map_err(|_| {
+        err(
+            ErrorCode::Guest,
+            format!("{what}: guest did not respond within 20 seconds"),
         )
-        .await
-        .map_err(|e| err(ErrorCode::Guest, format!("{what}: {e}")))?;
+    })?
+    .map_err(|e| err(ErrorCode::Guest, format!("{what}: {e}")))?;
     if !out.ok() {
         return Err(err(
             ErrorCode::Guest,

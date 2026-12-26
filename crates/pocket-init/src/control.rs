@@ -94,6 +94,7 @@ pub fn serve_control(conn: File, ready: &ReadyInfo) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push((id, w.clone()));
+    crate::ports::REANNOUNCE.store(true, Ordering::SeqCst);
     loop {
         let (rid, req) = match recv::<_, HostMsg>(&mut &conn) {
             Ok(Some(HostMsg::Request { id, req })) => (id, req),

@@ -252,6 +252,8 @@ pub struct Meta {
     #[serde(default)]
     pub hibernation: Option<(String, pocket_vmm::HostFingerprint)>,
     #[serde(default)]
+    pub sleep_assets: Option<[String; 2]>,
+    #[serde(default)]
     pub idle_pause_ms: Option<u64>,
     #[serde(default)]
     pub idle_hibernate_ms: Option<u64>,
@@ -843,6 +845,16 @@ impl Daemon {
             || project_key
                 .as_deref()
                 .is_some_and(|k| crate::templates::find(self, k).is_some());
+        let name_lock = self.op_lock(&format!("create:{name}"));
+        let reservation = name_lock.lock().await;
+        if self.db(|s| s.pocket(&name))?.is_some() {
+            return Err(err(
+                ErrorCode::AlreadyExists,
+                format!("a VM named {name} exists"),
+            )
+            .hint("pick another name"));
+        }
+        let shares = crate::share::validate(&req.share)?;
         let pooled = if snapshot_eligible && req.setup.is_none() && !made && saved.is_none() {
             self.pool.take(&base_key)
         } else {
@@ -859,7 +871,15 @@ impl Daemon {
             }
             return Err(e);
         }
-        let cid = self.db(|s| s.free_cid())?;
+        let cid = match self.db(|s| s.free_cid()) {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(p) = pooled {
+                    crate::pool::discard(self, p).await;
+                }
+                return Err(e);
+            }
+        };
         let now = now_ms();
         let rec = PocketRecord {
             info: PocketInfo {
@@ -904,7 +924,7 @@ impl Daemon {
                 git_protected: req.git_protected.clone(),
                 git_allow_push: req.git_allow_push.clone(),
                 deny: req.deny.clone(),
-                shares: crate::share::validate(&req.share)?,
+                shares,
                 idle_pause_ms: req.idle_pause_ms,
                 idle_hibernate_ms: req.idle_hibernate_ms,
                 net_mode: Some(net_mode.clone()),
@@ -926,7 +946,13 @@ impl Daemon {
             })
             .unwrap(),
         };
-        self.db(|s| s.insert_pocket(&rec))?;
+        if let Err(e) = self.db(|s| s.insert_pocket(&rec)) {
+            if let Some(p) = pooled {
+                crate::pool::discard(self, p).await;
+            }
+            return Err(e);
+        }
+        drop(reservation);
         self.emit(Event::PocketState {
             name: name.clone(),
             from: PocketState::Creating,
@@ -961,7 +987,7 @@ impl Daemon {
             };
             if pooled.is_some() && snap.as_ref().is_none_or(|t| t.meta.key != base_key) {
                 // Template retired between claim and now: the pooled VM is stale.
-                pooled = None;
+                if let Some(stale)=pooled.take(){crate::pool::discard(self,stale).await;std::fs::create_dir_all(&dir).map_err(|e|err(ErrorCode::HostSetup,e.to_string()))?;}
             }
             progress(if pooled.is_some() {
                 "claiming a warm VM"
@@ -1129,6 +1155,9 @@ impl Daemon {
                 Ok(self.info(self.again(&rec)?))
             }
             Err(e) => {
+                if let Some(p) = pooled.take() {
+                    crate::pool::discard(self, p).await;
+                }
                 tracing::warn!("{name}: creation failed: {}", e.message);
                 let removed = self.live.lock().unwrap().remove(&id);
                 if let Some(l) = removed {
@@ -1204,7 +1233,12 @@ impl Daemon {
         layers: &Layers,
         launch: Launch<'_>,
     ) -> R<Arc<Live>> {
-        self.make_room(rec).await?;
+        if let Err(e) = self.make_room(rec).await {
+            if let Launch::Pool(p) = launch {
+                crate::pool::discard(self, p).await;
+            }
+            return Err(e);
+        }
         let live = self.boot_now(rec, layers, launch).await;
         crate::memory::booted(self, &rec.info.id);
         live
@@ -1575,7 +1609,13 @@ impl Daemon {
         let (id, name) = (rec.info.id.clone(), rec.info.name.clone());
         tokio::spawn(async move {
             let _ = d.backend.wait_exit(&vm).await;
-            d.on_vm_exit(&id, &name);
+            let lock = d.op_lock(&id);
+            let _held = lock.lock().await;
+            if d.live(&id)
+                .is_some_and(|l| l.vm.pid == vm.pid && l.vm.start_time == vm.start_time)
+            {
+                d.on_vm_exit(&id, &name);
+            }
         });
         Ok(live)
     }
@@ -2007,11 +2047,11 @@ impl Daemon {
         let rec = self.with_wanted(rec)?;
         let live = self.boot(&rec, &layers, Launch::Cold).await?;
         self.db(|s| s.set_image_digest(&rec.info.id, &layers.base.digest))?;
+        self.set_state(&rec, PocketState::Running)?;
         if let Some(t) = first {
             crate::provision::settings(self, &live).await?;
             self.first_session(&rec, &live, t).await?;
         }
-        self.set_state(&rec, PocketState::Running)?;
         Ok(self.info(self.again(&rec)?))
     }
 
@@ -2175,6 +2215,23 @@ impl Daemon {
             .map_err(|e| err(ErrorCode::Vmm, e.to_string()))
     }
 
+    pub(crate) fn record_sleep(
+        &self,
+        rec: &PocketRecord,
+        snapshot: Option<(String, pocket_vmm::HostFingerprint)>,
+        assets: Option<[String; 2]>,
+    ) -> R<()> {
+        self.db(|s| {
+            let Some(current) = s.pockets()?.into_iter().find(|r| r.info.id == rec.info.id) else {
+                return Ok(());
+            };
+            let mut m = Self::meta(&current);
+            m.hibernation = snapshot;
+            m.sleep_assets = assets;
+            s.set_vm_and_meta(&rec.info.id, None, &serde_json::to_string(&m).unwrap())
+        })
+    }
+
     pub async fn stop(self: &Arc<Self>, name: &str) -> R<PocketInfo> {
         let rec = self.find(name)?;
         let lock = self.op_lock(&rec.info.id);
@@ -2193,11 +2250,8 @@ impl Daemon {
             self.shutdown_live(&live).await?;
             self.live.lock().unwrap().remove(&rec.info.id);
         }
-        self.db(|s| s.set_vm(&rec.info.id, None))?;
+        self.record_sleep(rec, None, None)?;
         crate::lifecycle::remove_hibernations(self, &rec.info.id, None);
-        let mut m = Self::meta(rec);
-        m.hibernation = None;
-        self.save_meta(&rec.info.id, &m)?;
         self.set_state(rec, PocketState::Stopped)?;
         crate::images::spawn_auto(self);
         Ok(self.info(self.again(rec)?))

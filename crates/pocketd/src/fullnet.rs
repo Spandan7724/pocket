@@ -38,9 +38,10 @@ pub async fn start(paths: &Paths, rt: &Path) -> R<(PathBuf, JoinHandle<()>)> {
     })?;
     let sock = rt.join("passt.sock");
     let _ = std::fs::remove_file(&sock);
-    let mut child = tokio::process::Command::from(pocket_spawn::command(&bin))
+    let mut child = tokio::process::Command::from(pocket_vmm::cgroup::helper(&bin))
         .args([
             "--vhost-user",
+            "--one-off",
             "--foreground",
             "--quiet",
             "--ipv4-only",
@@ -67,7 +68,7 @@ pub async fn start(paths: &Paths, rt: &Path) -> R<(PathBuf, JoinHandle<()>)> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
+        .kill_on_drop(false)
         .spawn()
         .map_err(|e| {
             err(

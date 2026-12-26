@@ -33,6 +33,8 @@ pub struct Shape {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TemplateMeta {
+    #[serde(default)]
+    pub assets: [String; 2],
     pub key: String,
     pub kind: String,
     pub preset: String,
@@ -184,8 +186,36 @@ fn read(d: &Daemon, key: &str) -> Option<Template> {
 
 /// Whether its memory can run here: same CPU, kernel and VMM, and a pocket-init this
 /// daemon can talk to.
+pub(crate) fn assets(d: &Daemon) -> [String; 2] {
+    [
+        hash_file(&d.paths.kernel()),
+        hash_file(&d.paths.system_image()),
+    ]
+}
+fn sync_tree(dir: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        if ty.is_dir() {
+            sync_tree(&entry.path())?;
+        } else if ty.is_file() {
+            std::fs::File::open(entry.path())?.sync_all()?;
+        }
+    }
+    std::fs::File::open(dir)?.sync_all()
+}
+fn publish(staging: &Path, dest: &Path) -> std::io::Result<()> {
+    sync_tree(staging)?;
+    if dest.exists() {
+        std::fs::remove_dir_all(dest)?;
+    }
+    std::fs::rename(staging, dest)?;
+    std::fs::File::open(dest.parent().unwrap())?.sync_all()
+}
 fn restorable(d: &Daemon, m: &TemplateMeta) -> bool {
-    m.fingerprint == fingerprint(d) && m.guest_proto == pocket_proto::guest::PROTO_VERSION
+    m.assets == assets(d)
+        && m.fingerprint == fingerprint(d)
+        && m.guest_proto == pocket_proto::guest::PROTO_VERSION
 }
 
 pub fn templates_enabled() -> bool {
@@ -411,6 +441,7 @@ async fn build(
         let _ = d.backend.stop(&vm, StopMode::Kill).await;
         snap?;
         let meta = TemplateMeta {
+            assets: assets(d),
             guest_proto: pocket_proto::guest::PROTO_VERSION,
             key: key.to_string(),
             kind: "base".into(),
@@ -431,8 +462,7 @@ async fn build(
             serde_json::to_vec_pretty(&meta).unwrap(),
         )
         .map_err(|e| err(ErrorCode::HostSetup, format!("write template meta: {e}")))?;
-        let _ = std::fs::remove_dir_all(&final_dir);
-        std::fs::rename(&staging, &final_dir)
+        publish(&staging, &final_dir)
             .map_err(|e| err(ErrorCode::HostSetup, format!("save template: {e}")))?;
         let size = du(&final_dir);
         d.db(|s| {
@@ -750,6 +780,7 @@ pub async fn snapshot_pocket(
     };
     let m = Daemon::meta(&d.again(rec)?);
     let meta = TemplateMeta {
+        assets: assets(d),
         guest_proto: pocket_proto::guest::PROTO_VERSION,
         key: key.to_string(),
         kind: kind.to_string(),
@@ -771,8 +802,7 @@ pub async fn snapshot_pocket(
             serde_json::to_vec_pretty(&meta).unwrap(),
         )?;
         let final_dir = dir(d, key);
-        let _ = std::fs::remove_dir_all(&final_dir);
-        std::fs::rename(&staging, &final_dir)
+        publish(&staging, &final_dir)
     })();
     if let Err(e) = result {
         let _ = std::fs::remove_dir_all(&staging);
@@ -840,6 +870,9 @@ pub async fn save(d: &Arc<Daemon>, pocket: &str, name: &str) -> R<pocket_proto::
         ));
     }
     let rec = d.find(pocket)?;
+    let lock = d.op_lock(&rec.info.id);
+    let _held = lock.lock().await;
+    let rec = d.again(&rec)?;
     let live = d.running(&rec)?;
     let meta = Daemon::meta(&rec);
     if !meta.shares.is_empty() || meta.net_mode.as_deref() == Some("full") {

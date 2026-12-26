@@ -24,10 +24,26 @@ fn vmm_err(e: pocket_vmm::VmmError) -> pocket_proto::rpc::RpcError {
 
 impl Daemon {
     pub async fn pause(self: &Arc<Self>, name: &str) -> R<PocketInfo> {
+        self.pause_when(name, false).await
+    }
+    async fn pause_when(self: &Arc<Self>, name: &str, idle_only: bool) -> R<PocketInfo> {
         let rec = self.find(name)?;
         let lock = self.op_lock(&rec.info.id);
         let _g = lock.lock().await;
+        let rec = self.again(&rec)?;
         let live = self.running(&rec)?;
+        if idle_only {
+            let (s, idle) = signals(self, &rec, &live).await;
+            let (ms, _) = thresholds(self, &rec);
+            if rec.info.state != PocketState::Running
+                || self.reserved.lock().unwrap().contains(&rec.info.id)
+                || s.active()
+                || ms == 0
+                || idle < Duration::from_millis(ms)
+            {
+                return Ok(self.info(rec));
+            }
+        }
         if !live.paused.load(Ordering::SeqCst) {
             if let Err(e) = self.backend.pause(&live.vm).await {
                 // The VMM may still do it later.
@@ -198,8 +214,10 @@ impl Daemon {
             self.end_leftover(&rec).await?;
             rec = self.again(&rec)?;
         }
-        let snap = Self::meta(&rec)
+        let meta = Self::meta(&rec);
+        let snap = meta
             .hibernation
+            .filter(|_| meta.sleep_assets == Some(crate::templates::assets(self)))
             .map(|(dir, host_fingerprint)| SnapshotRef {
                 dir: self.paths.pocket_dir(&rec.info.id).join(dir),
                 backend: self.backend.name().into(),
@@ -236,6 +254,7 @@ impl Daemon {
                 let live = self.boot_now(&rec, &layers, Launch::Cold).await?;
                 self.db(|s| s.set_image_digest(&rec.info.id, &layers.base.digest))?;
                 if let Some(t) = first {
+                    self.set_state(&rec, PocketState::Running)?;
                     self.first_session(&rec, &live, t).await?;
                 }
             }
@@ -345,10 +364,11 @@ impl Daemon {
             return Err(vmm_err(e));
         }
         self.live.lock().unwrap().remove(&rec.info.id);
-        let mut meta = Self::meta(&self.again(&rec)?);
-        meta.hibernation = Some((dir_name.clone(), snap.host_fingerprint));
-        let meta = serde_json::to_string(&meta).unwrap();
-        self.db(|s| s.set_vm_and_meta(&rec.info.id, None, &meta))?;
+        self.record_sleep(
+            &rec,
+            Some((dir_name.clone(), snap.host_fingerprint)),
+            Some(crate::templates::assets(self)),
+        )?;
         remove_hibernations(self, &rec.info.id, Some(&dir_name));
         self.set_state(&rec, PocketState::Hibernated)?;
         tracing::info!(
@@ -575,7 +595,7 @@ pub fn spawn_idle_manager(d: &Arc<Daemon>) {
                         let (s, idle) = signals(&d, rec, &live).await;
                         if !s.active() && pause_ms > 0 && idle >= Duration::from_millis(pause_ms) {
                             tracing::info!("{}: idle for {:.0?}; pausing", rec.info.name, idle);
-                            if let Err(e) = d.pause(&rec.info.id).await {
+                            if let Err(e) = d.pause_when(&rec.info.id, true).await {
                                 tracing::warn!("{}: idle pause: {}", rec.info.name, e.message);
                             }
                         }
