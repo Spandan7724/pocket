@@ -137,10 +137,16 @@ fn review_loop_escape_tests_guardrails_and_ssh_rewrite() {
     git(&repo, &["push", "-q", "origin", "main"]);
     git(&repo, &["branch", "m1"]);
     git(&repo, &["branch", "m2"]);
-    let hooks_before = git(
-        &repo,
-        &["ls-files", "--others", "-o", "--directory", ".git/hooks"],
-    );
+    let hooks = || {
+        std::fs::read_dir(repo.join(".git/hooks"))
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (e.file_name(), std::fs::read(e.path()).unwrap())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let hooks_before = hooks();
     let config_before = std::fs::read_to_string(repo.join(".git/config")).unwrap();
 
     let rr = remote_root.clone();
@@ -280,6 +286,11 @@ fn review_loop_escape_tests_guardrails_and_ssh_rewrite() {
     }
     assert_eq!(git(&repo, &["for-each-ref", "refs/heads", "HEAD"]), was);
     assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+    let denied = env.pocket(&["apply", &n, "--commits", "--yes"]);
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("submodule"));
+    assert_eq!(git(&repo, &["for-each-ref", "refs/heads", "HEAD"]), was);
+    sh("git rm --cached -f x && git commit --amend --no-edit -q");
     let out = env.ok(&["apply", &n, "--commits", "--yes"]);
     assert!(
         out.contains("add b") && out.contains(".gitattributes"),
@@ -401,13 +412,7 @@ fn review_loop_escape_tests_guardrails_and_ssh_rewrite() {
         "escape: {:?}",
         std::fs::read_dir(&mark).map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
     );
-    assert_eq!(
-        git(
-            &repo,
-            &["ls-files", "--others", "-o", "--directory", ".git/hooks"]
-        ),
-        hooks_before
-    );
+    assert_eq!(hooks(), hooks_before);
     assert!(!repo.join("x/.git").exists(), "submodule was cloned");
     eprintln!(
         "escape tests: no planted hook, fsmonitor, filter, textconv, sshCommand or submodule ran on the host"

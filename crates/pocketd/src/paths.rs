@@ -125,3 +125,28 @@ impl Paths {
         Ok(())
     }
 }
+
+#[test]
+fn existing_data_and_runtime_become_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("pocket-modes-{}", std::process::id()));
+    let paths = Paths {
+        data: dir.join("data"),
+        runtime: dir.join("run"),
+        state: dir.join("state"),
+        cache: dir.join("cache"),
+        assets: dir.join("assets"),
+    };
+    for d in [&paths.data, &paths.runtime] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    paths.ensure().unwrap();
+    for d in [&paths.data, &paths.runtime] {
+        assert_eq!(
+            std::fs::metadata(d).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

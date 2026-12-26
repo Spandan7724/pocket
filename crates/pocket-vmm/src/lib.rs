@@ -180,7 +180,9 @@ pub fn default_backend(binary: PathBuf) -> Result<std::sync::Arc<dyn VmmBackend>
 /// How long nothing may happen while a VM's memory is written, and how long the VMM may take to
 /// answer again after that.
 pub fn patience() -> Duration {
-    let test = std::env::var("POCKETD_TEST_SAVE_LIMIT").ok();
+    let test = std::env::var("POCKETD_TEST_SAVE_LIMIT")
+        .ok()
+        .filter(|_| cfg!(debug_assertions));
     let secs = test.and_then(|s| s.trim_end_matches('s').parse().ok());
     Duration::from_secs(secs.unwrap_or(60))
 }

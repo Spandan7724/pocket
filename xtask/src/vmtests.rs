@@ -397,17 +397,34 @@ pub fn run(env: &[(&str, &Path)]) -> Result {
     let results = Mutex::new(BTreeMap::new());
     let one = |t: &Test| {
         let started = Instant::now();
-        let r = command(&t.binary).args(["--exact", &t.name]).output();
+        eprintln!("starting {} (20 minute limit)", t.id);
+        let r = Command::new("timeout")
+            .args(["--kill-after=15s", "20m"])
+            .arg(&t.binary)
+            .current_dir(root().join("tests"))
+            .envs(env.iter().copied())
+            .stdin(Stdio::null())
+            .args(["--exact", &t.name, "--show-output"])
+            .output();
+        let skipped = r
+            .as_ref()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("skipping KVM test:"));
         let secs = started.elapsed().as_secs_f64();
         let ok = r.as_ref().is_ok_and(|o| {
             o.status.success() && String::from_utf8_lossy(&o.stdout).contains("ok. 1 passed;")
         });
         let mut done = results.lock().unwrap();
-        done.insert(t.id.clone(), (secs, ok));
-        let word = if ok { "ok    " } else { "FAILED" };
+        done.insert(t.id.clone(), (secs, ok, skipped));
+        let word = if skipped {
+            "SKIPPED"
+        } else if ok {
+            "ok    "
+        } else {
+            "FAILED"
+        };
         eprintln!("[{:>3}/{total}] {word} {secs:5.1}s {}", done.len(), t.id);
         match r {
-            Ok(o) if !ok => eprintln!(
+            Ok(o) if !ok || skipped => eprintln!(
                 "{}{}",
                 String::from_utf8_lossy(&o.stdout),
                 String::from_utf8_lossy(&o.stderr)
@@ -444,21 +461,29 @@ pub fn run(env: &[(&str, &Path)]) -> Result {
     alone.iter().for_each(one);
 
     let results = results.into_inner().unwrap();
+    let skipped = results
+        .values()
+        .filter(|(_, ok, skip)| *ok && *skip)
+        .count();
     let failed: Vec<&str> = results
         .iter()
-        .filter(|(_, (_, ok))| !ok)
+        .filter(|(_, (_, ok, _))| !ok)
         .map(|(id, _)| id.as_str())
         .collect();
     eprintln!(
         "{} of {total} VM tests passed in {:.0?} ({:.0} s one after another)",
-        results.len() - failed.len(),
+        results.len() - failed.len() - skipped,
         started.elapsed(),
-        results.values().map(|(s, _)| s).sum::<f64>()
+        results.values().map(|(s, _, _)| s).sum::<f64>()
     );
     if !failed.is_empty() || results.len() != total {
         bail!("VM tests failed: {}", failed.join(", "));
     }
-    let times: BTreeMap<&String, f64> = results.iter().map(|(id, (s, _))| (id, *s)).collect();
+    if skipped > 0 {
+        eprintln!("{skipped} VM tests skipped");
+        return Ok(());
+    }
+    let times: BTreeMap<&String, f64> = results.iter().map(|(id, (s, _, _))| (id, *s)).collect();
     fs::write(times_file, serde_json::to_vec_pretty(&times)?)?;
     if let Some(presets) = mark.parent() {
         fs::create_dir_all(presets)?;

@@ -20,6 +20,7 @@ pub async fn accept(l: &UnixListener) -> Option<UnixStream> {
     // POCKETD_TEST_PEER_UID exercises the rejection path in tests (no second user).
     let uid = std::env::var("POCKETD_TEST_PEER_UID")
         .ok()
+        .filter(|_| cfg!(debug_assertions))
         .and_then(|u| u.parse().ok())
         .unwrap_or_else(|| unsafe { libc::getuid() });
     match s.peer_cred() {
@@ -61,7 +62,94 @@ async fn read_msg(r: &mut tokio::net::unix::OwnedReadHalf) -> std::io::Result<Op
 
 /// Texts can quote a VM: file names, commit messages, what its programs said. None of it may
 /// drive the terminal of whoever reads it.
-fn for_terminal(m: DaemonMsg) -> DaemonMsg {
+fn for_terminal(mut m: DaemonMsg) -> DaemonMsg {
+    use rpc::{ApprovalWhat, Event, PocketState};
+    fn clean(text: &mut String) {
+        *text = pocket_git::files::printable(text.as_bytes());
+    }
+    fn net(n: &mut rpc::NetEntry) {
+        clean(&mut n.host);
+        clean(&mut n.reason);
+        for s in [&mut n.method, &mut n.path, &mut n.ip]
+            .into_iter()
+            .flatten()
+        {
+            clean(s);
+        }
+    }
+    fn port(p: &mut rpc::PortInfo) {
+        if let Some(s) = &mut p.process {
+            clean(s)
+        }
+    }
+    fn approval(a: &mut rpc::ApprovalInfo) {
+        match &mut a.what {
+            ApprovalWhat::Network { host, reason, .. } => {
+                clean(host);
+                clean(reason);
+            }
+            ApprovalWhat::File { path } => clean(path),
+            ApprovalWhat::OpenUrl { url } => clean(url),
+            ApprovalWhat::SshSign { key, comment } => {
+                clean(key);
+                clean(comment);
+            }
+        }
+    }
+    fn state(s: &mut PocketState) {
+        if let PocketState::Broken { reason } = s {
+            clean(reason);
+        }
+    }
+    match &mut m {
+        DaemonMsg::Response { result: Ok(r), .. } => match r {
+            Response::Pocket(p) => state(&mut p.state),
+            Response::Pockets(ps) => ps.iter_mut().for_each(|p| state(&mut p.state)),
+            Response::Entered(e) => {
+                state(&mut e.pocket.state);
+                clean(&mut e.session);
+                e.running.iter_mut().for_each(clean);
+            }
+            Response::Busy { programs, .. } => programs.iter_mut().for_each(clean),
+            Response::Session { name } => clean(name),
+            Response::Sessions(ss) => {
+                for s in ss {
+                    clean(&mut s.name);
+                    clean(&mut s.tail);
+                    s.argv.iter_mut().for_each(clean);
+                }
+            }
+            Response::NetLog(ns) => ns.iter_mut().for_each(net),
+            Response::Ports(ps) => ps.iter_mut().for_each(port),
+            Response::Approvals(aa) => aa.iter_mut().for_each(approval),
+            _ => {}
+        },
+        DaemonMsg::Event { event, .. } => match event {
+            Event::PocketState { from, to, .. } => {
+                state(from);
+                state(to);
+            }
+            Event::Net(n) => net(n),
+            Event::SessionExited { session, .. } => clean(session),
+            Event::Port { port: p, .. } => port(p),
+            Event::Approval(a) => approval(a),
+            Event::Notice {
+                session,
+                title,
+                body,
+                ..
+            } => {
+                if let Some(s) = session {
+                    clean(s);
+                }
+                clean(title);
+                clean(body);
+            }
+            Event::ApprovalDone { .. } => {}
+        },
+        _ => {}
+    }
+
     let safe = |s: String| pocket_git::files::printable_text(s.as_bytes());
     match m {
         DaemonMsg::Response {

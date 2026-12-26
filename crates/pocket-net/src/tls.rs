@@ -62,3 +62,29 @@ pub fn server_config(
     c.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(c))
 }
+
+#[test]
+fn upstream_requires_both_trusted_authority_and_matching_name() {
+    use rustls::{ClientConnection, ServerConnection};
+    let dir = std::env::temp_dir().join(format!("pocket-upstream-{}", std::process::id()));
+    let ca = crate::ca::Ca::load_or_create(&dir).unwrap();
+    let server = ca.server_config("login.example").unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(ca.cert_der().clone()).unwrap();
+    let handshake = |roots, name: &'static str| {
+        let mut c = ClientConnection::new(client_config(roots), name.try_into().unwrap()).unwrap();
+        let mut s = ServerConnection::new(server.clone()).unwrap();
+        let mut hello = vec![];
+        c.write_tls(&mut hello).unwrap();
+        s.read_tls(&mut hello.as_slice()).unwrap();
+        s.process_new_packets().unwrap();
+        let mut answer = vec![];
+        s.write_tls(&mut answer).unwrap();
+        c.read_tls(&mut answer.as_slice()).unwrap();
+        c.process_new_packets().map(|_| !c.is_handshaking())
+    };
+    assert!(handshake(roots.clone(), "login.example").unwrap());
+    assert!(handshake(roots, "wrong.example").is_err());
+    assert!(handshake(RootCertStore::empty(), "login.example").is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}

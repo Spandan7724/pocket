@@ -440,6 +440,7 @@ fn run(
     let started = Instant::now();
     let test_panic = std::env::var("POCKET_TEST_PANIC_AFTER_MS")
         .ok()
+        .filter(|_| cfg!(debug_assertions))
         .and_then(|v| v.parse::<u64>().ok())
         .map(|ms| started + Duration::from_millis(ms));
     let mut nudged = false;

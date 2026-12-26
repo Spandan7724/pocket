@@ -33,7 +33,11 @@ pub fn open(uds: &Path, open: &StreamOpen) -> Result<UnixStream> {
     send(&mut s, open).map_err(|e| CliError::new("guest", 8, e.to_string()))?;
     match recv::<_, StreamAck>(&mut s) {
         Ok(Some(StreamAck(Ok(())))) => Ok(s),
-        Ok(Some(StreamAck(Err(e)))) => Err(CliError::new("guest", 8, e.message)),
+        Ok(Some(StreamAck(Err(e)))) => Err(CliError::new(
+            "guest",
+            8,
+            e.message.escape_debug().to_string(),
+        )),
         Ok(None) => Err(CliError::new("guest", 8, "the VM closed the stream")),
         Err(e) => Err(CliError::new("guest", 8, e.to_string())),
     }

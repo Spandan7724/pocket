@@ -95,7 +95,9 @@ async fn look(d: &Arc<Daemon>, old: &PocketRecord) -> R<()> {
     };
     let work = crate::project::unapplied(d, id).await;
     // Tests come back in the middle of a look, which may take less than a tenth of a second.
-    let hold = std::env::var("POCKETD_TEST_LOOK").ok();
+    let hold = std::env::var("POCKETD_TEST_LOOK")
+        .ok()
+        .filter(|_| cfg!(debug_assertions));
     if let Some(ms) = hold.and_then(|v| pocket_proto::rpc::parse_duration_ms(&v)) {
         tokio::time::sleep(Duration::from_millis(ms)).await;
     }

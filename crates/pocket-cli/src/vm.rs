@@ -111,8 +111,10 @@ fn share(spec: &str, quiet: bool) -> ShareDir {
             host.display()
         );
     }
-    if !quiet && !std::path::Path::new("/proc/self/ns/user").exists() {
-        eprintln!("warning: shared folders may run without namespace isolation");
+    if !quiet {
+        eprintln!(
+            "warning: if user namespaces are unavailable, virtiofsd will run without a sandbox"
+        );
     }
     ShareDir {
         host,

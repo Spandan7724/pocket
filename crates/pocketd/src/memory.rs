@@ -121,6 +121,7 @@ pub fn plenty(d: &Daemon) -> bool {
 }
 
 pub fn free_disk_mib(dir: &std::path::Path) -> Option<u64> {
+    #[cfg(debug_assertions)]
     if let Ok(v) = std::env::var("POCKETD_TEST_FREE_DISK") {
         return pocket_proto::rpc::parse_size_mib(&v);
     }
@@ -141,7 +142,9 @@ pub async fn saving<'a>(
 ) -> R<tokio::sync::MutexGuard<'a, ()>> {
     let turn = d.room.saving.lock().await;
     // As if another VM had been saved meanwhile.
-    let hold = std::env::var("POCKETD_TEST_SAVING").ok();
+    let hold = std::env::var("POCKETD_TEST_SAVING")
+        .ok()
+        .filter(|_| cfg!(debug_assertions));
     if let Some(ms) = hold.and_then(|v| pocket_proto::rpc::parse_duration_ms(&v)) {
         tokio::time::sleep(Duration::from_millis(ms)).await;
     }

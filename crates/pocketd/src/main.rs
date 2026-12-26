@@ -228,6 +228,10 @@ fn main() -> ExitCode {
             .with_ansi(false)
             .with_writer(move || Log(f.clone()))
             .init(),
+        None if !foreground => tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::sink)
+            .init(),
         None => tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_writer(std::io::stderr)

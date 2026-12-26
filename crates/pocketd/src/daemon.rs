@@ -56,6 +56,9 @@ pub async fn answered<T: Send + 'static>(
 
 /// Tests end pocketd in here.
 pub async fn test_hold(var: &str) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
     let v = std::env::var(var).ok();
     if let Some(ms) = v.and_then(|v| pocket_proto::rpc::parse_duration_ms(&v)) {
         tracing::info!("test: waits");
@@ -65,6 +68,9 @@ pub async fn test_hold(var: &str) {
 
 /// Tests let days pass with this.
 pub fn test_later_ms() -> Option<u64> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
     static LATER: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *LATER.get_or_init(|| {
         let v = std::env::var("POCKETD_TEST_LATER").ok()?;
