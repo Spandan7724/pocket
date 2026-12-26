@@ -400,6 +400,9 @@ pub fn apply(
             _ => return stop(),
         }
     }
+    if !asking && !yes && want != ReviewOf::Sync {
+        return Err(crate::apply_needs_yes());
+    }
     let text = write(c, pocket, &r, want, picks)?;
     if json {
         println!("{}", serde_json::json!({ "message": text, "review": r }));

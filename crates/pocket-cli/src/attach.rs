@@ -526,25 +526,7 @@ fn run(
             return End::Detached;
         }
         let input = &buf[..n as usize];
-        // A pasted image file path is uploaded and replaced by its path in the pocket.
-        let rewritten;
-        let input = match (
-            input.windows(6).position(|w| w == b"\x1b[200~"),
-            input.windows(6).position(|w| w == b"\x1b[201~"),
-        ) {
-            (Some(a), Some(b)) if b > a + 6 => {
-                match crate::notice::pasted_image_path(&input[a + 6..b])
-                    .and_then(|data| paste_image(client, pocket, data))
-                {
-                    Some(path) => {
-                        rewritten = [&input[..a + 6], path.as_bytes(), &input[b..]].concat();
-                        &rewritten[..]
-                    }
-                    None => input,
-                }
-            }
-            _ => input,
-        };
+        // A pasted path is text. Only an explicit clipboard image action uploads bytes.
         let mut pending: Vec<u8> = Vec::with_capacity(input.len());
         for &b in input {
             if prefix {

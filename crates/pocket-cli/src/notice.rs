@@ -1,7 +1,6 @@
 //! Attach-side host integrations: inline notices from daemon events, the OSC 52 clipboard
-//! policy, and image paste from the host clipboard or a pasted image path.
+//! policy, and image paste from the host clipboard.
 
-use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
@@ -73,31 +72,6 @@ pub fn clipboard_image() -> Option<Vec<u8>> {
         );
     }
     None
-}
-
-/// An image file the user pasted (a dropped file is pasted as its path).
-pub fn pasted_image_path(text: &[u8]) -> Option<Vec<u8>> {
-    let t = std::str::from_utf8(text).ok()?.trim();
-    let t = t.trim_matches(|c| c == '\'' || c == '"');
-    let t = t.strip_prefix("file://").unwrap_or(t);
-    if !t.starts_with('/') || t.contains('\n') {
-        return None;
-    }
-    let lower = t.to_ascii_lowercase();
-    if ![".png", ".jpg", ".jpeg", ".gif", ".webp"]
-        .iter()
-        .any(|e| lower.ends_with(e))
-    {
-        return None;
-    }
-    let mut f = std::fs::File::open(t).ok()?;
-    let meta = f.metadata().ok()?;
-    if !meta.is_file() || meta.len() > 32 << 20 {
-        return None;
-    }
-    let mut data = vec![];
-    f.read_to_end(&mut data).ok()?;
-    Some(data)
 }
 
 fn describe(ev: &Event, pocket: &str) -> Option<String> {

@@ -16,6 +16,7 @@ fn count(n: usize, what: &str) -> String {
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let started = std::time::Instant::now();
+    app.drawn_approval = None;
     let area = f.area();
     let [head, body, foot] = Layout::vertical([
         Constraint::Length(1),
@@ -333,7 +334,7 @@ fn tabs_line(app: &App, width: u16) -> Line<'static> {
     Line::from(spans)
 }
 
-fn detail(f: &mut Frame, app: &App, area: Rect) {
+fn detail(f: &mut Frame, app: &mut App, area: Rect) {
     let t = &app.theme;
     let b = block(t, tabs_line(app, area.width), app.interact);
     let inner = b.inner(area);
@@ -533,7 +534,7 @@ fn diff_tab(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(lines).scroll((app.detail_scroll, 0)), area);
 }
 
-fn net_tab(f: &mut Frame, app: &App, area: Rect) {
+fn net_tab(f: &mut Frame, app: &mut App, area: Rect) {
     let t = &app.theme;
     let Some(p) = app.current_pocket() else {
         return;
@@ -639,7 +640,17 @@ fn net_tab(f: &mut Frame, app: &App, area: Rect) {
             ]));
         }
     }
+    let shown = if app.overlay.is_none() && area.height > 0 {
+        let i = usize::from(app.detail_scroll);
+        pending
+            .get(i)
+            .filter(|_| lines[i].width() <= usize::from(area.width))
+            .map(|a| (**a).clone())
+    } else {
+        None
+    };
     f.render_widget(Paragraph::new(lines).scroll((app.detail_scroll, 0)), area);
+    app.drawn_approval = shown;
 }
 
 fn ports_tab(f: &mut Frame, app: &App, area: Rect) {

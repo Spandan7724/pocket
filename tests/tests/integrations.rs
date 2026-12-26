@@ -521,7 +521,7 @@ fn attach_notices_approval_overlay_clipboard_and_image_paste() {
     );
 
     // Image paste: Ctrl-V uploads the host clipboard image for the guest's xclip shim; a
-    // pasted image path becomes the path inside the pocket.
+    // pasted path stays text, even for an actual image.
     p.write(b"\x16x\x15");
     let shim = until("pasted image", || {
         let o = env.pocket(&["exec", &n, "--", "sh", "-c", "xclip -selection clipboard -t TARGETS -o && xclip -selection clipboard -t image/png -o | md5sum"]);
@@ -549,14 +549,9 @@ fn attach_notices_approval_overlay_clipboard_and_image_paste() {
     let pasted = until("pasted text", || {
         let o = env.pocket(&["exec", &n, "--", "cat", "/tmp/pasted"]);
         let t = String::from_utf8_lossy(&o.stdout).into_owned();
-        t.contains("/tmp/pocket-paste/paste-").then_some(t)
+        t.contains(img.to_str().unwrap()).then_some(t)
     });
-    eprintln!("pasted: {pasted:?}");
-    assert!(
-        !pasted.contains(img.to_str().unwrap()),
-        "the host path reached the guest"
-    );
-    assert!(env.pocket(&["exec", &n, "--", "sh", "-c", "test -s \"$(sed 's/.*\\(\\/tmp\\/pocket-paste\\/paste-[0-9]*\\.png\\).*/\\1/' /tmp/pasted)\""]).status.success());
+    assert!(!pasted.contains("/tmp/pocket-paste/"));
 
     // Deny policy (global config) after reattaching.
     p.write(b"\x1dd");

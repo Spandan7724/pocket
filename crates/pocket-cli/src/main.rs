@@ -901,6 +901,11 @@ fn end_progress() {
     }
 }
 
+fn apply_needs_yes() -> CliError {
+    CliError::new("needs_yes", 5, "applying changes requires confirmation")
+        .hint("review with `pocket diff`, then pass --yes or apply interactively")
+}
+
 fn confirm(question: &str) -> bool {
     if !term::is_tty(0) {
         return false;
@@ -1721,9 +1726,17 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
             Ok(0)
         }
         Cmd::Apply {
-            pocket, undo: true, ..
+            pocket,
+            undo: true,
+            yes,
+            ..
         } => {
             let p = resolve_pocket(c, &pocket)?;
+            if !yes
+                && (j || !term::is_tty(1) || !confirm(&format!("Undo the last apply from {p}?")))
+            {
+                return Err(apply_needs_yes());
+            }
             text_reply(c.request(Request::Undo { pocket: p })?, j)
         }
         Cmd::Apply {
@@ -1752,10 +1765,14 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
             cherry_pick,
             onto,
             uncommitted,
+            yes,
             message,
             ..
         } => {
             let p = resolve_pocket(c, &pocket)?;
+            if !yes && (j || !term::is_tty(1) || !confirm(&format!("Apply commits from {p}?"))) {
+                return Err(apply_needs_yes());
+            }
             let mode = if merge {
                 pocket_proto::rpc::ApplyMode::Merge
             } else if cherry_pick {

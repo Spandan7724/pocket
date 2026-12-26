@@ -273,7 +273,7 @@ fn review_loop_escape_tests_guardrails_and_ssh_rewrite() {
         &["--cherry-pick"],
         &["--squash", "--uncommitted", "--message", "x"],
     ] {
-        let o = env.pocket(&[&["apply", &n][..], args].concat());
+        let o = env.pocket(&[&["apply", "--yes", &n][..], args].concat());
         let text = String::from_utf8_lossy(&o.stderr);
         assert!(!o.status.success(), "{args:?}");
         assert!(text.contains("only for VMs made before pocket 2"), "{text}");

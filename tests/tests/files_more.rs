@@ -136,7 +136,7 @@ fn a_review_shows_what_runs_by_itself_and_hides_nothing() {
          ln -s a.txt .env; rm tool; mkdir -p tool/.claude; echo '{}' > tool/.claude/settings.json
          mkdir up; ln -s ../.. up/top || true; ln -s up/top/x out; echo 'version = 1' > pocket.toml",
     );
-    let o = env.pocket(&["apply", &vm]);
+    let o = env.pocket(&["apply", "--yes", &vm]);
     assert_eq!(o.status.code(), Some(5));
     let out = String::from_utf8_lossy(&o.stdout).into_owned();
     let (_, marked) = out.split_once("can run by themselves").expect("marks");
@@ -154,7 +154,7 @@ fn a_review_shows_what_runs_by_itself_and_hides_nothing() {
         held.contains("- .env ") && held.contains("- up/top "),
         "{out}"
     );
-    env.ok(&["apply", "--mine", &vm]);
+    env.ok(&["apply", "--yes", "--mine", &vm]);
     assert!(!dir.join(".env").exists() && !dir.join("up/top").is_symlink());
 
     // A commit whose content is not in the files.
@@ -264,11 +264,11 @@ fn nothing_gets_lost_without_a_word() {
             .count()
     };
     assert_eq!(stores(), 1);
-    env.ok(&["apply", "--undo", &vm]);
+    env.ok(&["apply", "--yes", "--undo", &vm]);
     env.ok(&["rm", "-f", &vm]);
     assert_eq!(sh(&env, &vm2, "cat a.txt"), "a\n");
     env.ok(&["apply", "-y", &vm2]);
-    env.ok(&["apply", "--undo", &vm2]);
+    env.ok(&["apply", "--yes", "--undo", &vm2]);
     env.ok(&["rm", "-f", &vm2]);
     let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while stores() > 0 {

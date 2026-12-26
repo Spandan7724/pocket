@@ -209,9 +209,9 @@ fn changes_come_back_merge_and_undo() {
         };
 
         assert!(env.ok(&["diff", &vm]).contains("no changes"), "{of:?}");
-        let out = env.ok(&["apply", &vm]);
+        let out = env.ok(&["apply", "--yes", &vm]);
         assert!(out.contains("nothing to apply"), "{of:?}: {out}");
-        refused(&["apply", "--undo", &vm], "no apply to undo");
+        refused(&["apply", "--yes", "--undo", &vm], "no apply to undo");
 
         // New, executable, nested, linked and awkwardly named files.
         let start = content(&dir);
@@ -227,7 +227,11 @@ fn changes_come_back_merge_and_undo() {
         let d = env.ok(&["diff", &vm]);
         assert!(d.contains("+seven") && !d.contains('\x1b'), "{of:?}: {d}");
         assert_eq!(content(&dir), start, "{of:?}: diff changed the folder");
-        let out = env.ok(&["apply", &vm]);
+        for args in [vec!["apply", &vm], vec!["apply", &vm, "--json"]] {
+            refused(&args, "--yes");
+            assert_eq!(content(&dir), start);
+        }
+        let out = env.ok(&["apply", "--yes", &vm]);
         let marked = out.split("Look at these first").nth(1).unwrap_or_default();
         assert!(marked.contains(".vscode/tasks.json"), "{of:?}: {out}");
         assert!(!out.contains('\x1b'), "{of:?}: {out:?}");
@@ -239,12 +243,15 @@ fn changes_come_back_merge_and_undo() {
         );
         let mode = |p: &str| std::fs::metadata(dir.join(p)).unwrap().mode();
         assert_eq!(mode("tool") & 0o111, 0o111);
-        assert!(env.ok(&["apply", &vm]).contains("nothing to apply"));
+        assert!(
+            env.ok(&["apply", "--yes", &vm])
+                .contains("nothing to apply")
+        );
 
         // Undo gives back exactly the folder from before; the changes can be applied again.
-        env.ok(&["apply", "--undo", &vm]);
+        env.ok(&["apply", "--yes", "--undo", &vm]);
         assert_eq!(content(&dir), start, "{of:?}: undo");
-        env.ok(&["apply", &vm]);
+        env.ok(&["apply", "--yes", &vm]);
         assert_eq!(read(&dir, "shared.txt"), SHARED);
 
         // Different lines of one file, a file only here, a file deleted there.
@@ -252,34 +259,34 @@ fn changes_come_back_merge_and_undo() {
         put(&dir, "mine.txt", "mine\n");
         sh("sed -i 's/nine/NINE vm/' shared.txt; rm deep/link");
         let before = content(&dir);
-        env.ok(&["apply", &vm]);
+        env.ok(&["apply", "--yes", &vm]);
         let both = SHARED.replace("one", "ONE host").replace("nine", "NINE vm");
         assert_eq!(read(&dir, "shared.txt"), both, "{of:?}");
         assert_eq!(read(&dir, "mine.txt"), "mine\n");
         assert!(!dir.join("deep/link").is_symlink());
-        env.ok(&["apply", "--undo", &vm]);
+        env.ok(&["apply", "--yes", "--undo", &vm]);
         assert_eq!(content(&dir), before, "{of:?}: second undo");
-        env.ok(&["apply", &vm]);
+        env.ok(&["apply", "--yes", &vm]);
 
         // The same line on both sides: nothing happens without an answer.
         put(&dir, "shared.txt", &both.replace("five", "5 host"));
         sh("sed -i 's/five/5 vm/' shared.txt; echo more > more.txt");
         let before = content(&dir);
-        refused(&["apply", &vm], "shared.txt");
+        refused(&["apply", "--yes", &vm], "shared.txt");
         let d = env.ok(&["diff", &vm]);
         assert!(d.contains("You both changed these"), "{of:?}: {d}");
         assert_eq!(content(&dir), before);
-        env.ok(&["apply", "--mine", &vm]);
+        env.ok(&["apply", "--yes", "--mine", &vm]);
         assert!(read(&dir, "shared.txt").contains("5 host"));
         assert_eq!(read(&dir, "more.txt"), "more\n");
-        env.ok(&["apply", "--undo", &vm]);
+        env.ok(&["apply", "--yes", "--undo", &vm]);
         assert_eq!(content(&dir), before);
-        env.ok(&["apply", "--vm", &vm]);
+        env.ok(&["apply", "--yes", "--vm", &vm]);
         // Only the line in question is the VM's; the host's edit elsewhere stays.
         let t = read(&dir, "shared.txt");
         assert!(t.contains("5 vm") && t.contains("ONE host"), "{of:?}: {t}");
-        env.ok(&["apply", "--undo", &vm]);
-        env.ok(&["apply", "--both", &vm]);
+        env.ok(&["apply", "--yes", "--undo", &vm]);
+        env.ok(&["apply", "--yes", "--both", &vm]);
         let t = read(&dir, "shared.txt");
         assert!(
             t.contains("5 vm") && t.contains("5 host") && t.contains("<<<<<<<"),
@@ -289,7 +296,7 @@ fn changes_come_back_merge_and_undo() {
         // Secrets never cross, in either direction, and are named.
         sh("echo 'KEY=from-the-vm' > .env");
         let kept = std::fs::read(dir.join(".env")).ok();
-        assert!(env.ok(&["apply", &vm]).contains(".env"));
+        assert!(env.ok(&["apply", "--yes", &vm]).contains(".env"));
         assert_eq!(std::fs::read(dir.join(".env")).ok(), kept, "{of:?}");
 
         if of == Of::Plain || of == Of::Empty {
@@ -403,7 +410,7 @@ fn a_sync_in_another_terminal_ends_an_open_review() {
         assert_eq!(read(&dir, "README.md"), mine);
         assert!(!dir.join(&name).exists());
 
-        let out = env.ok(&[&["apply", &vm][..], more].concat());
+        let out = env.ok(&[&["apply", "--yes", &vm][..], more].concat());
         assert!(out.contains(&name) && !out.contains("README"), "{out}");
         assert_eq!(read(&dir, "README.md"), mine);
         assert_eq!(read(&dir, &name), "x\n");
@@ -467,7 +474,7 @@ python3 /tmp/tree.py"#
         shape(&t);
         for pick in ["--vm", "--both"] {
             // Refusing the whole tree is fine, too.
-            env.pocket(&["apply", pick, &vm]);
+            env.pocket(&["apply", "--yes", pick, &vm]);
             assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "{t}");
             assert_eq!(state(&dir.join(".git")), git_before, "{t}");
             for (p, (_, data)) in content(&dir) {
@@ -483,17 +490,17 @@ python3 /tmp/tree.py"#
                     "{t}: link {rel:?}"
                 );
             }
-            let _ = env.pocket(&["apply", "--undo", &vm]);
+            let _ = env.pocket(&["apply", "--yes", "--undo", &vm]);
             assert_eq!(content(&dir), before, "{t}: undo");
         }
     }
     // Positive control: the same route delivers a harmless tree.
     shape(r#"[(b"fine.txt", ("100644", b"fine"))]"#);
-    env.ok(&["apply", "--vm", &vm]);
+    env.ok(&["apply", "--yes", "--vm", &vm]);
     assert_eq!(read(&dir, "fine.txt"), "fine");
     // An object that is missing, and no store at all, are errors, not crashes.
     root("rm -rf /var/lib/pocket/files.git");
-    assert!(!env.pocket(&["apply", &vm]).status.success());
+    assert!(!env.pocket(&["apply", "--yes", &vm]).status.success());
     assert_eq!(env.ok(&["exec", &vm, "--", "echo", "alive"]), "alive\n");
 }
 
@@ -527,7 +534,7 @@ fn host_edits_reach_a_running_vm() {
             "new\nown\nKEY=vm\n"
         );
         // What came from the host is not offered back to it.
-        let out = env.ok(&["apply", &vm]);
+        let out = env.ok(&["apply", "--yes", &vm]);
         assert!(
             out.contains("own.txt") && !out.contains("new.txt"),
             "{of:?}: {out}"
@@ -542,7 +549,10 @@ fn host_edits_reach_a_running_vm() {
         assert!(sh("cat shared.txt").contains("5 vm"));
         env.ok(&["sync", "--mine", &vm]);
         assert_eq!(sh("cat shared.txt"), both.replace("five", "5 host"));
-        assert!(env.ok(&["apply", &vm]).contains("nothing to apply"));
+        assert!(
+            env.ok(&["apply", "--yes", &vm])
+                .contains("nothing to apply")
+        );
 
         // Something the VM made and never told about is not overwritten.
         sh("echo '*.log' >> .gitignore; echo vm > here.log");
@@ -575,7 +585,7 @@ fn commits_come_along_when_asked() {
         // Two commits, one with the user's own edit in it, and an edit that is not committed.
         sh("echo b > b.txt; git add b.txt; git commit -qm 'add b'
             git add README.md; git commit -qm 'readme'; echo later > later.txt");
-        let out = env.ok(&["apply", "--commits", &vm]);
+        let out = env.ok(&["apply", "--yes", "--commits", &vm]);
         assert!(
             out.contains("add b") && out.contains("2 commits"),
             "{of:?}: {out}"
@@ -593,10 +603,10 @@ fn commits_come_along_when_asked() {
             st.contains("D gone.txt"),
             "{of:?}: the user's edit is gone: {st}"
         );
-        let again = env.ok(&["apply", "--commits", &vm]);
+        let again = env.ok(&["apply", "--yes", "--commits", &vm]);
         assert!(again.contains("nothing to apply"), "{of:?}: {again}");
 
-        env.ok(&["apply", "--undo", &vm]);
+        env.ok(&["apply", "--yes", "--undo", &vm]);
         assert_eq!(
             (content(&dir), status()),
             (before.clone(), status_before.clone())
@@ -606,11 +616,11 @@ fn commits_come_along_when_asked() {
         // The host has a new commit: the VM's go on top, and staged work stops it.
         put(&dir, "host.txt", "host\n");
         git(&dir, &["add", "host.txt"]);
-        let o = env.pocket(&["apply", "--commits", &vm]);
+        let o = env.pocket(&["apply", "--yes", "--commits", &vm]);
         assert_eq!(o.status.code(), Some(5));
         assert!(String::from_utf8_lossy(&o.stderr).contains("staged"));
         git(&dir, &["commit", "-qm", "host"]);
-        env.ok(&["apply", "--commits", &vm]);
+        env.ok(&["apply", "--yes", "--commits", &vm]);
         assert_eq!(log(), "first\nhost\nadd b\nreadme");
         assert_eq!(
             (read(&dir, "b.txt"), read(&dir, "host.txt")),
@@ -621,7 +631,7 @@ fn commits_come_along_when_asked() {
         // After a commit of the user's own, undo leaves everything alone.
         git(&dir, &["commit", "-qm", "more", "--allow-empty"]);
         let now = content(&dir);
-        let o = env.pocket(&["apply", "--undo", &vm]);
+        let o = env.pocket(&["apply", "--yes", "--undo", &vm]);
         assert_eq!(o.status.code(), Some(5));
         assert_eq!((content(&dir), log().ends_with("more")), (now, true));
         env.ok(&["rm", "-f", &vm]);
@@ -745,13 +755,13 @@ fn a_secret_file_can_be_included_per_project() {
         );
         assert!(has(&second).starts_with("KEY=host-secret"));
         env.ok(&["exec", &second, "--", "sh", "-c", "echo KEY=changed > .env"]);
-        assert!(env.ok(&["apply", &second]).contains(".env"));
+        assert!(env.ok(&["apply", "--yes", &second]).contains(".env"));
         assert_eq!(read(&dir, ".env"), "KEY=changed\n");
 
         // Out again: the host's file is safe from the VM once more.
         assert!(config(&["--remove", "../.env"]).status.success());
         env.ok(&["exec", &second, "--", "sh", "-c", "echo KEY=again > .env"]);
-        env.ok(&["apply", &second]);
+        env.ok(&["apply", "--yes", &second]);
         assert_eq!(read(&dir, ".env"), "KEY=changed\n");
         env.ok(&["rm", "-f", &vm, &second]);
     }

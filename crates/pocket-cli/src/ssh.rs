@@ -3,7 +3,7 @@
 //! pocket alias `pocket-<name>`.
 
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use pocket_proto::guest::StreamOpen;
@@ -147,6 +147,71 @@ pub fn ssh(c: &mut Client, pocket: &str, command: &[String]) -> Result<u8> {
     Ok(st.code().unwrap_or(255).clamp(0, 255) as u8)
 }
 
+fn config_bytes(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+        Ok(m) if m.is_file() => std::fs::read(path).map(Some),
+        Ok(_) => Err(std::io::Error::other(
+            "expected a regular SSH configuration file",
+        )),
+    }
+}
+
+fn update_config(path: &Path, old: Option<Vec<u8>>, data: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = path.with_extension(format!("pocket-{}", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let result = (|| {
+        file.write_all(data)?;
+        file.sync_all()?;
+        if config_bytes(path)? != old {
+            return Err(std::io::Error::other(
+                "SSH configuration changed during update",
+            ));
+        }
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
+}
+
+fn include_config(path: &Path) -> std::io::Result<bool> {
+    let old = config_bytes(path)?;
+    let text = old.as_deref().unwrap_or_default();
+    let include = b"Include pocket/config";
+    if text
+        .split(|b| *b == b'\n')
+        .any(|line| line.trim_ascii() == include)
+    {
+        return Ok(false);
+    }
+    let data = [include.as_slice(), b"\n\n", text].concat();
+    update_config(path, old, &data)?;
+    Ok(true)
+}
+
+#[test]
+fn ssh_config_preserves_bytes_and_refuses_links() {
+    let dir = std::env::temp_dir().join(format!("pocket-ssh-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("config");
+    let old = b"# Jos\xe9\nHost work\n";
+    std::fs::write(&path, old).unwrap();
+    assert!(include_config(&path).unwrap());
+    assert!(!include_config(&path).unwrap());
+    assert!(std::fs::read(&path).unwrap().ends_with(old));
+    std::os::unix::fs::symlink(&path, dir.join("link")).unwrap();
+    assert!(include_config(&dir.join("link")).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// `~/.ssh/pocket/config` holds a `Host pocket-<name>` block per pocket; `~/.ssh/config`
 /// includes it (added once, at the top, so it wins over wildcard hosts).
 fn write_config(
@@ -162,7 +227,9 @@ fn write_config(
         .map_err(|e| CliError::io(&format!("create {}", pdir.display()), e))?;
     let conf = pdir.join("config");
     let a = alias(pocket);
-    let old = std::fs::read_to_string(&conf).unwrap_or_default();
+    let previous = config_bytes(&conf).map_err(|e| CliError::io("read pocket SSH config", e))?;
+    let old = std::str::from_utf8(previous.as_deref().unwrap_or_default())
+        .map_err(|e| CliError::io("read pocket SSH config", std::io::Error::other(e)))?;
     let mut blocks: Vec<String> = old
         .split("\n\n")
         .filter(|b| {
@@ -180,18 +247,11 @@ fn write_config(
         b.push_str(&format!("  {k} {v}\n"));
     }
     blocks.push(b.trim().to_string());
-    std::fs::write(&conf, blocks.join("\n\n") + "\n")
+    update_config(&conf, previous, (blocks.join("\n\n") + "\n").as_bytes())
         .map_err(|e| CliError::io(&format!("write {}", conf.display()), e))?;
     let main = sshdir.join("config");
-    let text = std::fs::read_to_string(&main).unwrap_or_default();
-    let include = "Include pocket/config";
-    let added = !text.lines().any(|l| l.trim() == include);
-    if added {
-        std::fs::write(&main, format!("{include}\n\n{text}"))
-            .map_err(|e| CliError::io(&format!("write {}", main.display()), e))?;
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&main, std::fs::Permissions::from_mode(0o600));
-    }
+    let added = include_config(&main)
+        .map_err(|e| CliError::io(&format!("update {}", main.display()), e))?;
     Ok((conf, added))
 }
 

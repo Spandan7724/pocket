@@ -255,6 +255,7 @@ pub struct App {
     pub status: Option<(String, Instant, bool)>,
     pub details: HashMap<String, Details>,
     pub approvals: Vec<ApprovalInfo>,
+    pub(crate) drawn_approval: Option<ApprovalInfo>,
     pub screens: HashMap<(String, String), Screen>,
     /// Keys go to the previewed session (Ctrl-] leaves).
     pub interact: bool,
@@ -303,6 +304,7 @@ impl App {
             status: None,
             details: HashMap::new(),
             approvals: vec![],
+            drawn_approval: None,
             screens: HashMap::new(),
             interact: false,
             grid_focus: 0,
@@ -1009,14 +1011,18 @@ impl App {
         let Some(name) = self.current_pocket().map(|p| p.info.name.clone()) else {
             return vec![];
         };
-        match self.approvals.iter().find(|a| a.pocket == name) {
+        match self
+            .drawn_approval
+            .take()
+            .filter(|a| a.pocket == name && self.approvals.contains(a))
+        {
             Some(a) => {
                 let id = a.id;
                 self.approvals.retain(|x| x.id != id);
                 vec![Cmd::Approve(id, d), Cmd::Refresh]
             }
             None => {
-                self.set_status("no pending request for this VM", true);
+                self.set_status("review the current request before answering", true);
                 vec![]
             }
         }
