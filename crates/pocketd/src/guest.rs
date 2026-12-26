@@ -663,6 +663,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_busy_writer_cannot_hold_a_request_past_its_deadline() {
+        let (_l, _s, g, _events) = connected("busy").await;
+        let held = g.writer.lock().await;
+        let result = g
+            .request_id(HostReq::Running, Duration::from_millis(20))
+            .await;
+        assert!(matches!(result, Err(GuestConnError::Timeout(_))));
+        assert!(g.pending.lock().unwrap().is_empty());
+        assert!(held.is_some());
+        drop(held);
+        let _ = std::fs::remove_file(&g.vsock_uds);
+    }
+
+    #[tokio::test]
     async fn one_invalid_message_costs_only_itself() {
         let (_l, mut s, g, mut events) = connected("skip").await;
         // Too long, of a kind nobody knows, with something behind it, empty.

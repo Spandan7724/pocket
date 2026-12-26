@@ -1751,15 +1751,19 @@ impl Daemon {
             let process = vm.as_ref().map(|vm| (vm.pid, vm.start_time));
             let result = async {
                 let vm = vm.ok_or_else(|| err(ErrorCode::Internal, "no VM recorded"))?;
-                self.backend
-                    .adopt(&vm)
-                    .await
-                    .map_err(|e| err(ErrorCode::Vmm, e.to_string()))?;
+                let end = tokio::time::Instant::now() + pocket_vmm::patience();
+                while let Err(e) = self.backend.adopt(&vm).await {
+                    if !pocket_vmm::process::alive(vm.pid, vm.start_time)
+                        || tokio::time::Instant::now() >= end
+                    {
+                        return Err(err(ErrorCode::Vmm, e.to_string()));
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
                 // A paused guest cannot accept the control connection; the idle manager pauses it
                 // again if it stays idle. One that is said to run may be paused, too, if the last
                 // pocketd ended while it saved the VM's memory.
-                self.backend
-                    .resume(&vm)
+                pocket_vmm::run_again(&*self.backend, &vm, pocket_vmm::patience())
                     .await
                     .map_err(|e| err(ErrorCode::Vmm, e.to_string()))?;
                 let (proxy, hooks) = self.egress(&rec)?;
@@ -2210,7 +2214,11 @@ impl Daemon {
         let most = crate::guest::SHUTDOWN_LIMIT;
         let ask = HostReq::Shutdown { timeout_ms: 3000 };
         let asked = tokio::time::timeout(most, live.guest.request_id(ask, most)).await;
-        let mode = if matches!(asked, Ok(Ok(_))) {
+        let mode = if matches!(asked, Ok(Ok(_)))
+            || (matches!(asked, Ok(Err(crate::guest::GuestConnError::Closed)))
+                && pocket_vmm::process::alive(live.vm.pid, live.vm.start_time)
+                && GuestConn::shut_down_any(&live.vm.vsock_uds).await.is_ok())
+        {
             StopMode::Graceful { timeout_ms: 5000 }
         } else {
             StopMode::Kill

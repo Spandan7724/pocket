@@ -1109,7 +1109,18 @@ pub async fn pull(
         )
         .hint(format!("start it with `pocket start {}`", rec.info.name))
     })?;
-    let files = read_guest(&live.guest, live.user.as_deref()).await?;
+    let files = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        read_guest(&live.guest, live.user.as_deref()),
+    )
+    .await
+    .map_err(|_| {
+        err(
+            ErrorCode::Guest,
+            "the VM took more than 15 seconds to send agent settings",
+        )
+        .hint("check the VM and its settings files, then try again")
+    })??;
     let back: Vec<(String, String)> = {
         let items = live.hooks.items.read().unwrap();
         let mut v: Vec<(String, String)> = items

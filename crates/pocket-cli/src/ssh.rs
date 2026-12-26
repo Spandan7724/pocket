@@ -2,7 +2,7 @@
 //! pair is pocket's own (`$XDG_DATA_HOME/pocket/ssh/`); the guest's host key is pinned per
 //! pocket alias `pocket-<name>`.
 
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -141,10 +141,69 @@ pub fn ssh(c: &mut Client, pocket: &str, command: &[String]) -> Result<u8> {
         cmd.arg("-t");
     }
     cmd.arg(format!("{user}@{}", alias(pocket))).args(command);
-    let st = cmd
-        .status()
+    use std::process::Stdio;
+    let out = std::io::stdout().is_terminal();
+    let err = std::io::stderr().is_terminal();
+    if out {
+        cmd.stdout(Stdio::piped());
+    }
+    if err {
+        cmd.stderr(Stdio::piped());
+    }
+    let mut child = cmd
+        .spawn()
         .map_err(|e| CliError::io("run ssh", e).hint("install the OpenSSH client"))?;
+    let st = std::thread::scope(|scope| -> std::io::Result<_> {
+        let errors = child
+            .stderr
+            .take()
+            .map(|pipe| scope.spawn(move || filtered(pipe, std::io::stderr())));
+        let result = child
+            .stdout
+            .take()
+            .map(|pipe| filtered(pipe, std::io::stdout()))
+            .transpose();
+        if result.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait()?;
+        result?;
+        if let Some(errors) = errors {
+            errors
+                .join()
+                .map_err(|_| std::io::Error::other("ssh error stream failed"))??;
+        }
+        Ok(status)
+    })
+    .map_err(|e| CliError::io("read ssh output", e))?;
     Ok(st.code().unwrap_or(255).clamp(0, 255) as u8)
+}
+
+fn filtered(mut input: impl Read, mut output: impl Write) -> std::io::Result<()> {
+    use crate::notice::{Clip, Osc52, clipboard_policy};
+    // SSH has no attach approval prompt. Never pass through a pending request.
+    let mut filter = Osc52::new(match clipboard_policy() {
+        Clip::Ask => Clip::Deny,
+        p => p,
+    });
+    let mut buf = [0; 16384];
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            output.write_all(filter.finish())?;
+            return output.flush();
+        }
+        let (safe, _) = filter.feed(&buf[..n]);
+        output.write_all(&safe)?;
+        output.flush()?;
+    }
+}
+
+#[test]
+fn ssh_terminal_blocks_clipboard_reads() {
+    let mut out = vec![];
+    filtered(&b"before\x1b]52;c;?\x07after"[..], &mut out).unwrap();
+    assert_eq!(out, b"beforeafter");
 }
 
 fn config_bytes(path: &Path) -> std::io::Result<Option<Vec<u8>>> {

@@ -17,6 +17,8 @@ use crate::{exec, log, netshim, process, session, shutdown, sys};
 type Conn = Arc<Mutex<File>>;
 
 static CONNS: Mutex<Vec<(u64, Conn)>> = Mutex::new(Vec::new());
+static BACKLOG: Mutex<std::collections::VecDeque<(std::time::Instant, GuestMsg)>> =
+    Mutex::new(std::collections::VecDeque::new());
 static NEXT_CONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub struct ReadyInfo {
@@ -52,14 +54,33 @@ pub fn broadcast(mut event: GuestEvent) {
         log!("control: event not sent: {e}");
         return;
     }
-    let conns: Vec<(u64, Conn)> = CONNS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let msg = GuestMsg::Event(event);
+    let conns = CONNS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut delivered = false;
     for (id, c) in conns {
-        if !write(&c, &msg) {
+        if write(&c, &msg) {
+            delivered = true;
+        } else {
             CONNS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|(i, _)| *i != id);
+        }
+    }
+    if !delivered && NEXT_CONN.load(Ordering::Relaxed) > 1 {
+        let conns = CONNS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, c)) = conns.first() {
+            let c = c.clone();
+            drop(conns);
+            let _ = write(&c, &msg);
+            return;
+        }
+        let mut q = BACKLOG.lock().unwrap_or_else(|e| e.into_inner());
+        if !SEALED.load(Ordering::SeqCst) {
+            if q.len() >= 128 {
+                q.pop_front();
+            }
+            q.push_back((std::time::Instant::now(), msg));
         }
     }
 }
@@ -90,10 +111,16 @@ pub fn serve_control(conn: File, ready: &ReadyInfo) {
         }
     }
     let id = NEXT_CONN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    CONNS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((id, w.clone()));
+    let queued = {
+        let mut conns = CONNS.lock().unwrap_or_else(|e| e.into_inner());
+        conns.push((id, w.clone()));
+        std::mem::take(&mut *BACKLOG.lock().unwrap_or_else(|e| e.into_inner()))
+    };
+    for (when, event) in queued {
+        if when.elapsed() < std::time::Duration::from_secs(30) {
+            let _ = write(&w, &event);
+        }
+    }
     crate::ports::REANNOUNCE.store(true, Ordering::SeqCst);
     loop {
         let (rid, req) = match recv::<_, HostMsg>(&mut &conn) {
@@ -378,6 +405,7 @@ fn handle(id: u64, req: HostReq) -> Result<Reply, GuestError> {
                 set_identity(host, &mid)?;
             }
             SEALED.store(true, Ordering::SeqCst);
+            BACKLOG.lock().unwrap_or_else(|e| e.into_inner()).clear();
             // The disk must stand on its own: when the memory cannot be restored later
             // (kernel or pocket updated), the VM boots from it.
             // SAFETY: plain syscall.
