@@ -22,25 +22,37 @@ pub fn home() -> PathBuf {
 
 /// Atomic write of a host file with mode 0600.
 pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("pocket-tmp");
-    let _ = std::fs::remove_file(&tmp);
+    use std::os::unix::fs::PermissionsExt;
+    let mode = match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => 0o600 | (meta.permissions().mode() & 0o100),
+        Ok(_) => return Err(std::io::Error::other("expected a regular settings file")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0o600,
+        Err(e) => return Err(e),
+    };
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let tmp = parent.join(format!(
+        ".pocket-{}",
+        crate::daemon::hex(&crate::daemon::random_bytes(12))
+    ));
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&tmp)?;
-    if let Ok(meta) = path.symlink_metadata() {
-        use std::os::unix::fs::PermissionsExt;
-        if !meta.is_file() {
-            return Err(std::io::Error::other("expected a regular settings file"));
-        }
-        f.set_permissions(std::fs::Permissions::from_mode(
-            0o600 | (meta.permissions().mode() & 0o100),
-        ))?;
+    let result = (|| {
+        f.write_all(data)?;
+        f.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    f.write_all(data)?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, path)
+    result?;
+    std::fs::File::open(parent)?.sync_all()
 }
 
 /// Environment for every guest process: CA bundle locations and each injected secret's
@@ -410,4 +422,26 @@ async fn shell_settings(
         files.len()
     );
     Ok(())
+}
+
+#[test]
+fn private_write_leaves_neighbors_and_links_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(crate::daemon::hex(&crate::daemon::random_bytes(12)));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("hook.sh");
+    let neighbor = path.with_extension("pocket-tmp");
+    std::fs::write(&neighbor, "keep").unwrap();
+    std::os::unix::fs::symlink(&neighbor, &path).unwrap();
+    assert!(write_private(&path, b"reject").is_err());
+    assert!(path.is_symlink());
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, "old").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_private(&path, b"new").unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(std::fs::read(&neighbor).unwrap(), b"keep");
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+    std::fs::remove_dir_all(root).unwrap();
 }
