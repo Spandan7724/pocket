@@ -141,11 +141,7 @@ async fn handshake(
 }
 
 /// Hands out what the guest says until its connection, or `guest`, is gone for good.
-async fn listen(
-    guest: Weak<GuestConn>,
-    mut r: OwnedReadHalf,
-    events: mpsc::UnboundedSender<GuestEvent>,
-) {
+async fn listen(guest: Weak<GuestConn>, mut r: OwnedReadHalf, events: mpsc::Sender<GuestEvent>) {
     /// One that ends sooner is made anew with a pause: a VM may break it for ever.
     const SETTLED: Duration = Duration::from_secs(10);
     let [skipped, broken, lost] = [(); 3].map(|()| Seldom::default());
@@ -163,7 +159,7 @@ async fn listen(
                     g.answer(id, result.map_err(GuestConnError::Guest));
                 }
                 Ok(GuestMsg::Event(e)) => {
-                    let _ = events.send(e);
+                    let _ = events.try_send(e);
                 }
                 other => {
                     if let Some(n) = skipped.now() {
@@ -210,7 +206,7 @@ impl GuestConn {
     pub async fn connect(
         vsock_uds: &Path,
         timeout: Duration,
-        events: mpsc::UnboundedSender<GuestEvent>,
+        events: mpsc::Sender<GuestEvent>,
     ) -> Result<Arc<GuestConn>, GuestConnError> {
         let s: UnixStream = vsock::connect_retry_async(vsock_uds, CONTROL_PORT, timeout).await?;
         let (r, w, init_version, boot_ns) = handshake(s).await?;
@@ -276,15 +272,16 @@ impl GuestConn {
         // The guest would end the connection over it.
         msg.validate()?;
         let frame = encode(&msg)?;
+        let deadline = tokio::time::Instant::now() + timeout;
         let late = |_| GuestConnError::Timeout(timeout);
         let (tx, rx) = oneshot::channel();
         {
-            let writer = tokio::time::timeout(timeout, self.writer.lock());
+            let writer = tokio::time::timeout_at(deadline, self.writer.lock());
             let mut writer = writer.await.map_err(late)?;
             let w = writer.as_mut().ok_or(GuestConnError::Closed)?;
             self.pending.lock().unwrap().insert(id, tx);
             self.ending.fetch_or(ends, Ordering::SeqCst);
-            let sent = tokio::time::timeout(timeout, w.write_all(&frame)).await;
+            let sent = tokio::time::timeout_at(deadline, w.write_all(&frame)).await;
             if !matches!(sent, Ok(Ok(()))) {
                 // Part of the frame may be out: nothing can follow it.
                 *writer = None;
@@ -292,7 +289,7 @@ impl GuestConn {
                 sent.map_err(late)??;
             }
         }
-        match tokio::time::timeout(timeout, rx).await {
+        match tokio::time::timeout_at(deadline, rx).await {
             Err(e) => {
                 self.pending.lock().unwrap().remove(&id);
                 Err(late(e))
@@ -311,7 +308,7 @@ impl GuestConn {
     /// A new connection to the same VM, if it still runs.
     async fn again(
         &self,
-        events: &mpsc::UnboundedSender<GuestEvent>,
+        events: &mpsc::Sender<GuestEvent>,
     ) -> Option<(OwnedReadHalf, OwnedWriteHalf)> {
         for wait in [0, 100, 200, 400, 800, 1600] {
             tokio::time::sleep(Duration::from_millis(wait)).await;
@@ -598,13 +595,13 @@ mod tests {
         })
     }
 
-    type Events = mpsc::UnboundedReceiver<GuestEvent>;
+    type Events = mpsc::Receiver<GuestEvent>;
 
     async fn connected(name: &str) -> (UnixListener, UnixStream, Arc<GuestConn>, Events) {
         let path = std::env::temp_dir().join(format!("pocket-g-{name}-{}", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let l = UnixListener::bind(&path).unwrap();
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(256);
         let wait = Duration::from_secs(10);
         let (s, g) = tokio::join!(vm(&l, 5), GuestConn::connect(&path, wait, tx));
         (l, s, g.unwrap(), rx)

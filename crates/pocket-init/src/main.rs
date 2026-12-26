@@ -55,6 +55,20 @@ fn main() {
     }
     // Returning from PID 1 panics the kernel; turn every failure into a power-off.
     std::panic::set_hook(Box::new(|info| fatal(&info.to_string())));
+    // Proxy descriptors share PID 1 with the control connection.
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: limit is writable and the new soft limit never exceeds the hard one.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 {
+            limit.rlim_cur = limit.rlim_cur.max(limit.rlim_max.min(16384));
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                log!("cannot raise file limit");
+            }
+        }
+    }
     sys::block_handled_signals();
 
     let mut phases = boot::Phases::default();

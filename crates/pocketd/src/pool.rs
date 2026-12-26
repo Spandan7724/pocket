@@ -203,7 +203,7 @@ async fn spawn_one(d: &Arc<Daemon>, t: &Template, layers: &crate::presets::Layer
             serde_json::to_vec(&vm).unwrap(),
         );
         let ready = async {
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, rx) = tokio::sync::mpsc::channel(256);
             let guest = GuestConn::connect(&vm.vsock_uds, Duration::from_secs(10), tx)
                 .await
                 .map_err(|e| err(ErrorCode::Guest, format!("pool guest: {e}")))?;

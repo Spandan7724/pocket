@@ -107,9 +107,12 @@ fn share(spec: &str, quiet: bool) -> ShareDir {
     });
     if !read_only && !quiet {
         eprintln!(
-            "warning: {} is shared writable: code in the VM can change or delete these files",
+            "warning: {} is shared writable: code in the VM can change or delete these files and plant Git hooks. Avoid running Git in this folder",
             host.display()
         );
+    }
+    if !quiet && !std::path::Path::new("/proc/self/ns/user").exists() {
+        eprintln!("warning: shared folders may run without namespace isolation");
     }
     ShareDir {
         host,
@@ -213,7 +216,7 @@ pub fn with_project(req: &mut NewPocket, secrets: bool, quiet: bool) -> Result<(
         {
             return Err(CliError::new(
                 "needs_yes",
-                2,
+                5,
                 "the folder's pocket.toml asks for unfiltered network access",
             )
             .hint("allow it with --net full, or remove `profile = \"full\"` from pocket.toml"));

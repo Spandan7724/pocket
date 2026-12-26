@@ -214,6 +214,7 @@ pub fn isolated(argv: &[OsString], extra: &[(&str, String)]) -> Result<(ExitStat
         .iter()
         .map(|(k, d)| (k.to_string(), tmp.join(d).into_os_string()))
         .collect();
+    envs.push(("POCKET_SECRET_STORE".into(), "file".into()));
     envs.push((
         "CARGO_HOME".into(),
         env::var_os("CARGO_HOME").unwrap_or_else(|| home.join(".cargo").into()),

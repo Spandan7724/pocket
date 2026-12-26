@@ -17,15 +17,23 @@ const RESERVED: &[&str] = &[
     "/usr", "/var", "/work", "/home", "/root", "/tmp",
 ];
 
-fn has_git(dir: &Path, depth: u32) -> bool {
-    if dir.join(".git").exists() {
-        return true;
+fn check_tree(dir: &Path, remaining: &mut usize) -> std::io::Result<bool> {
+    let mut todo = vec![dir.to_owned()];
+    while let Some(at) = todo.pop() {
+        for e in std::fs::read_dir(at)? {
+            let e = e?;
+            *remaining = remaining
+                .checked_sub(1)
+                .ok_or_else(|| std::io::Error::other("too many files to check safely"))?;
+            if e.file_name() == ".git" {
+                return Ok(true);
+            }
+            if e.file_type()?.is_dir() {
+                todo.push(e.path());
+            }
+        }
     }
-    depth > 0
-        && std::fs::read_dir(dir).is_ok_and(|rd| {
-            rd.flatten()
-                .any(|e| e.file_type().is_ok_and(|t| t.is_dir()) && has_git(&e.path(), depth - 1))
-        })
+    Ok(false)
 }
 
 pub fn validate(shares: &[ShareDir]) -> R<Vec<ShareDir>> {
@@ -43,20 +51,32 @@ pub fn validate(shares: &[ShareDir]) -> R<Vec<ShareDir>> {
                 format!("{} is not a directory", host.display()),
             ));
         }
-        if host.ancestors().any(|a| a.join(".git").exists()) || has_git(&host, 3) {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .and_then(|p| p.canonicalize().ok());
+        if home.as_ref().is_none_or(|p| p.starts_with(&host)) || host == Path::new("/") {
+            return Err(err(
+                ErrorCode::BadRequest,
+                format!("refusing to share {}", host.display()),
+            )
+            .hint("share a specific directory below your home"));
+        }
+        if host
+            .ancestors()
+            .any(|a| a.join(".git").symlink_metadata().is_ok())
+            || check_tree(&host, &mut 1_000_000).map_err(|e| {
+                err(
+                    ErrorCode::BadRequest,
+                    format!("cannot check {} for repositories: {e}", host.display()),
+                )
+                .hint("share a smaller readable directory")
+            })?
+        {
             return Err(err(
                 ErrorCode::BadRequest,
                 format!("{} is or contains a git repository", host.display()),
             )
             .hint("repositories are cloned into VMs, never shared (a VM could plant git hooks that run on your machine); share a data directory instead"));
-        }
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        if Some(&host) == home.as_ref() || host == Path::new("/") {
-            return Err(err(
-                ErrorCode::BadRequest,
-                format!("refusing to share {}", host.display()),
-            )
-            .hint("share a specific directory, not your home or the root"));
         }
         let guest = s.guest.trim_end_matches('/').to_string();
         let ok = guest.starts_with('/')

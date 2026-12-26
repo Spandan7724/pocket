@@ -336,6 +336,10 @@ fn approvals_overlay(s: &mut Session, client: &mut Client, pocket: &str) {
                 format!("  ssh signature with {key} {comment}"),
                 "  o sign this once · d deny · Esc back",
             ),
+            ApprovalWhat::OpenUrl { url } => (
+                format!("  open {url} in your browser"),
+                "  o open once · d deny · Esc back",
+            ),
             ApprovalWhat::File { path } => (
                 format!("  copy host file {path} into the VM (/tmp/pocket-files/)"),
                 "  o copy it · d deny · Esc back",

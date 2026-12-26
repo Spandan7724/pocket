@@ -387,7 +387,7 @@ async fn build(
             .await
             .map_err(|e| err(ErrorCode::Vmm, e.to_string()))?;
         let snap = async {
-            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, _rx) = tokio::sync::mpsc::channel(256);
             let guest = GuestConn::connect(&vm.vsock_uds, Duration::from_secs(15), tx)
                 .await
                 .map_err(|e| err(ErrorCode::Guest, format!("template guest: {e}")))?;

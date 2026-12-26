@@ -90,6 +90,9 @@ fn describe(ev: &Event, pocket: &str) -> Option<String> {
                 "ssh signature requested ({}) — Ctrl-] a to review",
                 if comment.is_empty() { key } else { comment }
             ),
+            ApprovalWhat::OpenUrl { url } => {
+                format!("the VM asks to open {url} — Ctrl-] a to review")
+            }
             ApprovalWhat::File { path } => {
                 format!("the VM asks for {path} — Ctrl-] a to review")
             }

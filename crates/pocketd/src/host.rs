@@ -36,6 +36,7 @@ pub struct HostState {
     /// For connections through the forwards.
     places: Places,
     last_open: Mutex<Option<Instant>>,
+    notices: Places,
 }
 
 impl HostState {
@@ -46,6 +47,7 @@ impl HostState {
             waiting: Default::default(),
             places: Places::new(limits::connections()),
             last_open: Default::default(),
+            notices: Places::new(4),
         }
     }
 
@@ -312,17 +314,10 @@ impl Daemon {
             GuestEvent::ApprovalRequest {
                 kind: ApprovalKind::File { path },
             } => {
-                let info = ApprovalInfo {
-                    id: self.next_approval(),
-                    pocket: live.name.clone(),
-                    what: ApprovalWhat::File { path },
-                    created_ms: now_ms(),
-                };
-                self.approvals.lock().unwrap().push(Pending {
-                    info: info.clone(),
-                    waiter: None,
-                });
-                self.emit(Event::Approval(info));
+                if std::path::Path::new(&path).is_absolute() && !path.chars().any(char::is_control)
+                {
+                    self.queue_approval(&live.name, ApprovalWhat::File { path });
+                }
             }
             GuestEvent::SessionExited { .. } | GuestEvent::Metrics { .. } => {}
         }
@@ -343,15 +338,21 @@ impl Daemon {
             title: title.into(),
             body: body.into(),
         });
+        let Some(permit) = live.host.notices.take(&live.name, "desktop notifications") else {
+            return;
+        };
         let cmd = std::env::var("POCKET_NOTIFY_CMD").unwrap_or_else(|_| "notify-send".into());
         let _ = pocket_spawn::command(cmd)
-            .args(["-a", "pocket", title, body])
+            .args(["-a", "pocket", "--", title, body])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
             .map(|mut c| {
-                std::thread::spawn(move || c.wait());
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let _ = c.wait();
+                });
             });
     }
 
@@ -366,16 +367,29 @@ impl Daemon {
             }
             *last = Some(Instant::now());
         }
-        let url = rewrite_local(url, &live.host.ports.lock().unwrap());
+
         if !(url.starts_with("http://") || url.starts_with("https://"))
             || url.bytes().any(|b| !b.is_ascii_graphic())
         {
             return;
         }
-        tracing::info!("{}: opening {url} on the host", live.name);
+        if let Some(url) = rewrite_local(url, &live.host.ports.lock().unwrap()) {
+            self.launch_url(&live.name, &url);
+        } else {
+            self.queue_approval(
+                &live.name,
+                ApprovalWhat::OpenUrl {
+                    url: url.to_string(),
+                },
+            );
+        }
+    }
+
+    fn launch_url(&self, pocket: &str, url: &str) {
+        tracing::info!("{pocket}: opening approved URL");
         let cmd = std::env::var("POCKET_OPEN_CMD").unwrap_or_else(|_| "xdg-open".into());
         let _ = pocket_spawn::command(cmd)
-            .arg(&url)
+            .arg(url)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -384,12 +398,34 @@ impl Daemon {
                 std::thread::spawn(move || c.wait());
             });
         self.emit(Event::Notice {
-            pocket: live.name.clone(),
+            pocket: pocket.into(),
             session: None,
             kind: "url".into(),
             title: "opened in your browser".into(),
-            body: url,
+            body: url.into(),
         });
+    }
+
+    fn queue_approval(&self, pocket: &str, what: ApprovalWhat) {
+        let mut q = self.approvals.lock().unwrap();
+        if q.iter().filter(|p| p.info.pocket == pocket).count() >= 64
+            || q.iter()
+                .any(|p| p.info.pocket == pocket && p.info.what == what)
+        {
+            return;
+        }
+        let info = ApprovalInfo {
+            id: self.next_approval(),
+            pocket: pocket.into(),
+            what,
+            created_ms: now_ms(),
+        };
+        q.push(Pending {
+            info: info.clone(),
+            waiter: None,
+        });
+        drop(q);
+        self.emit(Event::Approval(info));
     }
 
     pub fn request_network_approval(&self, pocket: &str, host: &str, port: Option<u16>, why: &str) {
@@ -500,6 +536,11 @@ impl Daemon {
             && decision != Decision::Deny
         {
             self.copy_file_in(&vm, path).await?;
+        }
+        if let ApprovalWhat::OpenUrl { url } = &p.info.what
+            && decision != Decision::Deny
+        {
+            self.launch_url(&p.info.pocket, url);
         }
         if let Some(w) = p.waiter {
             let _ = w.send(decision);
@@ -637,7 +678,7 @@ impl Daemon {
     }
 
     /// Copies an approved host file to `/tmp/pocket-files/` in the pocket (regular files
-    /// up to 64 MiB; the path the user approved is the one opened, symlinks resolved).
+    /// up to 64 MiB; the path the user approved is the one opened, no symbolic links).
     async fn copy_file_in(&self, pocket: &str, path: &str) -> R<()> {
         let rec = self.find(pocket)?;
         let live = self.live(&rec.info.id).ok_or_else(|| {
@@ -646,18 +687,12 @@ impl Daemon {
                 format!("VM {} is not running", rec.info.name),
             )
         })?;
-        let real = std::fs::canonicalize(path)
-            .map_err(|e| err(ErrorCode::NotFound, format!("{path}: {e}")))?;
-        let meta = std::fs::metadata(&real)
-            .map_err(|e| err(ErrorCode::NotFound, format!("{path}: {e}")))?;
-        if !meta.is_file() || meta.len() > 64 << 20 {
-            return Err(err(
-                ErrorCode::BadRequest,
-                format!("{path} is not a regular file up to 64 MiB"),
-            ));
-        }
-        let data = std::fs::read(&real)
-            .map_err(|e| err(ErrorCode::Internal, format!("read {path}: {e}")))?;
+        let real = std::path::Path::new(path);
+        let data = approved_file(real).map_err(|e| {
+            err(ErrorCode::BadRequest, format!("cannot copy {path}: {e}")).hint(
+                "choose an absolute path to a regular file up to 64 MiB without symbolic links",
+            )
+        })?;
         let name: String = real
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -722,33 +757,87 @@ impl Daemon {
 }
 
 /// `http://localhost:3000/cb` → `http://127.0.0.1:<host port>/cb` when 3000 is forwarded.
-pub fn rewrite_local(url: &str, ports: &BTreeMap<u16, Forward>) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return url.to_string();
-    };
-    let (auth, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, ""),
-    };
-    let Some((host, port)) = auth.rsplit_once(':') else {
-        return url.to_string();
-    };
-    let Ok(port) = port.parse::<u16>() else {
-        return url.to_string();
-    };
+fn rewrite_local(url: &str, ports: &BTreeMap<u16, Forward>) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let (auth, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let (host, port) = auth.rsplit_once(':')?;
     if !["localhost", "127.0.0.1", "[::1]", "0.0.0.0"].contains(&host) {
-        return url.to_string();
+        return None;
     }
-    match ports.get(&port) {
-        Some(f) => format!("{scheme}://127.0.0.1:{}{path}", f.info.host),
-        None => url.to_string(),
+    let f = ports.get(&port.parse::<u16>().ok()?)?;
+    Some(format!("{scheme}://127.0.0.1:{}{path}", f.info.host))
+}
+
+fn approved_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+    use std::path::Component;
+    if !path.is_absolute() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
     }
+    let mut file = std::fs::File::open("/")?;
+    let mut parts = path.components().skip(1).peekable();
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        };
+        let name = std::ffi::CString::new(name.as_encoded_bytes())?;
+        let flags = if parts.peek().is_some() {
+            libc::O_DIRECTORY | libc::O_PATH
+        } else {
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY
+        };
+        // SAFETY: the parent stays open, and name is a single NUL-terminated component.
+        let fd = unsafe {
+            libc::openat(
+                std::os::fd::AsRawFd::as_raw_fd(&file),
+                name.as_ptr(),
+                flags | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: this successful open returned a new owned descriptor.
+        file = unsafe { std::fs::File::from_raw_fd(fd) };
+    }
+    const MAX: u64 = 64 << 20;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > MAX {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let mut bytes = vec![];
+    file.take(MAX + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn host_paths_and_urls_require_the_intended_target() {
+        let root = std::env::temp_dir().join(format!("approval-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("x"), "ok").unwrap();
+        std::os::unix::fs::symlink("x", root.join("link")).unwrap();
+        std::os::unix::fs::symlink(".", root.join("dir")).unwrap();
+        assert_eq!(approved_file(&root.join("x")).unwrap(), b"ok");
+        for p in ["link", "dir/x", "../x"] {
+            assert!(approved_file(&root.join(p)).is_err());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+        for url in [
+            "http://127.0.0.1:631/",
+            "http://192.168.1.1/",
+            "https://example.org",
+        ] {
+            assert!(rewrite_local(url, &BTreeMap::new()).is_none());
+        }
+    }
     #[test]
     fn ports_beyond_the_limit_wait_for_a_place() {
         let mut w = Waiting::default();

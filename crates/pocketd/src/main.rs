@@ -46,7 +46,7 @@ mod tools;
 mod workspace;
 
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -55,6 +55,9 @@ struct Log(Arc<std::fs::File>);
 
 impl std::io::Write for Log {
     fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        if self.0.metadata().is_ok_and(|m| m.len() >= 32 << 20) {
+            let _ = self.0.set_len(0);
+        }
         let _ = (&*self.0).write_all(line);
         Ok(line.len())
     }
@@ -62,6 +65,26 @@ impl std::io::Write for Log {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+fn lock_data(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let f = std::fs::File::open(dir)?;
+    // SAFETY: flock holds the directory inode across runtime path changes.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(f)
+}
+
+#[test]
+fn data_directory_has_a_single_owner() {
+    let root = std::env::temp_dir().join(format!("pocket-lock-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let owner = lock_data(&root).unwrap();
+    assert!(lock_data(&root.join(".")).is_err());
+    drop(owner);
+    assert!(lock_data(&root).is_ok());
+    std::fs::remove_dir(root).unwrap();
 }
 
 fn lock(paths: &paths::Paths) -> std::io::Result<std::fs::File> {
@@ -176,10 +199,26 @@ fn main() -> ExitCode {
         eprintln!("pocketd: cannot create its directories: {e}");
         return ExitCode::FAILURE;
     }
+    let _data_lock = match lock_data(&paths.data) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!(
+                "pocketd: cannot exclusively lock {}: {e}. Stop any other pocketd using this data directory.",
+                paths.data.display()
+            );
+            return ExitCode::from(3);
+        }
+    };
     let log = std::fs::OpenOptions::new()
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .create(true)
         .append(true)
-        .open(paths.state.join("pocketd.log"));
+        .open(paths.state.join("pocketd.log"))
+        .and_then(|f| {
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            Ok(f)
+        });
     let filter = tracing_subscriber::EnvFilter::try_from_env("POCKET_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     let log = log.ok().filter(|_| !foreground).map(Arc::new);

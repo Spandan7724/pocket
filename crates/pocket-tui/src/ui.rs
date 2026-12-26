@@ -554,6 +554,9 @@ fn net_tab(f: &mut Frame, app: &mut App, area: Rect) {
             pocket_proto::rpc::ApprovalWhat::SshSign { key, comment } => {
                 format!("ssh signature with {comment} ({key})")
             }
+            pocket_proto::rpc::ApprovalWhat::OpenUrl { url } => {
+                format!("open {url} in your browser")
+            }
             pocket_proto::rpc::ApprovalWhat::File { path } => format!("copy host file {path}"),
         };
         lines.push(Line::from(vec![

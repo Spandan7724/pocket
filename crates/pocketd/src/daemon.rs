@@ -284,7 +284,7 @@ pub struct Meta {
     pub command: Option<Vec<String>>,
 }
 
-pub type EventRx = tokio::sync::mpsc::UnboundedReceiver<GuestEvent>;
+pub type EventRx = tokio::sync::mpsc::Receiver<GuestEvent>;
 
 /// How `attach_guest` brings a started VM into service.
 pub struct GuestSetup {
@@ -1438,7 +1438,7 @@ impl Daemon {
         let (guest, mut rx) = match pre {
             Some(p) => p,
             None => {
-                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                let (tx, rx) = tokio::sync::mpsc::channel(256);
                 let g = GuestConn::connect(&vm.vsock_uds, Duration::from_secs(15), tx)
                     .await
                     .map_err(|e| err(ErrorCode::Guest, format!("guest did not come up: {e}")))?;

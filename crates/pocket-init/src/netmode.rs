@@ -220,7 +220,8 @@ fn question(q: &[u8]) -> Option<(String, usize, u16)> {
         );
         i += len;
     }
-    let qtype = u16::from_be_bytes([*q.get(i)?, *q.get(i + 1)?]);
+    let fields = q.get(i..i + 4)?;
+    let qtype = u16::from_be_bytes([fields[0], fields[1]]);
     Some((labels.join("."), i + 4, qtype))
 }
 
@@ -287,6 +288,8 @@ mod tests {
         assert_eq!(address_for("example.com"), Ipv4Addr::new(198, 18, 0, 1));
         let nx = answer(&q, end, 3, None);
         assert_eq!(nx[3] & 0x0f, 3);
-        assert!(question(&q[..14]).is_none());
+        for n in 0..q.len() {
+            assert!(question(&q[..n]).is_none());
+        }
     }
 }

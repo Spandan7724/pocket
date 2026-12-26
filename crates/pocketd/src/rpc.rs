@@ -98,7 +98,7 @@ async fn connection(
 ) -> std::io::Result<()> {
     let lease = Lease::of(&s);
     let (mut r, mut w) = s.into_split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<DaemonMsg>();
+    let (tx, mut rx) = mpsc::channel::<DaemonMsg>(64);
     let writer = tokio::spawn(async move {
         while let Some(m) = rx.recv().await {
             let m = for_terminal(m);
@@ -122,7 +122,7 @@ async fn connection(
             client,
         }) if proto_version == RPC_VERSION => {
             tracing::debug!("client {client}");
-            let _ = tx.send(DaemonMsg::Hello {
+            let _ = tx.try_send(DaemonMsg::Hello {
                 proto_version: RPC_VERSION,
                 daemon_version: std::env::var("POCKETD_TEST_VERSION")
                     .ok()
@@ -131,7 +131,7 @@ async fn connection(
             });
         }
         Some(ClientMsg::Hello { proto_version, .. }) => {
-            let _ = tx.send(DaemonMsg::Response {
+            let _ = tx.try_send(DaemonMsg::Response {
                 id: 0,
                 result: Err(err(
                     ErrorCode::VersionMismatch,
@@ -151,7 +151,7 @@ async fn connection(
             ClientMsg::Subscribe { id, topics } => {
                 let mut ev = d.events.subscribe();
                 let tx = tx.clone();
-                let _ = tx.send(DaemonMsg::Response {
+                let _ = tx.try_send(DaemonMsg::Response {
                     id,
                     result: Ok(Response::Done),
                 });
@@ -160,7 +160,8 @@ async fn connection(
                         match ev.recv().await {
                             Ok((seq, event)) => {
                                 let wanted = topics.contains(&event.topic());
-                                if wanted && tx.send(DaemonMsg::Event { seq, event }).is_err() {
+                                if wanted && tx.send(DaemonMsg::Event { seq, event }).await.is_err()
+                                {
                                     break;
                                 }
                             }
@@ -177,7 +178,7 @@ async fn connection(
                     let ptx = tx.clone();
                     let is_stop = matches!(req, Request::DaemonStop);
                     let progress = move |stage: &str| {
-                        let _ = ptx.send(DaemonMsg::Progress {
+                        let _ = ptx.try_send(DaemonMsg::Progress {
                             id,
                             stage: stage.into(),
                             pct: None,
@@ -185,7 +186,7 @@ async fn connection(
                     };
                     let work = async move { handle(&d, req, &lease, &progress).await };
                     let result = answered(work).await;
-                    let _ = tx.send(DaemonMsg::Response { id, result });
+                    let _ = tx.send(DaemonMsg::Response { id, result }).await;
                     if is_stop {
                         stop.notify_one();
                     }

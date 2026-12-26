@@ -2022,6 +2022,7 @@ fn describe_approval(a: &pocket_proto::rpc::ApprovalInfo) -> String {
         pocket_proto::rpc::ApprovalWhat::SshSign { key, comment } => {
             format!("ssh sign  key {key} {comment}")
         }
+        pocket_proto::rpc::ApprovalWhat::OpenUrl { url } => format!("open {url} in your browser"),
         pocket_proto::rpc::ApprovalWhat::File { path } => {
             format!("copy host file {path} into the VM")
         }

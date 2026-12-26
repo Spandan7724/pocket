@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::guest::{ExitStatus, SessionInfo};
 
 /// Bump on every incompatible change to the types in this module.
-pub const RPC_VERSION: u32 = 12;
+pub const RPC_VERSION: u32 = 13;
 /// In `pocketd.lock` while a pocketd that was told to stop finishes writing files.
 pub const ENDING: &[u8] = b"ending\n";
 pub const MAX_RPC_FRAME: usize = 16 << 20;
@@ -212,9 +212,17 @@ pub enum ApprovalWhat {
         reason: String,
     },
     /// An ssh-agent signature request.
-    SshSign { key: String, comment: String },
+    SshSign {
+        key: String,
+        comment: String,
+    },
     /// The pocket asks for a copy of a host file.
-    File { path: String },
+    File {
+        path: String,
+    },
+    OpenUrl {
+        url: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

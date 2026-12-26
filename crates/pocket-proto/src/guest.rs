@@ -573,7 +573,22 @@ fn status(s: &ExitStatus) -> Result<(), ProtoError> {
 }
 
 fn size(s: &PtySize) -> Result<(), ProtoError> {
-    check(s.rows > 0 && s.cols > 0, "terminal size must be non-zero")
+    check(
+        (1..=1000).contains(&s.rows) && (1..=1000).contains(&s.cols),
+        "terminal dimensions must be between 1 and 1000",
+    )
+}
+
+#[test]
+fn bounds_screen_dimensions() {
+    assert!(size(&PtySize { rows: 24, cols: 80 }).is_ok());
+    assert!(
+        size(&PtySize {
+            rows: 500,
+            cols: u16::MAX
+        })
+        .is_err()
+    );
 }
 
 fn argv(a: &[String]) -> Result<(), ProtoError> {

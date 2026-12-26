@@ -68,7 +68,7 @@ fn spec(d: &Daemon, layers: &Layers, shape: Shape, dir: &Path, rt: &Path, id: &s
 }
 
 async fn connect(vm: &VmHandle) -> R<Arc<GuestConn>> {
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _rx) = tokio::sync::mpsc::channel(256);
     GuestConn::connect(&vm.vsock_uds, Duration::from_secs(15), tx)
         .await
         .map_err(|e| err(ErrorCode::Guest, format!("bench guest: {e}")))
