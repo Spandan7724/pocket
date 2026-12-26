@@ -166,6 +166,10 @@ pub async fn start_virtiofsd(
         .hint("upgrade virtiofsd (1.11 or newer), or share the directory writable"));
     }
     let sock = rt.join(format!("fs{i}.sock"));
+    let marker = rt.join("unconfined-share");
+    if i == 0 {
+        let _ = std::fs::remove_file(&marker);
+    }
     // An unprivileged user namespace confines virtiofsd to the shared directory; fall back to
     // no sandbox only where namespaces are unavailable.
     for sandbox in ["namespace", "none"] {
@@ -214,6 +218,13 @@ pub async fn start_virtiofsd(
         }
         if sock.exists() {
             if sandbox == "none" {
+                if let Err(e) = std::fs::write(&marker, []) {
+                    let _ = child.kill().await;
+                    return Err(err(
+                        ErrorCode::HostSetup,
+                        format!("cannot record the shared folder sandbox status: {e}"),
+                    ));
+                }
                 tracing::warn!(
                     "virtiofsd for {} runs without a namespace sandbox (unprivileged user namespaces unavailable)",
                     s.host.display()

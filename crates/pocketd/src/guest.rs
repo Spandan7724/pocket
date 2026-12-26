@@ -619,14 +619,20 @@ mod tests {
 
     type Events = mpsc::Receiver<GuestEvent>;
 
-    async fn connected(name: &str) -> (UnixListener, UnixStream, Arc<GuestConn>, Events) {
+    struct Listener(UnixListener, PathBuf);
+    impl Drop for Listener {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.1);
+        }
+    }
+    async fn connected(name: &str) -> (Listener, UnixStream, Arc<GuestConn>, Events) {
         let path = std::env::temp_dir().join(format!("pocket-g-{name}-{}", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let l = UnixListener::bind(&path).unwrap();
         let (tx, rx) = mpsc::channel(256);
         let wait = Duration::from_secs(10);
         let (s, g) = tokio::join!(vm(&l, 5), GuestConn::connect(&path, wait, tx));
-        (l, s, g.unwrap(), rx)
+        (Listener(l, path), s, g.unwrap(), rx)
     }
 
     #[tokio::test]
@@ -673,7 +679,6 @@ mod tests {
         assert!(g.pending.lock().unwrap().is_empty());
         assert!(held.is_some());
         drop(held);
-        let _ = std::fs::remove_file(&g.vsock_uds);
     }
 
     #[tokio::test]
@@ -712,7 +717,7 @@ mod tests {
         let (lost, mut s) = tokio::join!(g.request(HostReq::Running), async {
             asked(&mut s).await;
             s.write_all(&u32::MAX.to_be_bytes()).await.unwrap();
-            vm(&l, 5).await
+            vm(&l.0, 5).await
         });
         assert!(matches!(lost, Err(GuestConnError::Closed)), "{lost:?}");
         say(&mut s, notify("later")).await;
@@ -725,7 +730,7 @@ mod tests {
         assert_eq!(r.unwrap(), Reply::Done);
 
         drop(s);
-        let _other = vm(&l, 6).await;
+        let _other = vm(&l.0, 6).await;
         let r = g.request(HostReq::Running).await;
         assert!(matches!(r, Err(GuestConnError::Closed)), "{r:?}");
     }

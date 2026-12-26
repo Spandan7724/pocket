@@ -380,7 +380,11 @@ async fn handle(
     {
         progress(crate::enter::STARTED_AGAIN);
     }
-    Ok(match req {
+    let report_share = matches!(
+        &req,
+        Request::NewPocket(_) | Request::Start { .. } | Request::Enter { .. }
+    );
+    let response = match req {
         Request::NewPocket(n) if n.kind.is_leased() => {
             let owner = lease.owner();
             let p = d.new_pocket(n, owner, progress).await?;
@@ -723,5 +727,23 @@ async fn handle(
         } => Response::Json(
             crate::bench::run(d, runs, &preset, density, memory_mib, progress).await?,
         ),
-    })
+    };
+    if report_share {
+        let info = match &response {
+            Response::Pocket(p) => Some(p),
+            Response::Entered(e) => Some(&e.pocket),
+            _ => None,
+        };
+        if let Some(p) = info
+            && d.paths
+                .pocket_runtime(&p.id)
+                .join("unconfined-share")
+                .is_file()
+        {
+            progress(
+                "note: virtiofsd is running without a namespace sandbox. Enable unprivileged user namespaces or remove the shared folder.",
+            );
+        }
+    }
+    Ok(response)
 }

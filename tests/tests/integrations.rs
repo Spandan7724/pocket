@@ -231,7 +231,7 @@ fn ports_urls_notifications_approvals_and_project_config() {
     env.ok(&["deny", &n, "foo.example.org"]);
     assert_eq!(env.json(&["approvals", &n]), serde_json::json!([]));
     // Allow for the project: written into pocket.toml, which stays valid.
-    env.ok(&["allow", &n, "httpbin.org", "--project"]);
+    env.ok(&["allow", "int-", "httpbin.org", "--project"]);
     let toml = std::fs::read_to_string(repo.join("pocket.toml")).unwrap();
     assert!(
         toml.contains("\"example.net\", \"httpbin.org\"") && toml.contains("FROM_TOML"),

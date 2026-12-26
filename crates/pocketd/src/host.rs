@@ -677,14 +677,19 @@ impl Daemon {
             p.allow.retain(|r| !rules.contains(r));
             p.deny.extend(rules.iter().cloned());
         }
-        let mut meta = Daemon::meta(&rec);
-        meta.allow.retain(|a| !hosts.contains(a));
-        for h in hosts {
-            if !meta.deny.contains(h) {
-                meta.deny.push(h.clone());
+        self.db(|s| {
+            let Some(current) = s.pockets()?.into_iter().find(|r| r.info.id == rec.info.id) else {
+                return Ok(());
+            };
+            let mut meta = Daemon::meta(&current);
+            meta.allow.retain(|a| !hosts.contains(a));
+            for h in hosts {
+                if !meta.deny.contains(h) {
+                    meta.deny.push(h.clone());
+                }
             }
-        }
-        self.save_meta(&rec.info.id, &meta)?;
+            s.set_meta(&rec.info.id, &serde_json::to_string(&meta).unwrap())
+        })?;
         let mut q = self.approvals.lock().unwrap();
         let done: Vec<u64> = q
             .iter()

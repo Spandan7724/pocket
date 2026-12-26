@@ -727,3 +727,16 @@ async fn signals(d: &Daemon, rec: &PocketRecord, live: &Live) -> (Signals, Durat
 }
 
 const USED_EVERY_MS: u64 = 3_600_000;
+
+#[tokio::test]
+async fn sleep_requires_both_the_snapshot_and_the_disk_to_sync() {
+    let dir = std::env::temp_dir().join(format!("sleep-sync-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let disk = dir.join("disk");
+    std::fs::write(&disk, b"ok").unwrap();
+    on_disk(&dir, disk.clone(), 1).await.unwrap();
+    assert!(on_disk(&dir, "/dev/null".into(), 1).await.is_err());
+    std::os::unix::fs::symlink("/dev/null", dir.join("memory")).unwrap();
+    assert!(on_disk(&dir, disk, 1).await.is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -1018,3 +1018,17 @@ mod disk_tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 }
+
+#[test]
+fn template_directories_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::temp_dir().join(format!("template-private-{}", std::process::id()));
+    std::fs::create_dir(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    set_private(&path);
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    std::fs::remove_dir(path).unwrap();
+}

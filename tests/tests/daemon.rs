@@ -41,7 +41,20 @@ fn pockets_of_the_same_name_in_two_data_folders_do_not_meet() {
     for env in [&a, &b] {
         env.ok(&["new", &name, "--preset", "test", "--no-repo", "--detach"]);
     }
+    // Recreate the durable state between spawn and recording the process.
+    a.ok(&["daemon", "stop"]);
+    let script = "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); assert c.execute(\"UPDATE pockets SET state='creating',vm_json=NULL WHERE name=? AND vm_json IS NOT NULL\",(sys.argv[2],)).rowcount==1; c.commit()";
+    assert!(
+        std::process::Command::new("python3")
+            .args(["-I", "-c", script])
+            .arg(a.root.join("data/pocket/state.db"))
+            .arg(&name)
+            .status()
+            .unwrap()
+            .success()
+    );
     a.ok(&["rm", "-f", &name]);
+    let _ = scope_dir(&name);
     assert_eq!(b.ok(&["exec", &name, "--", "echo", "alive"]), "alive\n");
     b.ok(&["rm", "-f", &name]);
 }
@@ -538,7 +551,7 @@ fn events_reach_subscribers_and_kill_ends_sessions() {
     env.ok(&["new", &n, "--preset", "test", "--no-repo", "--detach"]);
     let mut follow = env
         .cmd("pocket")
-        .args(["--json", "logs", &n, "--net", "--follow"])
+        .args(["--json", "logs", "ev-", "--net", "--follow"])
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();

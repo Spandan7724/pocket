@@ -33,7 +33,7 @@ fn ssh_over_vsock_and_editor_config() {
     base(&env, &p, &[]);
     let user = host_user();
     // `pocket ssh` creates pocket's key, starts the guest's sshd, pins its host key.
-    assert_eq!(env.ok(&["ssh", &p, "--", "id", "-un"]).trim(), user);
+    assert_eq!(env.ok(&["ssh", "ssh-", "--", "id", "-un"]).trim(), user);
     // Plain OpenSSH with pocket only as the ProxyCommand (what editors do).
     let key = env.root.join("data/pocket/ssh/id_ed25519");
     let mut c = std::process::Command::new("ssh");

@@ -351,6 +351,26 @@ fn credentials_are_injected_and_never_enter_the_guest() {
     assert!(injected >= 5, "{log}");
     eprintln!("{}", env.ok(&["logs", &n, "--net"]));
 
+    // A VM keeps its placeholder while a separately configured Codex login remains active.
+    let rotated = format!("sk-proj-{}", rand_alnum(48));
+    assert!(
+        env.pocket_stdin(&["login", "openai", "--name", "openai-key"], &rotated)
+            .status
+            .success()
+    );
+    sh(
+        r#"curl -sSf -o /dev/null https://api.openai.com/v1/models -H "Authorization: Bearer $OPENAI_API_KEY""#,
+    );
+    let latest = fk.requests();
+    assert_eq!(
+        latest
+            .iter()
+            .rev()
+            .find(|r| r.sni == "api.openai.com")
+            .unwrap()
+            .header("authorization"),
+        Some(format!("Bearer {rotated}"))
+    );
     // No real value anywhere in the guest: disk image and a full memory dump. Positive
     // control: the placeholders are found where the guest put them.
     sh(r#"echo "$ANTHROPIC_API_KEY $GH_TOKEN" > ~/placeholders.txt; sync"#);
@@ -389,6 +409,7 @@ fn credentials_are_injected_and_never_enter_the_guest() {
     for (what, s) in [
         ("claude", &claude),
         ("openai", &openai),
+        ("rotated", &rotated),
         ("github", &github),
         ("access1", &access1),
         ("access2", &access2),

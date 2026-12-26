@@ -77,7 +77,8 @@ pub struct VmArgs {
     #[arg(long)]
     no_auto_forward: bool,
     /// Share a host directory with the VM: HOST[:GUEST][:ro] (default /mnt/NAME). Programs in
-    /// the VM can change these files.
+    /// the VM can change these files and add Git hooks. Avoid running Git there.
+    /// Use :ro for read-only access.
     #[arg(long = "share-dir")]
     share_dirs: Vec<String>,
 }
@@ -109,11 +110,6 @@ fn share(spec: &str, quiet: bool) -> ShareDir {
         eprintln!(
             "warning: {} is shared writable: code in the VM can change or delete these files and plant Git hooks. Avoid running Git in this folder",
             host.display()
-        );
-    }
-    if !quiet {
-        eprintln!(
-            "warning: if user namespaces are unavailable, virtiofsd will run without a sandbox"
         );
     }
     ShareDir {

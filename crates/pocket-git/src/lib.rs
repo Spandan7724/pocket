@@ -709,3 +709,28 @@ fn stalled_fetch_ends_its_helpers() {
     assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     assert!(start.elapsed().as_secs() < 3);
 }
+
+#[test]
+fn fetch_checks_objects_and_uses_only_explicit_transports() {
+    let d = std::env::temp_dir().join(format!("git-harden-{}", std::process::id()));
+    std::fs::create_dir(&d).unwrap();
+    for (key, want) in [
+        ("core.hooksPath", "/dev/null"),
+        ("core.fsmonitor", "false"),
+        ("protocol.allow", "never"),
+        ("fetch.fsckObjects", "true"),
+        ("transfer.fsckObjects", "true"),
+        ("fetch.recurseSubmodules", "false"),
+    ] {
+        let out = git(&d)
+            .args(FETCH_HARDEN)
+            .args(["config", "--get", key])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{key}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), want, "{key}");
+    }
+    std::fs::remove_dir(d).unwrap();
+}
