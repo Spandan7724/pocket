@@ -153,7 +153,12 @@ pub fn attach_io(id: u64, conn: File) {
     let status = e.status;
     let keep = Arc::new(AtomicBool::new(false));
     let kept = keep.clone();
-    let pump = std::thread::spawn(move || pump_output(outputs, status, out_conn, &kept));
+    let Ok(pump) =
+        std::thread::Builder::new().spawn(move || pump_output(outputs, status, out_conn, &kept))
+    else {
+        let _ = sys::kill(e.pid, libc::SIGKILL);
+        return;
+    };
 
     let mut stdin = e.stdin.take();
     let input = e.pty.as_ref().and_then(|p| p.try_clone().ok());
@@ -291,7 +296,7 @@ fn pump_output(
     }
     sys::shutdown_write(&conn);
     for (mut f, _) in outputs {
-        std::thread::spawn(move || {
+        crate::background(move || {
             let mut junk = [0u8; 4096];
             while f.read(&mut junk).is_ok_and(|n| n > 0) {}
         });

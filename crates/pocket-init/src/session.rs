@@ -147,7 +147,11 @@ pub fn create(
     });
     map.insert(name.into(), s.clone());
     let pid = s.pid;
-    std::thread::spawn(move || pump(s, status));
+    if let Err(e) = std::thread::Builder::new().spawn(move || pump(s, status)) {
+        map.remove(name);
+        let _ = sys::kill(pid as i32, libc::SIGKILL);
+        return Err(io(e));
+    }
     Ok(pid)
 }
 
@@ -447,7 +451,7 @@ pub fn attach(name: &str, size: PtySize, replay: bool, token: &[u8], conn: File)
         return;
     };
     let _ = sys::set_send_timeout(&out, STUCK);
-    let writer = std::thread::spawn(move || {
+    let Ok(writer) = std::thread::Builder::new().spawn(move || {
         for msg in rx {
             let exited = matches!(msg, AttachOut::Exited(_));
             if let Err(e) = send(&mut &out, &msg) {
@@ -461,7 +465,10 @@ pub fn attach(name: &str, size: PtySize, replay: bool, token: &[u8], conn: File)
                 break;
             }
         }
-    });
+    }) else {
+        detach(&s, id);
+        return;
+    };
     loop {
         match recv::<_, AttachIn>(&mut &conn) {
             Ok(Some(AttachIn::Data(d))) => {

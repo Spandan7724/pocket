@@ -22,11 +22,11 @@ pub fn start(port: u16) -> io::Result<()> {
     let l = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
     let _ = STARTED.set(port);
     log!("proxy shim listening on 127.0.0.1:{port}");
-    std::thread::spawn(move || {
+    crate::background(move || {
         for c in l.incoming() {
             match c {
                 Ok(c) => {
-                    std::thread::spawn(move || {
+                    crate::background(move || {
                         if let Err(e) = forward(c) {
                             log!("proxy shim: {e}");
                         }
@@ -54,7 +54,7 @@ pub fn forward_with(tcp: TcpStream, open: ProxyOpen) -> io::Result<()> {
     let (tcp2, host2) = (tcp.try_clone()?, host.try_clone()?);
     let answered = Arc::new(AtomicBool::new(false));
     let seen = answered.clone();
-    let up = std::thread::spawn(move || {
+    let up = std::thread::Builder::new().spawn(move || {
         let asked = AtomicBool::new(false);
         copy(&tcp2, &host2, &asked);
         sys::shutdown_write(&host2);
@@ -66,7 +66,7 @@ pub fn forward_with(tcp: TcpStream, open: ProxyOpen) -> io::Result<()> {
                 sys::shutdown_both(&host2);
             }
         }
-    });
+    })?;
     copy(&host, &tcp, &answered);
     let _ = tcp.shutdown(std::net::Shutdown::Write);
     let _ = up.join();

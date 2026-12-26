@@ -25,6 +25,12 @@ use std::sync::Arc;
 
 use pocket_proto::guest::{CONTROL_PORT, STREAM_PORT};
 
+fn background(f: impl FnOnce() + Send + 'static) {
+    if let Err(e) = std::thread::Builder::new().spawn(f) {
+        log!("cannot start worker: {e}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
 fn fatal(msg: &str) -> ! {
     sys::log_at(2, &format!("fatal: {msg}; powering off"));
     sys::poweroff()
@@ -75,7 +81,7 @@ fn main() {
     if let Err(e) = boot::boot(&mut phases) {
         fatal(&format!("boot: {e}"));
     }
-    std::thread::spawn(signal_loop);
+    crate::background(signal_loop);
     reaper::reap_all();
 
     let control = sys::vsock_listen(CONTROL_PORT)
@@ -94,13 +100,16 @@ fn main() {
         phases.summary(t_start)
     );
 
-    std::thread::spawn(move || {
+    crate::background(move || {
         loop {
             match sys::accept(&streams) {
                 Ok(c) => {
-                    std::thread::spawn(move || control::serve_stream(c));
+                    crate::background(move || control::serve_stream(c));
                 }
-                Err(e) => log!("accept {STREAM_PORT}: {e}"),
+                Err(e) => {
+                    log!("accept {STREAM_PORT}: {e}");
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
             }
         }
     });
@@ -108,9 +117,12 @@ fn main() {
         match sys::accept(&control) {
             Ok(c) => {
                 let ready = ready.clone();
-                std::thread::spawn(move || control::serve_control(c, &ready));
+                crate::background(move || control::serve_control(c, &ready));
             }
-            Err(e) => log!("accept {CONTROL_PORT}: {e}"),
+            Err(e) => {
+                log!("accept {CONTROL_PORT}: {e}");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
         }
     }
 }

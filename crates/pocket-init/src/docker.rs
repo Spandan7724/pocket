@@ -47,7 +47,7 @@ pub fn start(user: Option<&str>) -> io::Result<()> {
         sys::lchown(Path::new(SOCKET), u.uid, u.gid)?;
     }
     let _ = STARTED.set(());
-    std::thread::spawn(move || serve(&listener));
+    crate::background(move || serve(&listener));
     Ok(())
 }
 

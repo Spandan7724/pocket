@@ -84,7 +84,7 @@ pub fn start_watcher(skip: Vec<u16>) {
     if STARTED.set(()).is_err() {
         return;
     }
-    std::thread::spawn(move || {
+    crate::background(move || {
         let mut known: BTreeSet<u16> = BTreeSet::new();
         loop {
             if REANNOUNCE.swap(false, std::sync::atomic::Ordering::SeqCst) {
@@ -151,7 +151,7 @@ fn connect(port: u16, conn: File) {
     let (Ok(mut t2), Ok(mut c2)) = (tcp.try_clone(), conn.try_clone()) else {
         return;
     };
-    std::thread::spawn(move || {
+    crate::background(move || {
         let _ = sys::pump(&mut c2, &mut t2);
         let _ = t2.shutdown(std::net::Shutdown::Write);
     });

@@ -72,9 +72,9 @@ pub fn start() {
     }
     match listen(GUEST_SOCK) {
         Ok(l) => {
-            std::thread::spawn(move || {
+            crate::background(move || {
                 for c in l.incoming().flatten() {
-                    std::thread::spawn(move || serve(c));
+                    crate::background(move || serve(c));
                 }
             });
         }
@@ -93,19 +93,21 @@ pub fn start_agent() {
             return;
         }
     };
-    std::thread::spawn(move || {
+    crate::background(move || {
         for c in l.incoming().flatten() {
-            std::thread::spawn(move || {
+            crate::background(move || {
                 let Ok(host) = sys::vsock_connect(libc::VMADDR_CID_HOST, SSH_AGENT_PORT) else {
                     return;
                 };
                 let (Ok(mut c2), Ok(mut h2)) = (c.try_clone(), host.try_clone()) else {
                     return;
                 };
-                let up = std::thread::spawn(move || {
+                let Ok(up) = std::thread::Builder::new().spawn(move || {
                     let _ = sys::pump(&mut c2, &mut h2);
                     sys::shutdown_write(&h2);
-                });
+                }) else {
+                    return;
+                };
                 let _ = sys::pump(&host, &c);
                 let _ = c.shutdown(std::net::Shutdown::Write);
                 let _ = up.join();

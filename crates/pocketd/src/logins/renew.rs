@@ -123,6 +123,32 @@ async fn locked(
         let Secret::Account(a) = &login.secret else {
             return Err(over("the login on the host is a key now"));
         };
+        let key = (agent, i.clone());
+        let pending = l.pending.lock().unwrap().get(&key).cloned();
+        if let Some((old, new)) = pending {
+            if old == **a {
+                let ready = l.prepare(&login).map_err(now)?;
+                let saved = l.save(&login, &new, ready, true).map_err(now)?;
+                l.pending.lock().unwrap().remove(&key);
+                l.forget(agent);
+                if matches!(saved, Saved::Ours) {
+                    return Ok((
+                        Some(held),
+                        Login {
+                            secret: Secret::Account(Box::new(new)),
+                            ..login
+                        },
+                        None,
+                    ));
+                }
+                let current = find(&l, agent, &i)?;
+                if !matches!(current.secret, Secret::Account(_)) {
+                    return Err(over("the login on the host is a key now"));
+                }
+                return Ok((Some(held), current, None));
+            }
+            l.pending.lock().unwrap().remove(&key);
+        }
         let done = a.access != seen && a.valid_for(STILL_GOOD_MS);
         // Checked before the old token is used up.
         let ready = if done {
@@ -166,9 +192,21 @@ async fn locked(
     new.refresh = r.refresh.unwrap_or(new.refresh);
     new.id_token = r.id_token.or(new.id_token);
     new.scope = r.scope.or(new.scope);
+    let previous = (**old).clone();
     let (l, n) = (logins.clone(), new.clone());
     let saved = blocking(move || {
-        let r = l.save(&login, &n, ready, held.is_some());
+        let r = match l.save(&login, &n, ready, held.is_some()) {
+            Ok(r) => r,
+            Err(e) => {
+                l.pending
+                    .lock()
+                    .unwrap()
+                    .insert((agent, login.id.clone()), (previous, n));
+                return Err(now(format!(
+                    "renewed login is in memory, will retry saving: {e}"
+                )));
+            }
+        };
         l.forget(agent);
         let at = std::time::Instant::now();
         let mut done = l.renewed.lock().unwrap_or_else(|e| e.into_inner());
@@ -176,12 +214,11 @@ async fn locked(
         drop(done);
         drop(held);
         match r {
-            Ok(Saved::Ours) => Ok(n),
-            Ok(Saved::Theirs) => match find(&l, agent, &login.id)?.secret {
+            Saved::Ours => Ok(n),
+            Saved::Theirs => match find(&l, agent, &login.id)?.secret {
                 Secret::Account(a) => Ok(*a),
                 Secret::Key(_) => Err(over("the login on the host is a key now")),
             },
-            Err(e) => Err(over(format!("renewed, but not saved: {e}"))),
         }
     })
     .await?;

@@ -163,8 +163,24 @@ fn custom_hosts_survive_identity_changes() {
 
 fn set_identity(hostname: &str, machine_id: &str) -> Result<(), GuestError> {
     sys::sethostname(hostname).map_err(io_err("sethostname"))?;
-    let previous = fs::read_to_string("/etc/hostname").unwrap_or_default();
-    match fs::read_to_string("/etc/hosts") {
+    let read = |path: &str| -> std::io::Result<String> {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(path)?;
+        if !f.metadata()?.is_file() {
+            return Err(std::io::Error::other("not a regular file"));
+        }
+        let mut text = String::new();
+        if f.take(1_048_577).read_to_string(&mut text)? > 1_048_576 {
+            return Err(std::io::Error::other("over 1 MiB"));
+        }
+        Ok(text)
+    };
+    let previous = read("/etc/hostname").unwrap_or_default();
+    match read("/etc/hosts") {
         Ok(old) => {
             let _ = fs::write("/etc/hosts", hosts_text(&old, hostname, &previous));
         }
@@ -441,9 +457,12 @@ fn git_upload_pack(repo: &str, conn: File) {
     };
     drop(child.stderr.take());
     let Ok(mut up) = conn.try_clone() else { return };
-    let t = std::thread::spawn(move || {
+    let Ok(t) = std::thread::Builder::new().spawn(move || {
         let _ = sys::pump(&mut up, &mut stdin);
-    });
+    }) else {
+        let _ = child.kill();
+        return;
+    };
     let _ = sys::pump(&mut stdout, &conn);
     sys::shutdown_write(&conn);
     let _ = child.kill();

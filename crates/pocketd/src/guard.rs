@@ -27,7 +27,59 @@ pub struct PushGuard {
     pub created: Created,
 }
 
-pub type Created = Arc<Mutex<HashSet<(String, String)>>>;
+pub type Created = Arc<Mutex<Branches>>;
+
+#[derive(Default, Debug)]
+pub struct Branches {
+    file: Option<std::path::PathBuf>,
+    entries: HashSet<(String, String)>,
+}
+impl Branches {
+    fn load(file: std::path::PathBuf) -> Self {
+        let entries = std::fs::read(&file)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        Self {
+            file: Some(file),
+            entries,
+        }
+    }
+    fn contains(&self, k: &(String, String)) -> bool {
+        self.entries.contains(k)
+    }
+    fn remove(&mut self, k: &(String, String)) -> bool {
+        let removed = self.entries.remove(k);
+        if removed {
+            self.save();
+        }
+        removed
+    }
+    fn extend(&mut self, keys: impl Iterator<Item = (String, String)>) {
+        let before = self.entries.len();
+        for k in keys {
+            if self.entries.len() >= 1024 {
+                break;
+            }
+            if k.0.len() + k.1.len() <= 4096 {
+                self.entries.insert(k);
+            }
+        }
+        if before != self.entries.len() {
+            self.save();
+        }
+    }
+    fn save(&self) {
+        let Some(file) = &self.file else { return };
+        let tmp = file.with_extension("tmp");
+        let result = std::fs::write(&tmp, serde_json::to_vec(&self.entries).unwrap())
+            .and_then(|_| std::fs::rename(tmp, file));
+        if let Err(e) = result {
+            let _ = std::fs::remove_file(file);
+            tracing::warn!("could not save VM branch permissions: {e}");
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Command {
@@ -243,7 +295,15 @@ pub fn for_pocket(
             meta.git_allow_push.clone()
         },
         protected,
-        created: Default::default(),
+        created: hooks
+            .daemon
+            .upgrade()
+            .map(|d| {
+                Arc::new(Mutex::new(Branches::load(
+                    d.paths.pocket_dir(&hooks.pocket_id).join("branches.json"),
+                )))
+            })
+            .unwrap_or_default(),
     })
 }
 

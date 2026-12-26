@@ -45,7 +45,7 @@ fn tun() -> io::Result<()> {
     if unsafe { libc::ioctl(f.as_raw_fd(), TUNSETIFF as _, req.as_mut_ptr()) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    std::thread::spawn(move || {
+    crate::background(move || {
         let mut f = f;
         let mut buf = vec![0u8; 65536];
         while f.read(&mut buf).is_ok() {}
@@ -79,9 +79,9 @@ pub fn start_transparent() -> io::Result<()> {
     netlink::redirect(TUN, to)?;
     resolv_conf("nameserver 127.0.0.1\noptions ndots:0 attempts:2\n")?;
     let tcp = TcpListener::bind((Ipv4Addr::UNSPECIFIED, TRANSPARENT_PORT))?;
-    std::thread::spawn(move || {
+    crate::background(move || {
         for c in tcp.incoming().flatten() {
-            std::thread::spawn(move || {
+            crate::background(move || {
                 if let Err(e) = redirected(c) {
                     log!("transparent: {e}");
                 }
@@ -93,7 +93,7 @@ pub fn start_transparent() -> io::Result<()> {
         (Ipv4Addr::UNSPECIFIED, CONTAINER_DNS_PORT),
     ] {
         let udp = UdpSocket::bind(at)?;
-        std::thread::spawn(move || dns_loop(udp));
+        crate::background(move || dns_loop(udp));
     }
     let _ = STARTED.set(());
     log!("transparent networking: TUN {TUN}, TCP → :{TRANSPARENT_PORT}, DNS → 127.0.0.1:53");
@@ -247,7 +247,7 @@ fn dns_loop(udp: UdpSocket) {
         };
         let q = buf[..n].to_vec();
         let Ok(sock) = udp.try_clone() else { continue };
-        std::thread::spawn(move || {
+        crate::background(move || {
             let Some((name, end, qtype)) = question(&q) else {
                 return;
             };

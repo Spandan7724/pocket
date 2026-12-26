@@ -192,6 +192,8 @@ pub struct Logins {
     cache: Mutex<HashMap<Agent, Cached>>,
     /// When pocketd last renewed a login: a VM cannot make it renew all the time.
     renewed: Mutex<HashMap<(Agent, String), Instant>>,
+    // A successful rotation can exhaust the old refresh token before the write succeeds.
+    pending: Mutex<HashMap<(Agent, String), (Account, Account)>>,
     failed: Mutex<HashMap<(Agent, String), LastFailure>>,
     /// Codex's lock does not cover a renewal, so pocketd's own ones take turns here.
     codex: tokio::sync::Mutex<()>,
@@ -226,6 +228,7 @@ impl Logins {
             ask_config: true,
             cache: Default::default(),
             renewed: Default::default(),
+            pending: Default::default(),
             failed: Default::default(),
             codex: Default::default(),
         }
@@ -241,6 +244,7 @@ impl Logins {
             ask_config: false,
             cache: Default::default(),
             renewed: Default::default(),
+            pending: Default::default(),
             failed: Default::default(),
             codex: Default::default(),
         }
