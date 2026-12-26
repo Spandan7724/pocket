@@ -192,6 +192,7 @@ class Commands:
             with self.assertRaises(NotFound):
                 await p.send("late")
             await p.kill()  # Nothing left to do, and no error.
+            await p.close_stdin()
 
             p = await box.start("trap 'echo bye; exit 5' TERM; echo up; while :; do sleep 0.1; done")
             while "up" not in p.stdout:

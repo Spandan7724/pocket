@@ -175,7 +175,11 @@ class AsyncProcess:
             await self._ask("input", data=part)
 
     async def close_stdin(self) -> None:
-        await self._ask("input", end=True)
+        """Ends its input. A command that ends because of it may be gone before the answer."""
+        try:
+            await self._ask("input", end=True)
+        except wire.NotFound:
+            pass
 
     async def signal(self, number: int) -> None:
         """Sends a signal to the command and what it started."""

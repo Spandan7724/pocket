@@ -27,8 +27,9 @@ $ exit
 
 - Linux on x86_64 with KVM (`/dev/kvm`, usable by you), and systemd
 - `git` 2.38 or newer, `erofs-utils` 1.7 or newer, `e2fsprogs`
+- For `--share-dir` only: `virtiofsd`, for read-only shares 1.11 or newer (Ubuntu 24.04 has 1.10)
 
-`pocket doctor` checks all of it and says how to fix what is missing.
+`pocket doctor` checks all of it but `virtiofsd`, and says how to fix what is missing.
 
 ## Install
 

@@ -36,7 +36,8 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -q -y --no-install-recommends \
-            erofs-utils e2fsprogs bc bison flex libelf-dev libssl-dev cpio virtiofsd
+            erofs-utils e2fsprogs bc bison flex libelf-dev libssl-dev cpio \
+            libcap-ng-dev libseccomp-dev
 
       - name: Build directory on the large disk
         run: |
@@ -148,6 +149,12 @@ jobs:
 
       - name: cargo-fuzz
         run: command -v cargo-fuzz || cargo install cargo-fuzz --locked
+
+      # Ubuntu 24.04 has 1.10, which cannot share a folder read-only.
+      - name: virtiofsd
+        run: |
+          command -v virtiofsd || cargo install virtiofsd --version 1.13.3 --locked
+          virtiofsd --version
 
       - name: cargo xtask ci
         env:

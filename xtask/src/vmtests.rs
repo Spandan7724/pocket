@@ -17,6 +17,7 @@ use crate::util::{Result, out, output, root, sha256, step};
 const ALONE: &[&str] = &[
     "attach::keystroke_round_trip_time",
     "boot::boot_time_to_ready",
+    "speed::warm_pool_claims_refills_and_respects_its_memory_cap",
 ];
 
 /// Peaks in MiB: files in the temporary folder, and those together with the memory of the VMs

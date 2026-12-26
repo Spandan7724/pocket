@@ -264,7 +264,11 @@ class Process:
             self._ask("input", data=part)
 
     def close_stdin(self) -> None:
-        self._ask("input", end=True)
+        """Ends its input. A command that ends because of it may be gone before the answer."""
+        try:
+            self._ask("input", end=True)
+        except wire.NotFound:
+            pass
 
     def signal(self, number: int) -> None:
         """Sends a signal to the command and what it started."""
