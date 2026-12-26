@@ -3,10 +3,11 @@
 //! (`.wh..wh..opq`) per the OCI image spec. Entries keep their owner, mode, device numbers
 //! and PAX xattrs, which an unprivileged unpack to disk would lose.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use tar::{EntryType, Header};
 
@@ -46,8 +47,106 @@ fn normalize(p: &Path) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
-fn ancestors(path: &str) -> impl Iterator<Item = &str> {
-    path.match_indices('/').map(move |(i, _)| &path[..i])
+fn invalid(reason: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
+// Inspect raw headers before tar allocates long names, PAX records or sparse maps.
+fn check_headers(file: &Path, count: &mut usize, bytes: &mut u64) -> io::Result<()> {
+    let mut ar = tar::Archive::new(File::open(file)?);
+    for e in ar.entries_with_seek()?.raw(true) {
+        let mut e = e?;
+        *count += 1;
+        if *count > 500_000 {
+            return Err(invalid("image has too many entries"));
+        }
+        match e.header().entry_type().as_byte() {
+            b'S' => return Err(invalid("sparse files are unsupported")),
+            k @ (b'L' | b'K' | b'x' | b'g') => {
+                if e.size() > 1 << 20 {
+                    return Err(invalid("oversized tar extension"));
+                }
+                *bytes += e.size();
+                if *bytes > 32 << 20 {
+                    return Err(invalid("too much tar metadata"));
+                }
+                if matches!(k, b'x' | b'g')
+                    && let Some(fields) = e.pax_extensions()?
+                {
+                    for f in fields {
+                        let f = f?;
+                        let k = f.key_bytes();
+                        if k == b"size" || k.starts_with(b"GNU.sparse.") {
+                            return Err(invalid("unsupported PAX size override or sparse file"));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+type Tree = BTreeMap<String, Arc<Winner>>;
+
+// Follow parent links only inside the logical image, never on the host.
+fn resolve(tree: &Tree, path: &str) -> io::Result<String> {
+    let mut todo: std::collections::VecDeque<_> = path.split('/').collect();
+    let mut dest = String::new();
+    let mut hops = 0;
+    while let Some(part) = todo.pop_front() {
+        match part {
+            "" | "." => continue,
+            ".." => {
+                dest.truncate(dest.rfind('/').unwrap_or(0));
+                continue;
+            }
+            _ => {}
+        }
+        let before = dest.len();
+        if before > 0 {
+            dest.push('/');
+        }
+        dest.push_str(part);
+        if dest.len() > 4096 {
+            return Err(invalid("image path too long"));
+        }
+        if !todo.is_empty()
+            && let Some(e) = tree.get(&dest)
+        {
+            match e.meta.kind {
+                EntryType::Directory => {}
+                EntryType::Symlink => {
+                    hops += 1;
+                    let link = e.meta.link.as_deref().unwrap_or("");
+                    if hops > 40 || link.is_empty() || link.len() > 4096 {
+                        return Err(invalid("invalid image symlink chain"));
+                    }
+                    dest.truncate(if link.starts_with('/') { 0 } else { before });
+                    for s in link.split('/').rev() {
+                        todo.push_front(s);
+                    }
+                }
+                _ => return Err(invalid("non-directory image parent")),
+            }
+        }
+    }
+    Ok(dest)
+}
+
+fn remove_children(tree: &mut Tree, path: &str) {
+    if path.is_empty() {
+        tree.clear();
+        return;
+    }
+    let prefix = format!("{path}/");
+    while let Some((k, _)) = tree.range(prefix.clone()..).next() {
+        if !k.starts_with(&prefix) {
+            break;
+        }
+        let k = k.clone();
+        tree.remove(&k);
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -60,18 +159,20 @@ pub struct MergeStats {
 
 /// Writes the merged tarball of `layers` (bottom first) to `out`.
 pub fn merge(layers: &[PathBuf], out: &Path) -> io::Result<MergeStats> {
-    let mut winners: BTreeMap<String, Winner> = BTreeMap::new();
-    let mut deleted: HashSet<String> = HashSet::new();
-    let mut opaque: HashSet<String> = HashSet::new();
+    let mut winners = Tree::new();
     let mut stats = MergeStats::default();
-
-    for (li, layer) in layers.iter().enumerate().rev() {
-        let mut layer_deleted = vec![];
-        let mut layer_opaque = vec![];
+    let (mut count, mut bytes) = (0, 0);
+    for (li, layer) in layers.iter().enumerate() {
+        check_headers(layer, &mut count, &mut bytes)?;
+        let mut entries = vec![];
+        let mut whiteouts = vec![];
         let mut ar = tar::Archive::new(File::open(layer)?);
-        for e in ar.entries()? {
+        for e in ar.entries_with_seek()? {
             let mut e = e?;
             let raw = e.path()?.into_owned();
+            if raw.to_str().is_none() {
+                return Err(invalid("non-UTF-8 image path"));
+            }
             let Some(path) = normalize(&raw) else {
                 continue;
             };
@@ -80,11 +181,11 @@ pub fn merge(layers: &[PathBuf], out: &Path) -> io::Result<MergeStats> {
                 None => (None, path.as_str()),
             };
             if base == OPAQUE {
-                if let Some(d) = dir {
-                    layer_opaque.push(d.to_string());
-                } else {
-                    layer_opaque.push(String::new());
-                }
+                let marker = resolve(&winners, &path)?;
+                whiteouts.push((
+                    marker.rsplit_once('/').map_or("", |p| p.0).to_owned(),
+                    false,
+                ));
                 stats.opaque_dirs += 1;
                 continue;
             }
@@ -93,22 +194,8 @@ pub fn merge(layers: &[PathBuf], out: &Path) -> io::Result<MergeStats> {
                     Some(d) => format!("{d}/{name}"),
                     None => name.to_string(),
                 };
-                layer_deleted.push(target);
+                whiteouts.push((resolve(&winners, &target)?, true));
                 stats.whiteouts += 1;
-                continue;
-            }
-            let masked = winners.contains_key(&path)
-                || deleted.contains(&path)
-                || opaque.contains("")
-                || ancestors(&path).any(|a| {
-                    deleted.contains(a)
-                        || opaque.contains(a)
-                        || winners
-                            .get(a)
-                            .is_some_and(|w| w.meta.kind != EntryType::Directory)
-                });
-            if masked {
-                stats.hidden += 1;
                 continue;
             }
             let h = e.header();
@@ -126,7 +213,14 @@ pub fn merge(layers: &[PathBuf], out: &Path) -> io::Result<MergeStats> {
             ) {
                 continue;
             }
-            let link = e.link_name()?.map(|l| l.to_string_lossy().into_owned());
+            let link = e
+                .link_name()?
+                .map(|p| {
+                    p.to_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| invalid("non-UTF-8 link"))
+                })
+                .transpose()?;
             let mut meta = Meta {
                 kind: if kind == EntryType::Continuous {
                     EntryType::Regular
@@ -160,29 +254,65 @@ pub fn merge(layers: &[PathBuf], out: &Path) -> io::Result<MergeStats> {
                     }
                 }
             }
-            winners.insert(
+            entries.push((
                 path,
-                Winner {
+                Arc::new(Winner {
                     layer: li,
                     data_offset: e.raw_file_position(),
                     meta,
-                },
-            );
+                }),
+            ));
         }
-        deleted.extend(layer_deleted);
-        opaque.extend(layer_opaque);
+        for (target, delete) in whiteouts {
+            remove_children(&mut winners, &target);
+            if delete {
+                winners.remove(&target);
+            }
+        }
+        for (path, mut w) in entries {
+            let path = resolve(&winners, &path)?;
+            bytes += path.len() as u64;
+            if bytes > 128 << 20 {
+                return Err(invalid("too much image path data"));
+            }
+            if w.meta.kind == EntryType::Link {
+                let link = w
+                    .meta
+                    .link
+                    .as_deref()
+                    .and_then(|s| normalize(Path::new(s)))
+                    .ok_or_else(|| invalid("invalid hard link"))?;
+                w = winners
+                    .get(&resolve(&winners, &link)?)
+                    .filter(|w| w.meta.kind == EntryType::Regular)
+                    .cloned()
+                    .ok_or_else(|| invalid("missing hard link target"))?;
+            }
+            if w.meta.kind != EntryType::Directory {
+                remove_children(&mut winners, &path);
+            }
+            if winners.insert(path, w).is_some() {
+                stats.hidden += 1;
+            }
+        }
     }
 
     let mut files: Vec<File> = layers.iter().map(File::open).collect::<io::Result<_>>()?;
     let mut b = tar::Builder::new(BufWriter::new(File::create(out)?));
     b.mode(tar::HeaderMode::Complete);
-    let mut links = vec![];
+    let mut seen = BTreeMap::new();
     for (path, w) in &winners {
-        if w.meta.kind == EntryType::Link {
-            links.push((path, w));
-            continue;
-        }
         let mut h = header(&w.meta);
+        if w.meta.kind == EntryType::Regular {
+            let first = seen.entry((w.layer, w.data_offset)).or_insert(path);
+            if *first != path {
+                h.set_entry_type(EntryType::Link);
+                h.set_size(0);
+                b.append_link(&mut h, path, *first)?;
+                stats.entries += 1;
+                continue;
+            }
+        }
         if !w.meta.xattrs.is_empty() {
             b.append_pax_extensions(
                 w.meta
@@ -202,21 +332,6 @@ pub fn merge(layers: &[PathBuf], out: &Path) -> io::Result<MergeStats> {
             }
             _ => b.append_data(&mut h, path, io::empty())?,
         }
-        stats.entries += 1;
-    }
-    // Hard links last, so their targets already exist; drop links whose target is gone.
-    for (path, w) in links {
-        let Some(target) = w.meta.link.as_deref().and_then(|l| normalize(Path::new(l))) else {
-            continue;
-        };
-        if !winners
-            .get(&target)
-            .is_some_and(|t| t.meta.kind == EntryType::Regular)
-        {
-            continue;
-        }
-        let mut h = header(&w.meta);
-        b.append_link(&mut h, path, &target)?;
         stats.entries += 1;
     }
     b.into_inner()?.flush()?;
@@ -364,7 +479,13 @@ mod tests {
         let l2 = layer(
             &dir,
             "l2.tar",
-            &[E::File("etc/.wh.keep", ""), E::File("etc/keep", "re-added")],
+            &[
+                E::File("etc/.wh.keep", ""),
+                E::File("etc/keep", "re-added"),
+                E::File("lib/new", "first"),
+                E::File("lib/new", "last"),
+                E::Hard("lib/other", "lib/new"),
+            ],
         );
         let out = dir.join("merged.tar");
         let stats = merge(&[l0, l1, l2], &out).unwrap();
@@ -383,7 +504,9 @@ mod tests {
         assert_eq!(m["becomes-file"].1, "now a file");
         assert!(!m.contains_key("becomes-file/child"));
         assert_eq!(m["bin/tool"].1, "v2");
-        assert_eq!(m["bin/tool-link"].0, EntryType::Link);
+        assert_eq!(m["bin/tool-link"].1, "v1");
+        assert_eq!(m["usr/lib/new"].1, "last");
+        assert_eq!(m["usr/lib/other"].0, EntryType::Link);
         assert_eq!(
             m["lib"],
             (EntryType::Symlink, "usr/lib".into(), 0, m["lib"].3)

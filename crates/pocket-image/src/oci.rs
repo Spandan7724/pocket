@@ -191,6 +191,8 @@ struct Manifest {
 
 #[derive(Deserialize, Default)]
 struct ImageConfig {
+    architecture: Option<String>,
+    os: Option<String>,
     #[serde(default)]
     config: Option<Settings>,
 }
@@ -201,6 +203,34 @@ struct Settings {
     env: Option<Vec<String>>,
 }
 
+fn durable_rename(src: &Path, dest: &Path) -> io::Result<()> {
+    File::open(src)?.sync_all()?;
+    fs::rename(src, dest)?;
+    File::open(
+        dest.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?
+    .sync_all()
+}
+fn atomic_write(dest: &Path, bytes: &[u8]) -> io::Result<()> {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let tmp = dest.with_added_extension(format!(
+        "{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = fs::write(&tmp, bytes).and_then(|_| durable_rename(&tmp, dest));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+fn valid_env(image: &Path) -> bool {
+    let path = env_path(image);
+    path.metadata().is_ok_and(|m| m.len() <= MAX_CONFIG * 2)
+        && fs::read(path).is_ok_and(|b| serde_json::from_slice::<Vec<String>>(&b).is_ok())
+}
 const MAX_CONFIG: u64 = 4 << 20;
 
 /// Where the variables an image sets (`ENV`) are kept, next to the image itself.
@@ -496,7 +526,7 @@ impl Registry {
     }
 
     fn blob(&mut self, d: &Descriptor, dest: &Path) -> Result<(), ImageError> {
-        let tmp = dest.with_extension("partial");
+        let tmp = dest.with_added_extension(format!("{}.partial", std::process::id()));
         let mut attempt = 0;
         let r = loop {
             attempt += 1;
@@ -511,7 +541,7 @@ impl Registry {
             let _ = fs::remove_file(&tmp);
         }
         r?;
-        fs::rename(&tmp, dest).map_err(io_err(dest.display().to_string()))
+        durable_rename(&tmp, dest).map_err(io_err(dest.display().to_string()))
     }
 
     fn blob_once(&mut self, d: &Descriptor, tmp: &Path) -> Result<(), ImageError> {
@@ -528,6 +558,12 @@ impl Registry {
             let n = reader.read(&mut buf).map_err(|e| http(&url, e))?;
             if n == 0 {
                 break;
+            }
+            if total + n as u64 > d.size {
+                return Err(ImageError::Manifest(format!(
+                    "blob exceeds declared size {}",
+                    d.size
+                )));
             }
             hasher.update(&buf[..n]);
             f.write_all(&buf[..n]).map_err(io_err(what()))?;
@@ -616,9 +652,12 @@ impl ImageStore {
         }
         if let Some(d) = &r.digest {
             let link = self.images_dir.join(format!("{}.link", digest_hex(d)?));
-            let platform = fs::read_to_string(&link).unwrap_or_else(|_| d.clone());
+            let platform = fs::read_to_string(&link)
+                .ok()
+                .filter(|s| digest_hex(s.trim()).is_ok())
+                .unwrap_or_else(|| d.clone());
             let p = self.image_path(platform.trim())?;
-            if p.exists() {
+            if p.exists() && valid_env(&p) {
                 return Ok(PulledImage {
                     digest: platform.trim().into(),
                     path: p,
@@ -651,7 +690,7 @@ impl ImageStore {
             let link = self
                 .images_dir
                 .join(format!("{}.link", digest_hex(&top_digest)?));
-            let _ = fs::write(link, &digest);
+            atomic_write(&link, digest.as_bytes()).map_err(io_err("write platform digest"))?;
         }
         let _ = &m.media_type;
         let out = self.image_path(&digest)?;
@@ -660,16 +699,25 @@ impl ImageStore {
         let lock = File::create(&lock).map_err(io_err(lock.display().to_string()))?;
         lock.lock().map_err(io_err("lock the image"))?;
         let env = env_path(&out);
-        if !env.exists()
-            && let Some(c) = m.config.as_ref().filter(|c| c.size <= MAX_CONFIG)
+        if !valid_env(&out)
+            && let Some(c) = m.config.as_ref()
         {
+            if c.size > MAX_CONFIG {
+                return Err(ImageError::Manifest("image config exceeds 4 MiB".into()));
+            }
             let blob = self.blobs_dir.join(digest_hex(&c.digest)?);
             reg.blob(c, &blob)?;
             let text = fs::read(&blob).map_err(io_err(blob.display().to_string()))?;
             let _ = fs::remove_file(&blob);
-            let c: ImageConfig = serde_json::from_slice(&text).unwrap_or_default();
+            let c: ImageConfig =
+                serde_json::from_slice(&text).map_err(|e| ImageError::Manifest(e.to_string()))?;
+            if c.architecture.as_deref().is_some_and(|a| a != oci_arch())
+                || c.os.as_deref().is_some_and(|s| s != "linux")
+            {
+                return Err(ImageError::NoPlatform(reference.into(), oci_arch().into()));
+            }
             let vars = c.config.and_then(|c| c.env).unwrap_or_default();
-            fs::write(&env, serde_json::to_vec(&vars).unwrap_or_default())
+            atomic_write(&env, &serde_json::to_vec(&vars).unwrap())
                 .map_err(io_err(env.display().to_string()))?;
         }
         if out.exists() {
@@ -686,6 +734,17 @@ impl ImageStore {
         fs::create_dir_all(&work).map_err(io_err(work.display().to_string()))?;
         let result = (|| {
             let mut tars = vec![];
+            let mut remaining = 16u64 << 30;
+            if m.layers.len() > 256
+                || m.layers
+                    .iter()
+                    .try_fold(0u64, |sum, l| sum.checked_add(l.size))
+                    .is_none_or(|n| n > remaining)
+            {
+                return Err(ImageError::Manifest(
+                    "too many layers or image exceeds 16 GiB".into(),
+                ));
+            }
             for (i, l) in m.layers.iter().enumerate() {
                 let gz = match l.media_type.as_str() {
                     t if t.ends_with("tar+gzip") || t.ends_with("tar.gzip") => true,
@@ -693,7 +752,7 @@ impl ImageStore {
                     t => return Err(ImageError::MediaType(t.into())),
                 };
                 let blob = self.blobs_dir.join(digest_hex(&l.digest)?);
-                if !blob.exists() {
+                if !blob.metadata().is_ok_and(|m| m.len() == l.size) {
                     progress(&format!(
                         "layer {}/{}: {} ({:.1} MiB)",
                         i + 1,
@@ -707,12 +766,16 @@ impl ImageStore {
                 let src = File::open(&blob).map_err(io_err(blob.display().to_string()))?;
                 let mut dst =
                     BufWriter::new(File::create(&tar).map_err(io_err(tar.display().to_string()))?);
-                let mut input: Box<dyn Read> = if gz {
+                let input: Box<dyn Read> = if gz {
                     Box::new(flate2::read::GzDecoder::new(BufReader::new(src)))
                 } else {
                     Box::new(BufReader::new(src))
                 };
-                io::copy(&mut input, &mut dst).map_err(io_err(format!("unpack {}", l.digest)))?;
+                let used = io::copy(&mut input.take(remaining + 1), &mut dst)
+                    .map_err(io_err(format!("unpack {}", l.digest)))?;
+                remaining = remaining
+                    .checked_sub(used)
+                    .ok_or_else(|| ImageError::Manifest("expanded image exceeds 16 GiB".into()))?;
                 dst.flush().map_err(io_err(tar.display().to_string()))?;
                 tars.push(tar);
             }
@@ -725,7 +788,7 @@ impl ImageStore {
             progress("building erofs");
             let made = work.join("image.erofs");
             build_erofs_from_tar(&self.mkfs_erofs, &merged, &made)?;
-            fs::rename(&made, &out).map_err(io_err(out.display().to_string()))
+            durable_rename(&made, &out).map_err(io_err(out.display().to_string()))
         })();
         let _ = fs::remove_dir_all(&work);
         result?;
@@ -764,7 +827,7 @@ pub fn build_erofs_from_tar(mkfs: &Path, tar: &Path, out: &Path) -> Result<(), I
         ));
     }
     pad_2m(&tmp)?;
-    fs::rename(&tmp, out).map_err(io_err(out.display().to_string()))
+    durable_rename(&tmp, out).map_err(io_err(out.display().to_string()))
 }
 
 pub fn pad_2m(p: &Path) -> Result<(), ImageError> {

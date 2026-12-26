@@ -177,7 +177,13 @@ pub fn empty_ext4_template(templates_dir: &Path, size_bytes: u64) -> Result<Path
             source: io::Error::other(String::from_utf8_lossy(&out.stderr).into_owned()),
         });
     }
+    File::open(&tmp)
+        .and_then(|f| f.sync_all())
+        .map_err(err("sync", &tmp))?;
     fs::rename(&tmp, &t).map_err(err("rename", &t))?;
+    File::open(templates_dir)
+        .and_then(|f| f.sync_all())
+        .map_err(err("sync", templates_dir))?;
     Ok(t)
 }
 
