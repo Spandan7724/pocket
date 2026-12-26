@@ -598,9 +598,9 @@ where
         buf: head.rest,
     };
     let (raw, decoded, complete, remaining) = if need > 0 {
-        match peek_body(&mut gsrc, &framing, need).await {
-            Ok(v) => v,
-            Err(_) => return (None, false),
+        match tokio::time::timeout(IDLE, peek_body(&mut gsrc, &framing, need)).await {
+            Ok(Ok(v)) => v,
+            _ => return (None, false),
         }
     } else {
         (

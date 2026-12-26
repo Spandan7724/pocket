@@ -146,9 +146,26 @@ async fn listen(guest: Weak<GuestConn>, mut r: OwnedReadHalf, events: mpsc::Send
     const SETTLED: Duration = Duration::from_secs(10);
     let [skipped, broken, lost] = [(); 3].map(|()| Seldom::default());
     let mut since = Instant::now();
+    // Replies share this stream with events. Never stall a reply behind a full queue.
+    // Port transitions can be coalesced by port number, including during startup.
+    let mut ports = std::collections::BTreeMap::<u16, GuestEvent>::new();
     loop {
         let end = loop {
-            let payload = match read_payload(&mut r).await {
+            let read = read_payload(&mut r);
+            tokio::pin!(read);
+            let frame = loop {
+                tokio::select! {
+                    biased;
+                    slot=events.reserve(),if !ports.is_empty()=>{
+                       match slot{
+                         Ok(slot)=>slot.send(ports.pop_first().unwrap().1),
+                         Err(_)=>ports.clear(),
+                       }
+                    }
+                    frame=&mut read=>break frame,
+                }
+            };
+            let payload = match frame {
                 Ok(Some(p)) => p,
                 Ok(None) => break None,
                 Err(e) => break Some(e),
@@ -158,9 +175,14 @@ async fn listen(guest: Weak<GuestConn>, mut r: OwnedReadHalf, events: mpsc::Send
                 Ok(GuestMsg::Reply { id, result }) => {
                     g.answer(id, result.map_err(GuestConnError::Guest));
                 }
-                Ok(GuestMsg::Event(e)) => {
-                    let _ = events.try_send(e);
-                }
+                Ok(GuestMsg::Event(e)) => match e {
+                    GuestEvent::PortOpened { port, .. } | GuestEvent::PortClosed { port, .. } => {
+                        ports.insert(port, e);
+                    }
+                    _ => {
+                        let _ = events.try_send(e);
+                    }
+                },
                 other => {
                     if let Some(n) = skipped.now() {
                         let what = match &other {
@@ -605,6 +627,39 @@ mod tests {
         let wait = Duration::from_secs(10);
         let (s, g) = tokio::join!(vm(&l, 5), GuestConn::connect(&path, wait, tx));
         (l, s, g.unwrap(), rx)
+    }
+
+    #[tokio::test]
+    async fn full_event_queue_keeps_port_changes_and_allows_replies() {
+        let (_l, mut s, g, mut events) = connected("ports").await;
+        let (reply, ()) = tokio::join!(g.request(HostReq::Running), async {
+            let id = asked(&mut s).await;
+            for port in 1..=600 {
+                say(
+                    &mut s,
+                    GuestMsg::Event(GuestEvent::PortClosed {
+                        port,
+                        proto: pocket_proto::guest::Proto::Tcp,
+                    }),
+                )
+                .await;
+            }
+            say(
+                &mut s,
+                GuestMsg::Reply {
+                    id,
+                    result: Ok(Reply::Done),
+                },
+            )
+            .await;
+        });
+        assert_eq!(reply.unwrap(), Reply::Done);
+        for port in 1..=600 {
+            let e = tokio::time::timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap();
+            assert!(matches!(e,Some(GuestEvent::PortClosed{port:p,..}) if p==port));
+        }
     }
 
     #[tokio::test]

@@ -37,6 +37,7 @@ pub struct HostState {
     places: Places,
     last_open: Mutex<Option<Instant>>,
     notices: Places,
+    recent: Mutex<std::collections::VecDeque<Instant>>,
 }
 
 impl HostState {
@@ -48,6 +49,7 @@ impl HostState {
             places: Places::new(limits::connections()),
             last_open: Default::default(),
             notices: Places::new(4),
+            recent: Default::default(),
         }
     }
 
@@ -80,6 +82,7 @@ impl Waiting {
 
 pub struct Pending {
     pub info: ApprovalInfo,
+    file: Option<std::fs::File>,
     pub waiter: Option<oneshot::Sender<Decision>>,
 }
 
@@ -331,6 +334,14 @@ impl Daemon {
         title: &str,
         body: &str,
     ) {
+        if matches!(kind, "bell" | "notify") {
+            let mut recent = live.host.recent.lock().unwrap();
+            recent.retain(|t| t.elapsed() < Duration::from_secs(10));
+            if recent.len() >= 8 {
+                return;
+            }
+            recent.push_back(Instant::now());
+        }
         self.emit(Event::Notice {
             pocket: live.name.clone(),
             session,
@@ -407,6 +418,14 @@ impl Daemon {
     }
 
     fn queue_approval(&self, pocket: &str, what: ApprovalWhat) {
+        let file = if let ApprovalWhat::File { path } = &what {
+            let Ok(file) = pin_file(path.as_ref()) else {
+                return;
+            };
+            Some(file)
+        } else {
+            None
+        };
         let mut q = self.approvals.lock().unwrap();
         if q.iter().filter(|p| p.info.pocket == pocket).count() >= 64
             || q.iter()
@@ -423,6 +442,7 @@ impl Daemon {
         q.push(Pending {
             info: info.clone(),
             waiter: None,
+            file,
         });
         drop(q);
         self.emit(Event::Approval(info));
@@ -450,6 +470,7 @@ impl Daemon {
         q.push(Pending {
             info: info.clone(),
             waiter: None,
+            file: None,
         });
         // Bounded: the oldest unanswered network requests fall off.
         while q.iter().filter(|p| p.info.pocket == pocket).count() > 64 {
@@ -470,10 +491,17 @@ impl Daemon {
             created_ms: now_ms(),
         };
         let id = info.id;
-        self.approvals.lock().unwrap().push(Pending {
-            info: info.clone(),
-            waiter: Some(tx),
-        });
+        {
+            let mut q = self.approvals.lock().unwrap();
+            if q.iter().filter(|p| p.info.pocket == pocket).count() >= 64 {
+                return Decision::Deny;
+            }
+            q.push(Pending {
+                info: info.clone(),
+                file: None,
+                waiter: Some(tx),
+            });
+        }
         self.emit(Event::Approval(info));
         let d = tokio::time::timeout(timeout, rx).await;
         self.approvals.lock().unwrap().retain(|p| p.info.id != id);
@@ -535,7 +563,10 @@ impl Daemon {
         if let ApprovalWhat::File { path } = &p.info.what
             && decision != Decision::Deny
         {
-            self.copy_file_in(&vm, path).await?;
+            let pinned = p
+                .file
+                .ok_or_else(|| err(ErrorCode::BadRequest, "no file selected"))?;
+            self.copy_file_in(&vm, path, pinned).await?;
         }
         if let ApprovalWhat::OpenUrl { url } = &p.info.what
             && decision != Decision::Deny
@@ -679,7 +710,7 @@ impl Daemon {
 
     /// Copies an approved host file to `/tmp/pocket-files/` in the pocket (regular files
     /// up to 64 MiB; the path the user approved is the one opened, no symbolic links).
-    async fn copy_file_in(&self, pocket: &str, path: &str) -> R<()> {
+    async fn copy_file_in(&self, pocket: &str, path: &str, pinned: std::fs::File) -> R<()> {
         let rec = self.find(pocket)?;
         let live = self.live(&rec.info.id).ok_or_else(|| {
             err(
@@ -688,7 +719,7 @@ impl Daemon {
             )
         })?;
         let real = std::path::Path::new(path);
-        let data = approved_file(real).map_err(|e| {
+        let data = approved_file(real, &pinned).map_err(|e| {
             err(ErrorCode::BadRequest, format!("cannot copy {path}: {e}")).hint(
                 "choose an absolute path to a regular file up to 64 MiB without symbolic links",
             )
@@ -768,8 +799,8 @@ fn rewrite_local(url: &str, ports: &BTreeMap<u16, Forward>) -> Option<String> {
     Some(format!("{scheme}://127.0.0.1:{}{path}", f.info.host))
 }
 
-fn approved_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
+const MAX_FILE: u64 = 64 << 20;
+fn pin_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::fd::FromRawFd;
     use std::path::Component;
     if !path.is_absolute() {
@@ -785,7 +816,7 @@ fn approved_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
         let flags = if parts.peek().is_some() {
             libc::O_DIRECTORY | libc::O_PATH
         } else {
-            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY
+            libc::O_PATH
         };
         // SAFETY: the parent stays open, and name is a single NUL-terminated component.
         let fd = unsafe {
@@ -801,14 +832,26 @@ fn approved_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
         // SAFETY: this successful open returned a new owned descriptor.
         file = unsafe { std::fs::File::from_raw_fd(fd) };
     }
-    const MAX: u64 = 64 << 20;
+
     let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > MAX {
+    if !meta.is_file() || meta.len() > MAX_FILE {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
+    Ok(file)
+}
+fn approved_file(path: &std::path::Path, pinned: &std::fs::File) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    let original = pinned.metadata()?;
+    let current = pin_file(path)?.metadata()?;
+    if (original.dev(), original.ino()) != (current.dev(), current.ino()) {
+        return Err(std::io::Error::other("file changed since the request"));
+    }
+    let file = std::fs::File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))?;
     let mut bytes = vec![];
-    file.take(MAX + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX {
+    file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
     Ok(bytes)
@@ -825,9 +868,14 @@ mod tests {
         std::fs::write(root.join("x"), "ok").unwrap();
         std::os::unix::fs::symlink("x", root.join("link")).unwrap();
         std::os::unix::fs::symlink(".", root.join("dir")).unwrap();
-        assert_eq!(approved_file(&root.join("x")).unwrap(), b"ok");
+        let path = root.join("x");
+        let pinned = pin_file(&path).unwrap();
+        assert_eq!(approved_file(&path, &pinned).unwrap(), b"ok");
+        std::fs::rename(&path, root.join("old")).unwrap();
+        std::fs::write(&path, "replacement").unwrap();
+        assert!(approved_file(&path, &pinned).is_err());
         for p in ["link", "dir/x", "../x"] {
-            assert!(approved_file(&root.join(p)).is_err());
+            assert!(pin_file(&root.join(p)).is_err());
         }
         std::fs::remove_dir_all(root).unwrap();
         for url in [
