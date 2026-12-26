@@ -652,7 +652,7 @@ fn stop_is_done_although_the_next_command_starts_pocketd_again() {
         for (o, took) in stops {
             let err = String::from_utf8_lossy(&o.stderr).into_owned();
             assert!(
-                !err.contains("did not exit") && took.as_secs() < 5,
+                o.status.success() && !err.contains("did not exit") && took.as_secs() < 5,
                 "{took:?}: {err}"
             );
         }

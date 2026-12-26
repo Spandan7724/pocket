@@ -613,6 +613,20 @@ mod tests {
         g(&["add", "a.txt"]);
         g(&["commit", "-qm", "init"]);
         g(&["remote", "add", "origin", "git@github.com:o/r.git"]);
+        g(&["update-ref", "refs/stash", "HEAD"]);
+        g(&["update-ref", "refs/pocket/other/main", "HEAD"]);
+        let offer = upload_pack(&d.join(".git"))
+            .arg("--advertise-refs")
+            .output()
+            .unwrap();
+        assert!(offer.status.success(), "{offer:?}");
+        let refs = String::from_utf8_lossy(&offer.stdout);
+        assert!(
+            refs.contains("refs/heads/main")
+                && !refs.contains("refs/stash")
+                && !refs.contains("refs/pocket/"),
+            "{refs}"
+        );
         std::fs::write(d.join("a.txt"), "two\n").unwrap();
         std::fs::write(d.join("new.txt"), "new\n").unwrap();
         let info = repo_info(&d.join(".")).unwrap();

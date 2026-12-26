@@ -244,6 +244,10 @@ fn containers_have_the_network_rules_of_their_vm() {
         s.local_addr()
     });
     let own = own.map_or("10.0.0.1".into(), |a| a.ip().to_string());
+    let udp = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    udp.set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let port = udp.local_addr().unwrap().port();
     env.ok(&["new", "open", "--no-repo", "--detach"]);
     env.ok(&["deny", "open", "example.org"]);
     env.ok(&[
@@ -323,11 +327,25 @@ fn containers_have_the_network_rules_of_their_vm() {
         // Other ways out than TCP through the usual route.
         let o = run("open", "ping -c 1 -W 2 1.1.1.1");
         assert!(!o.status.success(), "{net}: {o:?}");
+        // Observe delivery on the host. A silent UDP service says nothing about reachability.
         let o = run(
             "open",
-            "ip route add 1.0.0.0/8 via 10.77.0.1 2>/dev/null; echo x | timeout 3 nc -u -w 2 1.1.1.1 123 | grep .",
+            &format!(
+                "ip route add 1.0.0.0/8 via 10.77.0.1 2>/dev/null; timeout 2 busybox ntpd -n -d -q -p {own}:{port}"
+            ),
         );
-        assert!(!o.status.success(), "{net}: {o:?}");
+        assert!(
+            matches!(o.status.code(), Some(124 | 137 | 143)),
+            "{net}: {o:?}"
+        );
+        let mut b = [0; 512];
+        let e = udp
+            .recv_from(&mut b)
+            .expect_err("container UDP reached the host");
+        assert!(matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ));
 
         for host in ["example.com", "1.1.1.1"] {
             refused("strict", host, 80);
