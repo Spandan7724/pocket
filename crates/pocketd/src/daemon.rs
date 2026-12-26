@@ -916,8 +916,7 @@ impl Daemon {
                 origin_host: repo
                     .as_ref()
                     .and_then(|r| r.origin.as_deref())
-                    .and_then(pocket_git::github_repo)
-                    .map(|(h, _, _)| h),
+                    .and_then(pocket_git::origin_host),
                 owner,
                 command: req
                     .command

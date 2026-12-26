@@ -569,6 +569,15 @@ impl MitmHooks for PocketHooks {
     ) -> AnswerFut<'a> {
         Box::pin(async move {
             let respond = |r| (Action::Respond(r), Answer::default());
+            if host.eq_ignore_ascii_case("api.github.com")
+                && !matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS")
+            {
+                return respond(answer(
+                    403,
+                    &serde_json::json!({"message":"GitHub API writes from a VM are disabled. Use pocket pr on the host."}),
+                    "GitHub API write refused",
+                ));
+            }
             let guard = self.guard.read().unwrap().clone();
             let mut push = crate::guard::Forward::default();
             if let Some(g) = guard {

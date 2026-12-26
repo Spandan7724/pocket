@@ -384,7 +384,8 @@ pub fn link_target(path: &RelPath, target: &[u8]) -> Option<Vec<u8>> {
             }
         }
     }
-    Some(at.join(&b'/'))
+    let target = at.join(&b'/');
+    (target.is_empty() || RelPath::new(&target).is_some()).then_some(target)
 }
 
 /// Where a file taken out of its place waits until the write is complete.

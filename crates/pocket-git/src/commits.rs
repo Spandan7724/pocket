@@ -98,11 +98,24 @@ fn touched(
             continue;
         };
         all.insert(p.clone());
-        if deleted || *mode == "160000" {
+        if *mode == "160000" || meta[0] == ":160000" {
+            bad.push(format!("{p} (submodule)"));
+            continue;
+        }
+        if deleted {
             continue;
         }
         written.insert(p.clone());
-        let content = || crate::run(repo, &["cat-file", "blob", oid]);
+        let content = || {
+            let size = text(repo, &["cat-file", "-s", oid])?;
+            if size.parse::<u64>().ok().is_none_or(|n| n > 16 << 20) {
+                return Err(GitError::Failed {
+                    args: "cat-file".into(),
+                    msg: format!("{p} is too large to inspect"),
+                });
+            }
+            crate::run(repo, &["cat-file", "blob", oid])
+        };
         let hold = match secret_in(repo, &p) {
             _ if include.contains(&p) => false,
             Secret::Yes => true,
@@ -482,6 +495,28 @@ mod tests {
     }
 
     const LINES: &str = "1\n2\n3\n4\n5\n6\n7\n8\n9\n";
+
+    #[test]
+    fn a_submodule_change_is_refused_by_name() {
+        let r = Repo::new("gitlink");
+        r.put("a", LINES);
+        let base = r.commit("first");
+        r.git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{},vendor/lib", "1".repeat(40)),
+        ]);
+        r.git(&["commit", "-qm", "add dependency"]);
+        let head = head(&r.0).unwrap();
+        r.git(&["reset", "-q", &base]);
+        assert!(
+            r.plan(&base, &head)
+                .unwrap_err()
+                .to_string()
+                .contains("vendor/lib")
+        );
+    }
 
     #[test]
     fn commits_keep_their_ids_when_the_host_has_none() {

@@ -343,11 +343,7 @@ async fn peek_body<R: AsyncRead + Unpin>(
             let (mut raw, mut dec) = (Vec::new(), Vec::new());
             loop {
                 let l = src.line().await?;
-                let text = std::str::from_utf8(&l)
-                    .map_err(|_| crate::proxy::bad_data("bad chunk size"))?;
-                let size = text.trim().split(';').next().unwrap_or("").trim();
-                let size = u64::from_str_radix(size, 16)
-                    .map_err(|_| crate::proxy::bad_data("bad chunk size"))?;
+                let size = crate::proxy::chunk_size(&l)?;
                 // Written anew, so that the server cannot read another size than pocket did.
                 raw.extend_from_slice(format!("{size:x}\r\n").as_bytes());
                 if size == 0 {

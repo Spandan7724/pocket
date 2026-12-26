@@ -267,7 +267,8 @@ impl Project {
     pub fn review(&self, vm: &str, tree: &str) -> Result<Review, GitError> {
         let base = self.base(vm)?;
         let mut incoming = self.incoming(&base, tree)?;
-        let (ours, left_out) = self.ours(&base, &incoming.files)?;
+        // A path newly named by the VM must not override the host's ignore rules.
+        let (ours, left_out) = self.ours(&base, &Files::new())?;
         for l in &left_out {
             let Some(p) = l.path() else {
                 continue;
@@ -324,7 +325,12 @@ impl Project {
             let Ok(l) = std::fs::read_dir(p.folder.join(dir.as_path())) else {
                 return false;
             };
-            l.flatten().all(|e| {
+            let mut l = l.peekable();
+            if l.peek().is_none() {
+                return false;
+            }
+            l.all(|e| {
+                let Ok(e) = e else { return false };
                 let name = [dir.bytes(), b"/", e.file_name().as_bytes()].concat();
                 let Some(q) = RelPath::new(&name) else {
                     return false;
@@ -953,6 +959,29 @@ mod tests {
     }
 
     #[test]
+    fn ignored_files_empty_folders_and_git_links_stay_on_the_host() {
+        both("local-only", |l| {
+            put(&l.p.folder, ".gitignore", "local.yml\n");
+            put(&l.p.folder, "local.yml", "mine");
+            put(&l.vm, "local.yml", "guest");
+            std::fs::create_dir(l.p.folder.join("logs")).unwrap();
+            put(&l.vm, "logs", "file");
+            put(&l.vm, "b.txt", "other change");
+            symlink(".git/hooks", l.vm.join("samples")).unwrap();
+            let r = l.review();
+            l.p.apply("v1", &r, None, |_| Pick::Ours).unwrap();
+            assert_eq!(l.host("b.txt"), "other change");
+            assert!(l.p.folder.join("logs").is_dir());
+            assert!(!l.p.folder.join("samples").is_symlink());
+            assert_eq!(l.host("local.yml"), "mine");
+            assert!(
+                !l.p.changes_in_vm(&l.review())
+                    .iter()
+                    .any(|c| c.path.to_string() == "local.yml")
+            );
+        });
+    }
+    #[test]
     fn something_ignored_in_the_way_holds_up_only_itself() {
         both("way", |l| {
             put(&l.p.folder, ".gitignore", "*.log\nlocal.yml\n");
@@ -1078,8 +1107,13 @@ mod tests {
             put(&l.p.folder, "own.log", "host's");
             put(&l.vm, "own.log", "vm's");
             let r = l.review();
-            assert_eq!(r.conflicts().len(), 1, "{:?}", r.merged);
-            l.p.apply("v1", &r, None, |_| Pick::Ours).unwrap();
+            assert!(
+                r.incoming
+                    .held
+                    .iter()
+                    .any(|h| h.path == "own.log" && h.why == HeldWhy::InTheWay)
+            );
+            l.p.apply("v1", &r, None, |_| Pick::Theirs).unwrap();
             assert_eq!(l.host("own.log"), "host's");
             // Also with a name that is not printed as it is.
             let odd = "\x1b[2J.pem";

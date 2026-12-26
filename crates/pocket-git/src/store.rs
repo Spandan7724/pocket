@@ -211,7 +211,25 @@ impl Store {
             "--end-of-options",
             tree,
         ]);
-        parse_ls_tree(&self.out("ls-tree", &mut c)?)
+        const MAX_LIST: u64 = 128 << 20;
+        let mut child = c.stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+        let mut bytes = Vec::new();
+        let result = child
+            .stdout
+            .take()
+            .unwrap()
+            .take(MAX_LIST + 1)
+            .read_to_end(&mut bytes);
+        if result.is_err() || bytes.len() as u64 > MAX_LIST {
+            let _ = child.kill();
+            let _ = child.wait();
+            result?;
+            return Err(broken("ls-tree", "project file list exceeds 128 MiB"));
+        }
+        if !child.wait()?.success() {
+            return Err(broken("ls-tree", "cannot read the project tree"));
+        }
+        parse_ls_tree(&bytes)
     }
 
     pub fn write_tree(&self, files: &Files) -> Result<String, GitError> {
@@ -753,6 +771,15 @@ pub struct Blobs {
 impl Blobs {
     /// Copies the blob into `out` and returns its size.
     pub fn copy(&mut self, oid: &str, out: &mut dyn Write) -> Result<u64, GitError> {
+        self.copy_limited(oid, out, u64::MAX)
+    }
+
+    fn copy_limited(
+        &mut self,
+        oid: &str,
+        out: &mut dyn Write,
+        limit: u64,
+    ) -> Result<u64, GitError> {
         if !valid_id(oid) {
             return Err(broken("cat-file", "invalid object id"));
         }
@@ -770,6 +797,9 @@ impl Blobs {
             .and_then(|r| r.strip_prefix(" blob "))
             .and_then(|n| n.parse::<u64>().ok())
             .ok_or_else(|| broken("cat-file", format!("{oid} is not a stored file")))?;
+        if size > limit {
+            return Err(broken("cat-file", "file too large to inspect in memory"));
+        }
         let n = std::io::copy(&mut (&mut self.stdout).take(size), out)?;
         let mut nl = [0];
         self.stdout.read_exact(&mut nl)?;
@@ -781,7 +811,7 @@ impl Blobs {
 
     pub fn read(&mut self, oid: &str) -> Result<Vec<u8>, GitError> {
         let mut v = vec![];
-        self.copy(oid, &mut v)?;
+        self.copy_limited(oid, &mut v, 16 << 20)?;
         Ok(v)
     }
 }

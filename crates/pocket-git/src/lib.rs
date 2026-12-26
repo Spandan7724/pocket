@@ -59,6 +59,8 @@ const HARDEN: &[&str] = &[
     "-c",
     "core.fsmonitor=false",
     "-c",
+    "log.showSignature=false",
+    "-c",
     "core.hooksPath=/dev/null",
     "-c",
     "protocol.allow=never",
@@ -250,6 +252,16 @@ pub fn upload_pack(git_dir: &Path) -> Command {
     c.args(HARDEN)
         .args([
             "-c",
+            "uploadpack.hideRefs=refs/",
+            "-c",
+            "uploadpack.hideRefs=!refs/heads/",
+            "-c",
+            "uploadpack.hideRefs=!refs/tags/",
+            "-c",
+            "uploadpack.allowReachableSHA1InWant=false",
+            "-c",
+            "uploadpack.allowTipSHA1InWant=false",
+            "-c",
             "uploadpack.allowFilter=true",
             "-c",
             "uploadpack.allowAnySHA1InWant=false",
@@ -411,6 +423,24 @@ pub fn diff(
     }
     args.push(&range);
     run(repo, &args).map(|o| String::from_utf8_lossy(&o).into_owned())
+}
+
+pub fn origin_host(url: &str) -> Option<String> {
+    let https = https_url(url)?;
+    let (host, _) = https.strip_prefix("https://")?.split_once('/')?;
+    let host = host
+        .strip_suffix(":443")
+        .unwrap_or(host)
+        .trim_end_matches('.');
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+#[test]
+fn subgroup_origin_has_a_guard_host() {
+    assert_eq!(
+        origin_host("https://GitLab.com/group/sub/repo.git").as_deref(),
+        Some("gitlab.com")
+    );
 }
 
 /// `owner/repo` of a GitHub remote URL.

@@ -150,6 +150,24 @@ pub fn runs_by_itself(path: &RelPath, kind: Kind) -> Option<&'static str> {
     let below = format!("/{full}{slash}");
     let has = |dir: &str| below.contains(&format!("/{dir}/"));
     let is = |p: &str| full == p || full.ends_with(&format!("/{p}"));
+    if has(".devcontainer")
+        || has("hooks")
+        || has(".lefthook")
+        || [
+            ".npmrc",
+            ".pnpmfile.cjs",
+            "lefthook.json",
+            ".lefthook.json",
+            "rust-toolchain",
+            "rust-toolchain.toml",
+            ".yarnrc.yml",
+            "gradlew",
+            ".gdbinit",
+        ]
+        .contains(&name)
+    {
+        return Some("developer tools may load it or run commands from it");
+    }
     if name == ".envrc" {
         return Some("direnv runs it when you enter the folder");
     }

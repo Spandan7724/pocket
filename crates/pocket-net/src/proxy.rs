@@ -209,7 +209,9 @@ fn parse_head(buf: &[u8], end: usize) -> io::Result<Head> {
             "malformed request line",
         ));
     };
-    if !version.starts_with("HTTP/1.")
+    if !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+        || target.is_empty()
+        || target.bytes().any(|b| b.is_ascii_control())
         || method.is_empty()
         || !method.bytes().all(|b| b.is_ascii_uppercase())
     {
@@ -232,8 +234,9 @@ fn parse_head(buf: &[u8], end: usize) -> io::Result<Head> {
                 "malformed header",
             ));
         }
-        headers.push((k.to_string(), v.trim().to_string()));
+        headers.push((k.to_string(), v.trim_matches([' ', '\t']).to_string()));
     }
+    body_framing(&headers, true)?;
     Ok(Head {
         method: method.into(),
         target: target.into(),
@@ -909,6 +912,9 @@ impl<R: AsyncRead + Unpin> Src<'_, R> {
     pub(crate) async fn line(&mut self) -> io::Result<Vec<u8>> {
         loop {
             if let Some(i) = self.buf.windows(2).position(|w| w == b"\r\n") {
+                if i > MAX_LINE || self.buf[..i].iter().any(|b| matches!(b, b'\n' | b'\r')) {
+                    return Err(bad_data("invalid line ending or length"));
+                }
                 let l = self.buf[..i + 2].to_vec();
                 self.buf.drain(..i + 2);
                 return Ok(l);
@@ -956,9 +962,10 @@ impl<R: AsyncRead + Unpin> Src<'_, R> {
         let mut total = 0;
         loop {
             let l = self.line().await?;
-            let text = std::str::from_utf8(&l).map_err(|_| bad_data("bad chunk size"))?;
-            let size = text.trim().split(';').next().unwrap_or("").trim();
-            let size = u64::from_str_radix(size, 16).map_err(|_| bad_data("bad chunk size"))?;
+            let size = chunk_size(&l)?;
+            if size > u64::MAX - 2 - total - l.len() as u64 {
+                return Err(bad_data("chunk too large"));
+            }
             w.write_all(&l).await?;
             total += l.len() as u64;
             if size == 0 {
@@ -971,7 +978,12 @@ impl<R: AsyncRead + Unpin> Src<'_, R> {
                     }
                 }
             }
-            total += self.copy_n(size + 2, w).await?;
+            total += self.copy_n(size, w).await?;
+            if self.line().await? != b"\r\n" {
+                return Err(bad_data("missing chunk terminator"));
+            }
+            w.write_all(b"\r\n").await?;
+            total += 2;
         }
     }
 
@@ -1007,12 +1019,31 @@ pub(crate) fn has_token(h: &[(String, String)], name: &str, token: &str) -> bool
         .any(|(_, v)| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
 }
 
-pub(crate) fn body_framing(h: &[(String, String)], request: bool) -> io::Result<Framing> {
-    if has_token(h, "transfer-encoding", "chunked") {
-        return Ok(Framing::Chunked);
+pub(crate) fn chunk_size(line: &[u8]) -> io::Result<u64> {
+    let bad = || bad_data("invalid chunk size");
+    let l = line.strip_suffix(b"\r\n").ok_or_else(bad)?;
+    let digits = l.split(|b| *b == b';').next().ok_or_else(bad)?;
+    if !digits.iter().all(u8::is_ascii_hexdigit) || l.iter().any(u8::is_ascii_control) {
+        return Err(bad());
     }
-    if header(h, "transfer-encoding").is_some() {
-        return Err(bad_data("unsupported transfer-encoding"));
+    let size = u64::from_str_radix(std::str::from_utf8(digits).map_err(|_| bad())?, 16)
+        .map_err(|_| bad())?;
+    size.checked_add(2).ok_or_else(bad)?;
+    Ok(size)
+}
+
+pub(crate) fn body_framing(h: &[(String, String)], request: bool) -> io::Result<Framing> {
+    let mut encodings = h
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"));
+    if let Some((_, encoding)) = encodings.next() {
+        if encodings.next().is_some()
+            || !encoding.eq_ignore_ascii_case("chunked")
+            || header(h, "content-length").is_some()
+        {
+            return Err(bad_data("ambiguous or unsupported transfer encoding"));
+        }
+        return Ok(Framing::Chunked);
     }
     let lens: Vec<&str> = h
         .iter()
@@ -1022,8 +1053,7 @@ pub(crate) fn body_framing(h: &[(String, String)], request: bool) -> io::Result<
     match lens.as_slice() {
         [] if request => Ok(Framing::Empty),
         [] => Ok(Framing::UntilClose),
-        [l] => l
-            .trim()
+        [l] if l.bytes().all(|b| b.is_ascii_digit()) => l
             .parse()
             .map(Framing::Length)
             .map_err(|_| bad_data("bad content-length")),
@@ -1576,4 +1606,21 @@ mod tests {
             assert_eq!(split_authority(bad, None), None, "{bad}");
         }
     }
+}
+
+#[test]
+fn ambiguous_framing_is_rejected() {
+    for head in [
+        "GET /\nx HTTP/1.1",
+        "POST / HTTP/1.1\r\nContent-Length: +4",
+        "POST / HTTP/1.1\r\nTransfer-Encoding: chunked, identity",
+        "POST / HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: chunked",
+        "POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1",
+    ] {
+        assert!(parse_head(head.as_bytes(), head.len()).is_err(), "{head:?}");
+    }
+    for l in ["ffffffffffffffff\r\n", "+4\r\n", "1\n0\r\n"] {
+        assert!(chunk_size(l.as_bytes()).is_err());
+    }
+    assert_eq!(chunk_size(b"ab\r\n").unwrap(), 171);
 }
