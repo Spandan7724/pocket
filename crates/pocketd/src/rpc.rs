@@ -353,6 +353,23 @@ async fn handle(
             d.remove(&pocket).await?;
             Response::Done
         }
+        Request::ExecSignal {
+            vsock_uds,
+            pid,
+            exec_id,
+            signal,
+        } => {
+            let live = d
+                .all_live()
+                .into_iter()
+                .find(|l| l.vm.pid == pid && l.vm.vsock_uds == vsock_uds)
+                .ok_or_else(|| err(ErrorCode::NotFound, "the command's VM is gone"))?;
+            live.guest
+                .request(pocket_proto::guest::HostReq::ExecSignal { exec_id, signal })
+                .await
+                .map_err(crate::daemon::guest_err)?;
+            Response::Done
+        }
         Request::Exec {
             pocket,
             argv,
@@ -367,10 +384,14 @@ async fn handle(
                     err(ErrorCode::BadRequest, "nothing to run").hint("pass a command after `--`")
                 );
             }
-            let (exec_id, vsock_uds) = d
+            let (exec_id, vsock_uds, pid) = d
                 .exec(&pocket, argv, env, cwd, at.as_deref(), tty, root)
                 .await?;
-            Response::ExecStarted { exec_id, vsock_uds }
+            Response::ExecStarted {
+                exec_id,
+                vsock_uds,
+                pid,
+            }
         }
         Request::SessionCreate {
             pocket,

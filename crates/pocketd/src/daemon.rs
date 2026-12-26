@@ -2267,7 +2267,7 @@ impl Daemon {
         at: Option<&Path>,
         tty: Option<(u16, u16)>,
         root: bool,
-    ) -> R<(u64, PathBuf)> {
+    ) -> R<(u64, PathBuf, u32)> {
         let rec = self.find(name)?;
         let live = self.running(&rec)?;
         let cwd = match (cwd, at) {
@@ -2291,7 +2291,7 @@ impl Daemon {
             .await
             .map_err(guest_err)?;
         match reply {
-            Reply::ExecStarted { .. } => Ok((id, live.vm.vsock_uds.clone())),
+            Reply::ExecStarted { .. } => Ok((id, live.vm.vsock_uds.clone(), live.vm.pid)),
             other => Err(err(ErrorCode::Guest, format!("unexpected reply {other:?}"))),
         }
     }

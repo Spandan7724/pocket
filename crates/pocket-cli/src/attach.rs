@@ -159,6 +159,7 @@ impl Session {
                                     ));
                                     *shared2.clip.lock().unwrap() = Some(seq);
                                 }
+                                crate::notice::Held::TooLarge =>shared2.notify("blocked a clipboard write over 4 MiB".into()),
                                 crate::notice::Held::Blocked(n) => shared2.notify(format!(
                                     "blocked a clipboard write of {n} bytes (ui.clipboard_osc52 = \"deny\")"
                                 )),
@@ -203,12 +204,8 @@ impl Session {
 
     fn resize(&mut self) {
         let (rows, cols) = term::size();
-        self.shared
-            .mirror
-            .lock()
-            .unwrap()
-            .screen_mut()
-            .set_size(rows, cols);
+        // Truncating a wide glyph in vt100 can leave invalid continuation cells.
+        *self.shared.mirror.lock().unwrap() = vt100::Parser::new(rows, cols, 0);
         self.send(&AttachIn::Resize(PtySize { rows, cols }));
     }
 

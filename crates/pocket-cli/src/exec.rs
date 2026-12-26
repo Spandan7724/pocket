@@ -74,7 +74,7 @@ impl Output {
         }
     }
 
-    fn pass(&mut self, to: usize, data: Vec<u8>, w: &mut impl Write) {
+    fn pass(&mut self, to: usize, data: Vec<u8>, w: &mut impl Write) -> std::io::Result<()> {
         let data = match self.of[to] {
             Some(i) => {
                 let (data, held) = self.filters[i].feed(&data);
@@ -83,29 +83,29 @@ impl Output {
             }
             None => data,
         };
-        let _ = w.write_all(&data);
-        let _ = w.flush();
+        w.write_all(&data)?;
+        w.flush()
     }
 
-    fn end(&mut self, out: &mut impl Write, err: &mut impl Write) {
+    fn end(&mut self, out: &mut impl Write, err: &mut impl Write) -> std::io::Result<()> {
         let (mut ends, of) = (self.filters.iter_mut().map(Osc52::finish), self.of);
         if of[0].is_some() {
-            let _ = out.write_all(ends.next().unwrap_or_default());
-            let _ = out.flush();
+            out.write_all(ends.next().unwrap_or_default())?;
+            out.flush()?;
         }
-        let _ = err.write_all(ends.next().unwrap_or_default());
+        err.write_all(ends.next().unwrap_or_default())?;
         if self.blocked && of[1].is_some() {
-            let _ = err.write_all(
+            err.write_all(
                 b"\r\x1b[2m\xc2\xb7 the VM wanted to set your clipboard; [ui] clipboard_osc52 \
                   in config.toml does not allow it here\x1b[0m\r\n",
-            );
+            )?;
         }
-        let _ = err.flush();
+        err.flush()
     }
 }
 
 /// `own`: the VM is there for this command only, so it ends when the terminal closes.
-pub fn run(uds: &Path, exec_id: u64, tty: bool, own: bool) -> Result<u8> {
+pub fn run(uds: &Path, pid: u32, exec_id: u64, tty: bool, own: bool) -> Result<u8> {
     let stream = vsock::open(uds, &StreamOpen::ExecIo { exec_id })?;
     let w = Arc::new(Mutex::new(
         stream.try_clone().map_err(|e| CliError::io("exec", e))?,
@@ -117,6 +117,7 @@ pub fn run(uds: &Path, exec_id: u64, tty: bool, own: bool) -> Result<u8> {
     };
     let set = hold_signals();
     let w2 = w.clone();
+    let vsock_uds = uds.to_path_buf();
     std::thread::spawn(move || {
         loop {
             let mut sig = 0;
@@ -124,14 +125,25 @@ pub fn run(uds: &Path, exec_id: u64, tty: bool, own: bool) -> Result<u8> {
             if unsafe { libc::sigwait(&set, &mut sig) } != 0 {
                 return;
             }
-            let msg = if sig == libc::SIGWINCH {
+            if sig == libc::SIGWINCH {
                 let (rows, cols) = term::size();
-                ExecIn::Resize(PtySize { rows, cols })
-            } else {
-                ExecIn::Signal(sig)
-            };
-            if send(&mut *w2.lock().unwrap(), &msg).is_err() {
-                return;
+                if let Ok(mut writer) = w2.try_lock() {
+                    let _ = send(&mut *writer, &ExecIn::Resize(PtySize { rows, cols }));
+                }
+                continue;
+            }
+            // A command that never reads stdin may block the entire data stream.
+            let sent = crate::client::Client::connect_existing().is_some_and(|mut c| {
+                c.request(pocket_proto::rpc::Request::ExecSignal {
+                    vsock_uds: vsock_uds.clone(),
+                    pid,
+                    exec_id,
+                    signal: sig,
+                })
+                .is_ok()
+            });
+            if !sent && let Ok(mut writer) = w2.try_lock() {
+                let _ = send(&mut *writer, &ExecIn::Signal(sig));
             }
             if own && sig == libc::SIGHUP {
                 std::process::exit(128 + libc::SIGHUP);
@@ -174,10 +186,14 @@ pub fn run(uds: &Path, exec_id: u64, tty: bool, own: bool) -> Result<u8> {
                 if tty {
                     alt.feed(&d);
                 }
-                output.pass(0, d, &mut out);
+                output
+                    .pass(0, d, &mut out)
+                    .map_err(|e| CliError::io("write stdout", e))?;
             }
             Ok(Some(ExecOut::Stderr(d))) => {
-                output.pass(1, d, &mut err);
+                output
+                    .pass(1, d, &mut err)
+                    .map_err(|e| CliError::io("write stderr", e))?;
             }
             Ok(Some(ExecOut::Exited(st))) => break Ok(st.code().clamp(0, 255) as u8),
             Ok(None) => {
@@ -190,6 +206,17 @@ pub fn run(uds: &Path, exec_id: u64, tty: bool, own: bool) -> Result<u8> {
             Err(e) => break Err(CliError::new("guest", 8, format!("exec stream: {e}"))),
         }
     };
-    output.end(&mut out, &mut err);
+    output
+        .end(&mut out, &mut err)
+        .map_err(|e| CliError::io("finish command output", e))?;
     end
+}
+
+#[test]
+fn a_full_output_is_an_error() {
+    let mut full = std::fs::File::options()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    assert!(Output::new().pass(0, vec![1], &mut full).is_err());
 }

@@ -975,6 +975,12 @@ fn run(cli: Cli) -> Result<u8> {
         Cmd::Init { force } => {
             let cwd = std::env::current_dir().map_err(|e| CliError::io("current directory", e))?;
             let root = repo_root(&cwd).unwrap_or(cwd);
+            if vm::around_home(&root) {
+                return Err(
+                    CliError::usage("cannot initialize your home or an enclosing folder")
+                        .hint("run pocket init in a project directory"),
+                );
+            }
             let path = root.join(project::FILE);
             if path.exists() && !force {
                 return Err(CliError::new(
@@ -1027,6 +1033,13 @@ fn run(cli: Cli) -> Result<u8> {
                     println!("pocketd is not running; the next command starts it");
                 }
                 Ok(0)
+            }
+            DaemonCmd::Status if j => {
+                let c = Client::connect_existing();
+                json(
+                    &serde_json::json!({"running":c.is_some(),"version":c.as_ref().map(|c|&c.daemon_version),"socket":client::socket_path()}),
+                );
+                Ok(u8::from(c.is_none()))
             }
             DaemonCmd::Status => match Client::connect_existing() {
                 Some(c) => {
@@ -1154,7 +1167,11 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
             if tty && let Ok(t) = std::env::var("TERM") {
                 env.push(("TERM".to_string(), t));
             }
-            let Response::ExecStarted { exec_id, vsock_uds } = c.request(Request::Exec {
+            let Response::ExecStarted {
+                exec_id,
+                vsock_uds,
+                pid,
+            } = c.request(Request::Exec {
                 pocket: p,
                 argv: command,
                 env,
@@ -1166,7 +1183,7 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
             else {
                 return Err(CliError::new("internal", 70, "unexpected reply"));
             };
-            exec::run(&vsock_uds, exec_id, tty, false)
+            exec::run(&vsock_uds, pid, exec_id, tty, false)
         }
         Cmd::Sessions { pocket } => {
             let p = resolve_pocket(c, &pocket)?;
@@ -1609,6 +1626,7 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
             Ok(0)
         }
         Cmd::Rm { pockets, force } => {
+            let mut removed = Vec::new();
             for p in pockets {
                 let vm = whole_pocket(c, &p)?;
                 let p = vm.name;
@@ -1624,7 +1642,12 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
                 c.request(Request::Remove { pocket: vm.id })?;
                 if !j {
                     println!("removed {p}");
+                } else {
+                    removed.push(p);
                 }
+            }
+            if j {
+                json(&serde_json::json!({"removed":removed}));
             }
             Ok(0)
         }
@@ -1877,7 +1900,11 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
                     println!("added {} to {}", hosts.join(", "), path.display());
                 }
             }
-            if !j {
+            if j {
+                json(
+                    &serde_json::json!({"pocket":p,"allowed":hosts,"once":once,"project":project}),
+                );
+            } else {
                 println!(
                     "allowed {} for {p}{}",
                     hosts.join(", "),
@@ -2135,11 +2162,26 @@ fn config_pull(c: &mut Client, pocket: &str, yes: bool, j: bool) -> Result<u8> {
 fn main() -> ExitCode {
     term::mute_signal_default(libc::SIGPIPE);
     let cli = Cli::parse();
+    let json_errors = cli.json;
+    let is_run = matches!(cli.cmd, Some(Cmd::Run(_)));
+    if !is_run && !matches!(cli.cmd, Some(Cmd::Exec { .. })) {
+        // SAFETY: use normal pipeline termination for non-streaming CLI output.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
+    }
     match run(cli) {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
-            let exit = e.exit;
-            eprintln!("{:?}", miette::Report::new(e));
+            let exit = if is_run { 125 } else { e.exit };
+            if json_errors {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"error":{"code":e.code,"message":e.message,"hint":e.hint,"exit":exit}})
+                );
+            } else {
+                eprintln!("{:?}", miette::Report::new(e));
+            }
             ExitCode::from(exit)
         }
     }

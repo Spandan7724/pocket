@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::guest::{ExitStatus, SessionInfo};
 
 /// Bump on every incompatible change to the types in this module.
-pub const RPC_VERSION: u32 = 13;
+pub const RPC_VERSION: u32 = 14;
 /// In `pocketd.lock` while a pocketd that was told to stop finishes writing files.
 pub const ENDING: &[u8] = b"ending\n";
 pub const MAX_RPC_FRAME: usize = 16 << 20;
@@ -337,6 +337,12 @@ pub enum Request {
         pocket: String,
     },
     /// Starts a one-shot process; the client then opens `ExecIo` on `vsock_uds`.
+    ExecSignal {
+        vsock_uds: PathBuf,
+        pid: u32,
+        exec_id: u64,
+        signal: i32,
+    },
     Exec {
         pocket: String,
         argv: Vec<String>,
@@ -553,6 +559,7 @@ pub enum Response {
         terminals: u32,
     },
     ExecStarted {
+        pid: u32,
         exec_id: u64,
         vsock_uds: PathBuf,
     },

@@ -21,6 +21,7 @@ pub enum Held {
     /// A clipboard write waiting for the user's yes (the full sequence).
     Ask(Vec<u8>),
     Blocked(usize),
+    TooLarge,
 }
 
 fn cancels(b: u8) -> bool {
@@ -251,7 +252,7 @@ impl Osc52 {
         self.view(0, b, self.held.len() - 1);
         if self.now.term.iter().any(Term::open) {
             if self.held.len() > MAX {
-                self.notes.push(Held::Blocked(self.held.len()));
+                self.notes.push(Held::TooLarge);
                 self.drop_held();
                 self.skip = true;
             }

@@ -252,7 +252,7 @@ async fn handle(c: &Arc<Conn>, id: u64, op: Op) -> R<Value> {
             let env = env.into_iter().collect();
             let argv = api::argv(command);
             let cwd = cwd.transpose()?;
-            let (exec_id, _) = d.exec(&live.id, argv, env, cwd, None, None, root).await?;
+            let (exec_id, ..) = d.exec(&live.id, argv, env, cwd, None, None, root).await?;
             run(c, id, live, exec_id, stdin, keep_running).await?
         }
         Op::Input { to, data, end } => {

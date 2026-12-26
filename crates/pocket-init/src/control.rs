@@ -135,12 +135,45 @@ fn sealed() -> Result<(), GuestError> {
     Ok(())
 }
 
+fn hosts_text(old: &str, hostname: &str, previous: &str) -> String {
+    let previous = format!("127.0.1.1 {}", previous.trim());
+    let mut hosts =
+        format!("127.0.0.1 localhost\n127.0.1.1 {hostname}\n::1 localhost ip6-localhost\n");
+    for line in old.split_inclusive('\n') {
+        if ![
+            "127.0.0.1 localhost",
+            "::1 localhost ip6-localhost",
+            &previous,
+        ]
+        .contains(&line.trim_end())
+        {
+            hosts.push_str(line);
+        }
+    }
+    hosts
+}
+
+#[test]
+fn custom_hosts_survive_identity_changes() {
+    let a = hosts_text("127.0.1.1 old\n10.1.2.3 mine\n", "new", "old\n");
+    assert!(a.contains("10.1.2.3 mine") && !a.contains("old"));
+    assert_eq!(hosts_text(&a, "new", "new"), a);
+}
+
 fn set_identity(hostname: &str, machine_id: &str) -> Result<(), GuestError> {
     sys::sethostname(hostname).map_err(io_err("sethostname"))?;
-    let hosts = format!("127.0.0.1 localhost\n127.0.1.1 {hostname}\n::1 localhost ip6-localhost\n");
+    let previous = fs::read_to_string("/etc/hostname").unwrap_or_default();
+    match fs::read_to_string("/etc/hosts") {
+        Ok(old) => {
+            let _ = fs::write("/etc/hosts", hosts_text(&old, hostname, &previous));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let _ = fs::write("/etc/hosts", hosts_text("", hostname, &previous));
+        }
+        Err(e) => log!("read /etc/hosts: {e}"),
+    }
     let id = format!("{machine_id}\n");
     let files = [
-        ("/etc/hosts", hosts.as_str()),
         ("/etc/hostname", &format!("{hostname}\n")),
         ("/etc/machine-id", &id),
     ];

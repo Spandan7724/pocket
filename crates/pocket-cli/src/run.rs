@@ -61,7 +61,11 @@ fn inner(c: &mut Client, a: RunArgs, json: bool) -> Result<u8> {
     if tty && let Ok(t) = std::env::var("TERM") {
         env.push(("TERM".to_string(), t));
     }
-    let Response::ExecStarted { exec_id, vsock_uds } = c.request(Request::Exec {
+    let Response::ExecStarted {
+        exec_id,
+        vsock_uds,
+        pid,
+    } = c.request(Request::Exec {
         pocket: p.name.clone(),
         argv: argv(a.command),
         env,
@@ -73,7 +77,7 @@ fn inner(c: &mut Client, a: RunArgs, json: bool) -> Result<u8> {
     else {
         return Err(CliError::new("internal", 70, "unexpected reply"));
     };
-    let code = exec::run(&vsock_uds, exec_id, tty, true);
+    let code = exec::run(&vsock_uds, pid, exec_id, tty, true);
     if a.keep {
         let n = &p.name;
         eprintln!("kept as {n}: `pocket attach {n}` opens it, `pocket rm {n}` deletes it");

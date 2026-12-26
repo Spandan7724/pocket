@@ -242,9 +242,15 @@ fn fresh_paste() -> bool {
 }
 
 /// Clipboard writes become OSC 52 on the controlling terminal (the host decides).
-fn copy_to_host() -> io::Result<ExitCode> {
-    let mut data = Vec::new();
-    io::stdin().read_to_end(&mut data)?;
+fn copy_to_host(text: Option<String>) -> io::Result<ExitCode> {
+    let data = match text {
+        Some(t) => t.into_bytes(),
+        None => {
+            let mut data = Vec::new();
+            io::stdin().read_to_end(&mut data)?;
+            data
+        }
+    };
     let mut tty = std::fs::OpenOptions::new().write(true).open("/dev/tty")?;
     write!(tty, "\x1b]52;c;{}\x07", b64(&data))?;
     Ok(ExitCode::SUCCESS)
@@ -271,7 +277,19 @@ fn clipboard(tool: &str, args: &[String]) -> io::Result<ExitCode> {
         _ => (has(&["-o", "-out"]), value(&["-t", "-target"])),
     };
     if !reading {
-        return copy_to_host();
+        let mut rest = args;
+        while let Some(a) = rest.first() {
+            match a.as_str() {
+                "--" => {
+                    rest = &rest[1..];
+                    break;
+                }
+                "-t" | "--type" | "-s" | "--seat" => rest = rest.get(2..).unwrap_or_default(),
+                _ if a.starts_with('-') => rest = &rest[1..],
+                _ => break,
+            }
+        }
+        return copy_to_host((tool == "wl-copy" && !rest.is_empty()).then(|| rest.join(" ")));
     }
     match ty {
         Some("TARGETS") => {

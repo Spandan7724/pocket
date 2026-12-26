@@ -226,7 +226,10 @@ pub fn parse(path: &Path, text: &str) -> Result<Project> {
         p.default_session = Some(string(path, "sandbox.default_session", v)?);
     }
     if let Some(v) = get("agents", "sync_config") {
-        p.sync_config = Some(!strings(path, "agents.sync_config", v)?.is_empty());
+        p.sync_config = Some(match v.as_bool() {
+            Some(on) => on,
+            None => !strings(path, "agents.sync_config", v)?.is_empty(),
+        });
     }
     if get("agents", "install").is_some() {
         p.notes
@@ -551,6 +554,12 @@ mod tests {
 
     #[test]
     fn schema_and_hints() {
+        assert_eq!(
+            p("version=1\n[agents]\nsync_config=true")
+                .unwrap()
+                .sync_config,
+            Some(true)
+        );
         let ok = p(r#"version = 1
 [sandbox]
 preset = "base"
