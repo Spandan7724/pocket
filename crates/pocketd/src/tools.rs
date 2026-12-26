@@ -97,7 +97,7 @@ const DOCKER: &str = include_str!("../../../guest/tools/docker.sh");
 
 const NPM: &str = include_str!("../../../guest/tools/npm.sh");
 
-const CLEANUP: &str = "rm -rf ~/.npm ~/.cache ~/.claude/downloads ~/.codex/tmp";
+const CLEANUP: &str = "rm -rf ~/.npm ~/.cache ~/.claude/downloads ~/.claude.json ~/.claude/.credentials.json ~/.codex/tmp";
 
 /// Left out: what belongs to one VM (names, ids, DNS, git settings pocket adds at boot), mount points and caches.
 const EXPORT: &str = "cd /run/pocket/disk/root/upper && tar --numeric-owner --xattrs \

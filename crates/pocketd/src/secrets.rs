@@ -463,7 +463,10 @@ pub fn new_info(req: &SecretAdd, storage: &str) -> R<SecretInfo> {
         name: req.name.clone(),
         provider,
         kind,
-        hosts,
+        hosts: hosts
+            .iter()
+            .map(|h| pocket_net::policy::normalize_host(h))
+            .collect(),
         env,
         header: req.header.clone(),
         storage: storage.to_string(),

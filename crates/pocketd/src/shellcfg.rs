@@ -124,6 +124,22 @@ fn walk(home: &Path, rel: &str, known: &[String], total: &mut usize, out: &mut V
         }
         return;
     }
+    if rel.starts_with(".config/zsh/")
+        && ![
+            ".zsh",
+            ".zshrc",
+            ".zprofile",
+            ".zlogin",
+            ".zshenv",
+            ".zlogout",
+            ".sh",
+            ".zsh-theme",
+        ]
+        .iter()
+        .any(|suffix| rel.ends_with(suffix))
+    {
+        return;
+    }
     if history(rel)
         || !meta.is_file()
         || meta.len() > MAX_FILE
@@ -254,6 +270,18 @@ fn secret_in(line: &str, vars: bool, only_shape: bool, known: &[String]) -> Opti
     if only_shape {
         return shaped.then(|| "a key".into());
     }
+    if keys::in_address(line) && line.contains('?') {
+        return Some("URL credential".into());
+    }
+    for (name, _) in line.match_indices("=(") {
+        let var = line[..name]
+            .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap_or("");
+        if keys::secret_name(var) {
+            return Some(var.into());
+        }
+    }
     let mut last = None;
     let words = words(line);
     for (n, w) in words.iter().enumerate() {
@@ -274,6 +302,15 @@ fn secret_in(line: &str, vars: bool, only_shape: bool, known: &[String]) -> Opti
             }
         }
         let next = words.get(n + 1).map(String::as_str).unwrap_or("");
+        if matches!(w.as_str(), "-u" | "--user") && next.contains(':')
+            || w.starts_with("-p")
+                && words
+                    .iter()
+                    .any(|s| matches!(s.as_str(), "mysql" | "mariadb" | "sshpass"))
+            || w == "-v" && keys::secret_var(next)
+        {
+            return Some("credential".into());
+        }
         // fish: set -gx NAME VALUE…
         if w == "set" && n + 1 < words.len() {
             let mut rest = words[n + 1..].iter().skip_while(|w| w.starts_with('-'));
@@ -559,6 +596,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn shell_credentials_are_omitted() {
+        for line in [
+            "alias a='curl -u me:HIDDENabc123 x'",
+            "alias a='mysql -pHIDDENabc123 db'",
+            "export HOOK='https://a.example/?api_key=HIDDENabc123'",
+            "API_TOKENS=(HIDDENabc123 other)",
+            "printf -v API_TOKEN %s HIDDENabc123",
+        ] {
+            assert!(
+                !cleaned(".bashrc", line).0.contains("HIDDENabc123"),
+                "{line}"
+            );
+        }
+    }
     #[test]
     fn ordinary_settings_stay_as_they_are() {
         let t = r#"export EDITOR=nvim PATH="$HOME/bin:$PATH"

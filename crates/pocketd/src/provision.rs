@@ -29,6 +29,15 @@ pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
         .create_new(true)
         .mode(0o600)
         .open(&tmp)?;
+    if let Ok(meta) = path.symlink_metadata() {
+        use std::os::unix::fs::PermissionsExt;
+        if !meta.is_file() {
+            return Err(std::io::Error::other("expected a regular settings file"));
+        }
+        f.set_permissions(std::fs::Permissions::from_mode(
+            0o600 | (meta.permissions().mode() & 0o100),
+        ))?;
+    }
     f.write_all(data)?;
     f.sync_all()?;
     std::fs::rename(&tmp, path)

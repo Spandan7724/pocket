@@ -800,13 +800,14 @@ impl Daemon {
             crate::templates::templates_enabled() && req.share.is_empty() && net_mode != "full";
         let base_key = crate::templates::base_key(self, &layers, shape, account.as_ref());
         // Between commits there is no state to come back to in a repository without any.
-        let cacheable = repo.as_ref().is_none_or(|r| r.head.is_some());
+        let cacheable = req.env.is_empty() && repo.as_ref().is_none_or(|r| r.head.is_some());
         // A template holds the secrets that were included when it was made, and a repository or not.
         let kind = if repo.is_some() { "git" } else { "plain" };
         let at = [
             &[
                 project_path.clone().unwrap_or_else(|| "/work".into()),
                 kind.into(),
+                "isolated-env-v1".into(),
             ][..],
             &included,
         ]

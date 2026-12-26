@@ -89,6 +89,14 @@ const RISKY: &[&str] = &[
     "permissions",
     "notify",
     "otelHeadersHelper",
+    "approval_policy",
+    "sandbox_mode",
+    "allowed-tools",
+    "bypassPermissions",
+    "permissionMode",
+    "dangerouslyDisableSandbox",
+    "skipDangerousModePermissionPrompt",
+    "allowAllTools",
 ];
 
 /// The same, but only as names in a settings file: in instructions they are ordinary words.
@@ -131,7 +139,10 @@ fn is_code(rel: &str) -> bool {
         let end = r.rsplit_once('.').map_or("", |(_, e)| e);
         r == "package.json" || ["js", "ts", "mjs", "cjs", "mts", "cts", "jsx", "tsx"].contains(&end)
     });
-    opencode || CODE.iter().any(|c| rel.starts_with(c))
+    rel.starts_with(".codex/rules/")
+        || rel.contains("/skills/")
+        || opencode
+        || CODE.iter().any(|c| rel.starts_with(c))
 }
 
 fn synced(rel: &str) -> bool {
@@ -159,6 +170,10 @@ fn walk(
     let Ok(meta) = std::fs::symlink_metadata(&p) else {
         return;
     };
+    if meta.is_symlink() {
+        big.push(rel.to_string());
+        return;
+    }
     if meta.is_dir() {
         let Ok(rd) = std::fs::read_dir(&p) else {
             return;
@@ -650,7 +665,14 @@ pub async fn copy_in(
     };
     let mut without: Vec<(&str, Without)> = vec![];
     for rel in &big {
-        without.push((rel, Err("it is too large")));
+        without.push((
+            rel,
+            Err(if home.join(rel).is_symlink() {
+                "it is a symbolic link"
+            } else {
+                "it is too large"
+            }),
+        ));
     }
     for (rel, data, mode) in &files {
         let mut names = vec![];
@@ -752,18 +774,18 @@ fn restore(
     back: &[(String, String)],
     mask: &[(String, String)],
 ) -> Result<String, String> {
-    let mut text = guest.to_string();
-    for (ph, real) in back {
-        if text.contains(ph.as_str()) {
-            text = text.replace(ph.as_str(), real);
-        }
-    }
+    let text = guest;
     let host = host.unwrap_or("");
+    let placeholder = |s: &str| back.iter().any(|(ph, _)| !ph.is_empty() && s.contains(ph));
     if !is_json(rel) && !rel.ends_with(".toml") {
-        return restore_lines(rel, &text, host, mask);
+        // In free text there is no stable field that binds a login to its use.
+        if placeholder(text) {
+            return Err(LOST.into());
+        }
+        return restore_lines(rel, text, host, mask);
     }
-    if !text.contains(REDACTED) {
-        return Ok(text);
+    if !text.contains(REDACTED) && !placeholder(text) {
+        return Ok(text.to_owned());
     }
     // Only values that were hidden on the way in, each at its own place.
     let mut known: BTreeMap<Vec<String>, (String, String)> = BTreeMap::new();
@@ -773,7 +795,10 @@ fn restore(
             return None;
         }
         let part = mask.iter().fold(v.to_string(), |t, (r, w)| t.replace(r, w));
-        if secret(at, before, v, &[]) || secret(at, before, &part, &[]) {
+        if back.iter().any(|(_, real)| real == v)
+            || secret(at, before, v, &[])
+            || secret(at, before, &part, &[])
+        {
             known.insert(at.to_vec(), (REDACTED.into(), v.to_string()));
         } else if part != v {
             known.insert(at.to_vec(), (part, v.to_string()));
@@ -789,6 +814,14 @@ fn restore(
     }
     let mut ok = true;
     let mut put_back = |at: &[String], _: Option<&str>, v: &str| {
+        if placeholder(v) {
+            let original = known.get(at).map(|(_, original)| original);
+            let matches = back
+                .iter()
+                .any(|(ph, real)| ph == v && Some(real) == original);
+            ok &= matches;
+            return original.cloned();
+        }
         if !v.contains(REDACTED) {
             return None;
         }
@@ -798,7 +831,7 @@ fn restore(
     };
     let out = if is_json(rel) {
         let mut g: serde_json::Value =
-            serde_json::from_str(&text).map_err(|_| "invalid JSON".to_string())?;
+            serde_json::from_str(text).map_err(|_| "invalid JSON".to_string())?;
         visit_json(&mut g, &mut vec![], None, &mut put_back);
         serde_json::to_string_pretty(&g).unwrap() + "\n"
     } else {
@@ -806,7 +839,7 @@ fn restore(
         visit_toml(g.as_table_mut(), &mut vec![], &mut put_back);
         g.to_string()
     };
-    if ok && !out.contains(REDACTED) {
+    if ok && !out.contains(REDACTED) && !placeholder(&out) {
         return Ok(out);
     }
     Err(LOST.into())
@@ -1111,7 +1144,16 @@ pub async fn pull(
     let mut changes = vec![];
     let mut pending: Vec<(String, String)> = vec![];
     for (rel, data) in files {
-        let host = std::fs::read(home.join(&rel)).ok();
+        let dest = home.join(&rel);
+        let linked = dest
+            .ancestors()
+            .take_while(|p| *p != home)
+            .any(Path::is_symlink);
+        let host = if linked {
+            None
+        } else {
+            std::fs::read(&dest).ok()
+        };
         let host_text = host
             .as_deref()
             .map(|h| String::from_utf8_lossy(h).into_owned());
@@ -1128,16 +1170,25 @@ pub async fn pull(
         let commented = host_text
             .as_deref()
             .is_some_and(|h| loses_comments(&rel, h, &repl));
-        let (content, blocked) = match restore(&rel, &gtext, host_text.as_deref(), &back, &mask) {
-            Ok(c) if commented => (
-                c,
-                Some("has comments on the host, which would be lost; edit it there".to_string()),
-            ),
-            Ok(c) if clean(&rel, c.as_bytes(), &mask, true, &mut vec![]) == Err(TANGLED) => {
-                (gtext.clone(), Some(TANGLED.to_string()))
+        let (content, blocked) = if linked {
+            (
+                gtext.clone(),
+                Some("a symbolic link on the host would be replaced or followed".into()),
+            )
+        } else {
+            match restore(&rel, &gtext, host_text.as_deref(), &back, &mask) {
+                Ok(c) if commented => (
+                    c,
+                    Some(
+                        "has comments on the host, which would be lost; edit it there".to_string(),
+                    ),
+                ),
+                Ok(c) if clean(&rel, c.as_bytes(), &mask, true, &mut vec![]) == Err(TANGLED) => {
+                    (gtext.clone(), Some(TANGLED.to_string()))
+                }
+                Ok(c) => (c, None),
+                Err(why) => (gtext.clone(), Some(why)),
             }
-            Ok(c) => (c, None),
-            Err(why) => (gtext.clone(), Some(why)),
         };
         if host_text.as_deref() == Some(content.as_str()) {
             continue;
@@ -1149,10 +1200,15 @@ pub async fn pull(
         {
             continue;
         }
-        let sha = Sha256::digest(content.as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let mut hash = Sha256::new();
+        hash.update(
+            host.as_deref()
+                .map_or(u64::MAX, |b| b.len() as u64)
+                .to_le_bytes(),
+        );
+        hash.update(host.as_deref().unwrap_or_default());
+        hash.update(content.as_bytes());
+        let sha = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
         // Shown to the user: both sides normalised and every secret masked the same way.
         // What does not parse strictly is shown word for word, comments included.
         let show = |t: &str, host: bool| {
@@ -1617,6 +1673,28 @@ tokens = ["HIDDEN-list"]
         assert!(restore(".codex/config.toml", &moved, Some(host), &[], &[]).is_err());
         let sent = format!("[a]\nenv = {{ API_KEY = \"x{REDACTED}\" }}\n");
         assert!(restore(".codex/config.toml", &sent, Some(host), &[], &[]).is_err());
+    }
+
+    #[test]
+    fn login_must_stay_in_its_original_field() {
+        let keys = vec![("FAKE_PLACEHOLDER".into(), "dummy-real".into())];
+        let h = Some(r#"{"a":"dummy-real"}"#);
+        for g in [
+            r#"{"b":"FAKE_PLACEHOLDER"}"#,
+            r#"{"a":"url/FAKE_PLACEHOLDER"}"#,
+            r#"{"FAKE_PLACEHOLDER":true}"#,
+        ] {
+            assert!(restore("x.json", g, h, &keys, &[]).is_err());
+        }
+        assert!(restore("CLAUDE.md", "link/FAKE_PLACEHOLDER", None, &keys, &[]).is_err());
+        for (path, s) in [
+            (".codex/config.toml", "approval_policy='never'"),
+            (".codex/rules/a.rules", "allow"),
+            (".claude/skills/a/run.sh", "echo ok"),
+            (".claude/agents/a.md", "permissionMode: bypassPermissions"),
+        ] {
+            assert!(!marks(path, None, s).is_empty());
+        }
     }
 
     #[test]
