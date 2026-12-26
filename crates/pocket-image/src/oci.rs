@@ -625,6 +625,25 @@ impl ImageStore {
         }
     }
 
+    /// A registry cache can be shared by several daemons. Only remove a build
+    /// while holding its own image lock.
+    pub fn drop_unfinished(dir: &Path) {
+        for item in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = item.file_name();
+            let Some(hex) = name.to_str().and_then(|n| n.strip_suffix(".build")) else {
+                continue;
+            };
+            if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            if let Ok(lock) = File::open(item.path().with_extension("lock"))
+                && lock.try_lock().is_ok()
+            {
+                let _ = fs::remove_dir_all(item.path());
+            }
+        }
+    }
+
     fn sources(&self, r: &Reference) -> Vec<Source> {
         if r.registry == HUB_REGISTRY && !self.docker_hub.is_empty() {
             self.docker_hub.iter().map(|s| Source::parse(s)).collect()
@@ -698,6 +717,16 @@ impl ImageStore {
         let lock = out.with_extension("lock");
         let lock = File::create(&lock).map_err(io_err(lock.display().to_string()))?;
         lock.lock().map_err(io_err("lock the image"))?;
+        let work = out.with_extension("build");
+        struct WorkingDir(PathBuf);
+        impl Drop for WorkingDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _ = fs::remove_dir_all(&work);
+        fs::create_dir(&work).map_err(io_err(work.display().to_string()))?;
+        let _cleanup = WorkingDir(work.clone());
         let env = env_path(&out);
         if !valid_env(&out)
             && let Some(c) = m.config.as_ref()
@@ -705,7 +734,7 @@ impl ImageStore {
             if c.size > MAX_CONFIG {
                 return Err(ImageError::Manifest("image config exceeds 4 MiB".into()));
             }
-            let blob = self.blobs_dir.join(digest_hex(&c.digest)?);
+            let blob = work.join(digest_hex(&c.digest)?);
             reg.blob(c, &blob)?;
             let text = fs::read(&blob).map_err(io_err(blob.display().to_string()))?;
             let _ = fs::remove_file(&blob);
@@ -727,11 +756,6 @@ impl ImageStore {
                 cache_hit: true,
             });
         }
-        let work = self
-            .images_dir
-            .join(format!("{}.build", &digest_hex(&digest)?[..16]));
-        let _ = fs::remove_dir_all(&work);
-        fs::create_dir_all(&work).map_err(io_err(work.display().to_string()))?;
         let result = (|| {
             let mut tars = vec![];
             let mut remaining = 16u64 << 30;
@@ -751,7 +775,7 @@ impl ImageStore {
                     t if t.ends_with(".tar") || t.ends_with("tar") => false,
                     t => return Err(ImageError::MediaType(t.into())),
                 };
-                let blob = self.blobs_dir.join(digest_hex(&l.digest)?);
+                let blob = work.join(digest_hex(&l.digest)?);
                 if !blob.metadata().is_ok_and(|m| m.len() == l.size) {
                     progress(&format!(
                         "layer {}/{}: {} ({:.1} MiB)",
@@ -790,12 +814,7 @@ impl ImageStore {
             build_erofs_from_tar(&self.mkfs_erofs, &merged, &made)?;
             durable_rename(&made, &out).map_err(io_err(out.display().to_string()))
         })();
-        let _ = fs::remove_dir_all(&work);
         result?;
-        // The image has it all now.
-        for l in &m.layers {
-            let _ = fs::remove_file(self.blobs_dir.join(digest_hex(&l.digest)?));
-        }
         Ok(PulledImage {
             digest,
             path: out,

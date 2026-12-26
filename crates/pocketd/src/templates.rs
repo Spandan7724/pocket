@@ -610,6 +610,10 @@ pub fn touch_disk(disk: &Path) {
 
 /// Removes what a pocketd that ended in the middle of its work left behind.
 pub fn drop_unfinished(d: &Daemon) {
+    let images =
+        crate::presets::cache_dir().map_or_else(|| d.paths.images(), |p| p.join("registry"));
+    pocket_image::oci::ImageStore::drop_unfinished(&images);
+    let records = d.db(|s| s.templates()).ok();
     for f in std::fs::read_dir(d.paths.templates())
         .into_iter()
         .flatten()
@@ -618,6 +622,16 @@ pub fn drop_unfinished(d: &Daemon) {
     {
         let name = f.file_name().unwrap_or_default().to_string_lossy();
         if name.contains(".tmp-") && f.is_dir() {
+            let _ = std::fs::remove_dir_all(&f);
+        } else if let Some(key) = name.strip_prefix("snap-")
+            && key.len() == 20
+            && key.bytes().all(|b| b.is_ascii_hexdigit())
+            && records
+                .as_ref()
+                .is_some_and(|rows| rows.iter().all(|r| r.key != key))
+            && let Some(t) = read(d, key)
+            && matches!(t.meta.kind.as_str(), "base" | "project")
+        {
             let _ = std::fs::remove_dir_all(&f);
         } else if name.ends_with(".tmp") {
             let _ = std::fs::remove_file(&f);
@@ -674,7 +688,14 @@ pub fn publish_disk(
     } else if mark.exists() {
         std::fs::remove_file(&mark)?;
     }
-    std::fs::rename(tmp, disk)
+    for file in [tmp, &logins_file(disk)] {
+        std::fs::File::open(file)?.sync_all()?;
+    }
+    if incomplete {
+        std::fs::File::open(mark)?.sync_all()?;
+    }
+    std::fs::rename(tmp, disk)?;
+    std::fs::File::open(disk.parent().unwrap())?.sync_all()
 }
 
 pub fn logins_in(disk: &Path) -> R<Vec<crate::logins::Given>> {

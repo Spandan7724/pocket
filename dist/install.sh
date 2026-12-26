@@ -5,7 +5,8 @@
 #   sh install.sh pocketvm-@VERSION@-x86_64-linux.tar.gz
 # Everything goes to PREFIX (~/.local): bin/pocket, bin/pocketd and lib/pocket.
 # Delete those three to remove it. Your VMs are in ~/.local/share/pocket and the settings in
-# ~/.config/pocket: they stay until you delete them, too.
+# ~/.config/pocket. Logs and cache are in ~/.local/state/pocket and ~/.cache/pocket.
+# These folders stay until you delete them, too.
 set -eu
 
 URL=@URL@
@@ -53,11 +54,12 @@ main() {
   [ "$(uname -s)" = Linux ] || fail "this is for Linux"
   arch=$(uname -m)
   [ "$arch" = x86_64 ] || fail "there is no ready-made pocket for $arch, only for x86_64"
-  for t in tar gzip sha256sum install mktemp; do has $t || fail "$t is missing"; done
+  for t in tar gzip sha256sum mktemp mv ln sync; do has $t || fail "$t is missing"; done
   prefix=${PREFIX:-$HOME/.local}
   name=pocketvm-$VERSION-$arch-linux
   tmp=$(mktemp -d)
-  trap 'rm -rf "$tmp"' EXIT
+  stage=
+  trap 'rm -rf "$tmp"; if [ -n "$stage" ]; then rm -rf "$stage"; fi' EXIT
   trap 'exit 1' HUP INT TERM
 
   if [ $# -gt 0 ]; then
@@ -81,14 +83,30 @@ main() {
   sum=$(sha256sum < "$file")
   [ "${sum%% *}" = "$SHA256_x86_64" ] ||
     fail "$file is not pocket $VERSION as it was released; nothing was installed"
-  tar -xzf "$file" -C "$tmp"
-
-  # Moved into place, as the old version may be running.
-  (cd "$tmp/$name" && find bin lib -type f) | while read -r f; do
-    mkdir -p "$(dirname "$prefix/$f")"
-    install -m "$([ -x "$tmp/$name/$f" ] && echo 755 || echo 644)" "$tmp/$name/$f" "$prefix/$f.new"
-    mv -f "$prefix/$f.new" "$prefix/$f"
+  # Every executable resolves its companion files beside its own real path.
+  # Publish a complete tree with one rename, even when TMPDIR is on another disk.
+  lib=$prefix/lib/pocket
+  mkdir -p "$prefix/bin" "$lib"
+  stage=$(mktemp -d "$lib/.install.XXXXXXXX")
+  tar -xzf "$file" -C "$stage"
+  tree=$stage/$name
+  for f in bin/pocket bin/pocketd lib/pocket/bin/cloud-hypervisor; do
+    [ -x "$tree/$f" ] || fail "missing program $f"
   done
+  [ -s "$tree/lib/pocket/kernel/vmlinux" ] || fail "missing kernel"
+  [ -s "$tree/lib/pocket/system.erofs" ] || fail "missing system image"
+  version=release-$SHA256_x86_64
+  ln -s "$version" "$stage/current"
+  for bin in pocket pocketd; do
+    ln -s "../lib/pocket/current/bin/$bin" "$stage/$bin"
+  done
+  sync -f "$stage"
+  if [ ! -d "$lib/$version" ]; then mv -T "$tree" "$lib/$version"; fi
+  mv -Tf "$stage/current" "$lib/current"
+  for bin in pocket pocketd; do
+    mv -Tf "$stage/$bin" "$prefix/bin/$bin"
+  done
+  sync -f "$lib"
   [ -x "$prefix/bin/pocket" ] || fail "could not install to $prefix"
   say "pocket $VERSION is in $prefix/bin"
   # A pocketd that runs is still the old one, and the kernel and system it starts VMs with are
