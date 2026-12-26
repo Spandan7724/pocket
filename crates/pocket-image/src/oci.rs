@@ -627,19 +627,56 @@ impl ImageStore {
 
     /// A registry cache can be shared by several daemons. Only remove a build
     /// while holding its own image lock.
-    pub fn drop_unfinished(dir: &Path) {
+    pub fn drop_unfinished(dir: &Path, blobs: &Path) {
+        let digest = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        let mut legacy = std::collections::HashMap::new();
         for item in fs::read_dir(dir).into_iter().flatten().flatten() {
             let name = item.file_name();
-            let Some(hex) = name.to_str().and_then(|n| n.strip_suffix(".build")) else {
+            let Some(hex) = name
+                .to_str()
+                .and_then(|n| n.strip_suffix(".lock"))
+                .filter(|h| digest(h))
+            else {
                 continue;
             };
-            if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                continue;
-            }
-            if let Ok(lock) = File::open(item.path().with_extension("lock"))
+            // Earlier versions used only the first 16 digits. Skip ambiguous prefixes.
+            legacy
+                .entry(hex[..16].to_owned())
+                .and_modify(|p| *p = None)
+                .or_insert(Some(item.path()));
+            let work = item.path().with_extension("build");
+            if work.is_dir()
+                && let Ok(lock) = File::open(item.path())
                 && lock.try_lock().is_ok()
             {
-                let _ = fs::remove_dir_all(item.path());
+                let _ = fs::remove_dir_all(work);
+            }
+        }
+        for (prefix, path) in legacy {
+            let work = dir.join(format!("{prefix}.build"));
+            if work.is_dir()
+                && let Some(path) = path
+                && let Ok(lock) = File::open(path)
+                && lock.try_lock().is_ok()
+            {
+                let _ = fs::remove_dir_all(work);
+            }
+        }
+        // Legacy downloads had no per-blob lock. Leave recent work to older daemons.
+        for item in fs::read_dir(blobs).into_iter().flatten().flatten() {
+            let name = item.file_name();
+            if name
+                .to_str()
+                .and_then(|s| s.strip_suffix(".partial"))
+                .is_some_and(digest)
+                && let Ok(meta) = item.metadata()
+                && meta.is_file()
+                && let Ok(at) = meta.modified()
+                && at
+                    .elapsed()
+                    .is_ok_and(|age| age >= Duration::from_secs(86400))
+            {
+                let _ = fs::remove_file(item.path());
             }
         }
     }
@@ -862,6 +899,28 @@ pub fn pad_2m(p: &Path) -> Result<(), ImageError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abandoned_builds_are_removed_only_when_unlocked() {
+        let dir = std::env::temp_dir().join(format!("pocket-sweep-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let id = "a".repeat(64);
+        let work = dir.join(format!("{id}.build"));
+        let old = dir.join(format!("{}.build", &id[..16]));
+        fs::create_dir(&old).unwrap();
+        fs::create_dir(&work).unwrap();
+        let partial = dir.join(format!("{id}.partial"));
+        let file = File::create(&partial).unwrap();
+        let lock = File::create(dir.join(format!("{id}.lock"))).unwrap();
+        lock.lock().unwrap();
+        ImageStore::drop_unfinished(&dir, &dir);
+        assert!(work.exists() && old.exists() && partial.exists());
+        drop(lock);
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        ImageStore::drop_unfinished(&dir, &dir);
+        assert!(!work.exists() && !old.exists() && !partial.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     /// Such a connection gives no error, and whoever wants another image waits behind it.
     #[test]

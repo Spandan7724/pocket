@@ -619,7 +619,7 @@ pub fn touch_disk(disk: &Path) {
 pub fn drop_unfinished(d: &Daemon) {
     let images =
         crate::presets::cache_dir().map_or_else(|| d.paths.images(), |p| p.join("registry"));
-    pocket_image::oci::ImageStore::drop_unfinished(&images);
+    pocket_image::oci::ImageStore::drop_unfinished(&images, &d.paths.blobs());
     let records = d.db(|s| s.templates()).ok();
     for f in std::fs::read_dir(d.paths.templates())
         .into_iter()
