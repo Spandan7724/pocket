@@ -1607,3 +1607,29 @@ async fn what_was_put_into_a_request_is_looked_for_in_its_answer() {
     let (r, _) = ask("elsewhere.example", "x-own", "own-stand-in-1").await;
     assert_eq!(r.header("x-own"), Some("own-stand-in-1"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pending_renewals_are_saved_without_spending_the_old_token_again() {
+    let h = Home::new("pending");
+    let l = Arc::new(Logins::at(&h.0));
+    for (agent, id, first) in all_four(&h) {
+        let svc = Service::new(&first);
+        let old = account(&l, agent, id);
+        let mut new = old.clone();
+        new.access = "access_retry".into();
+        new.refresh = "refresh_retry".into();
+        let key = (agent, id.to_owned());
+        l.pending
+            .lock()
+            .unwrap()
+            .insert(key.clone(), (old.clone(), new));
+        let got = renew(l.clone(), svc.clone(), agent, id.into(), old.access)
+            .await
+            .unwrap();
+        assert_eq!(got.access, "access_retry");
+        assert_eq!(svc.n.load(Ordering::SeqCst), 0);
+        assert!(!l.pending.lock().unwrap().contains_key(&key));
+        let disk = Logins::at(&h.0);
+        assert_eq!(account(&disk, agent, id).refresh, "refresh_retry");
+    }
+}
