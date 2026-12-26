@@ -364,7 +364,10 @@ impl Store {
             ])
             .arg(crate::ext_url(bridge))
             .arg(format!("+{from}:{to}"));
-        self.out("fetch from the VM", &mut c)?;
+        let o = crate::fetch_output(&mut c, crate::FETCH_LIMIT)?;
+        if !o.status.success() {
+            return Err(failed("fetch from the VM", &o));
+        }
         self.get_ref(to)?
             .ok_or_else(|| broken("fetch from the VM", "nothing arrived"))
     }

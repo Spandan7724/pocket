@@ -339,12 +339,44 @@ fn point(repo: &Path, to: Option<&str>, from: Option<&str>) -> Result<(), GitErr
     };
     head(to, from)?;
     let index = match to {
-        Some(_) => crate::run(repo, &["reset", "--quiet", "--mixed"]),
+        Some(commit) => crate::run(repo, &["read-tree", commit]),
         None => crate::run(repo, &["read-tree", "--empty"]),
     };
     if let Err(e) = index {
         head(from, to)?;
         return Err(e);
+    }
+    Ok(())
+}
+
+/// After a crash leave any subsequent staging alone.
+pub(crate) fn finish_index(repo: &Path, m: &Moved, back: bool) -> Result<(), GitError> {
+    let (mut from, mut to) = (m.old.as_deref(), Some(m.new.as_str()));
+    if back {
+        std::mem::swap(&mut from, &mut to);
+    }
+    if head(repo).as_deref() != to {
+        return Ok(());
+    }
+    let unchanged = match from {
+        Some(old) => git(repo)
+            .args([
+                "diff-index",
+                "--cached",
+                "--quiet",
+                "--no-ext-diff",
+                old,
+                "--",
+            ])
+            .status()?
+            .success(),
+        None => text(repo, &["ls-files", "--cached"])?.is_empty(),
+    };
+    if unchanged {
+        match to {
+            Some(target) => crate::run(repo, &["read-tree", target])?,
+            None => crate::run(repo, &["read-tree", "--empty"])?,
+        };
     }
     Ok(())
 }

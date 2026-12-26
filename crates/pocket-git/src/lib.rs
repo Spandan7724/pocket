@@ -347,7 +347,7 @@ pub fn fetch_from_guest(
         .env("GIT_TERMINAL_PROMPT", "0")
         .env_remove("GIT_ASKPASS")
         .env_remove("SSH_ASKPASS");
-    let o = c.output()?;
+    let o = fetch_output(&mut c, FETCH_LIMIT)?;
     if !o.status.success() {
         return Err(GitError::Failed {
             args: "fetch from the VM".into(),
@@ -376,7 +376,14 @@ pub fn pocket_refs(repo: &Path, name: &str) -> Result<Vec<(String, String)>, Git
 /// of the project's files.
 pub fn user_git(repo: &Path, args: &[&str]) -> Result<String, GitError> {
     let o = command("git")
-        .args(["-c", "submodule.recurse=false", "-c", "protocol.allow=user"])
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "submodule.recurse=false",
+            "-c",
+            "protocol.allow=user",
+        ])
         .arg("-C")
         .arg(repo)
         .args(args)
@@ -622,4 +629,69 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+const FETCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(590);
+
+fn fetch_output(
+    cmd: &mut Command,
+    limit: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    let mut child = cmd
+        .process_group(0)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stop = |child: &mut std::process::Child| {
+        // The unreaped group leader pins its PID. End remote-ext and git-bridge too.
+        unsafe {
+            libc::kill(-(child.id() as i32), libc::SIGKILL);
+        }
+        let _ = child.wait();
+    };
+    let stderr = child.stderr.take().unwrap();
+    let reader = std::thread::Builder::new()
+        .spawn(move || {
+            let mut buf = Vec::new();
+            let mut stream = stderr.take(1 << 20);
+            stream.read_to_end(&mut buf)?;
+            std::io::copy(&mut stream.into_inner(), &mut std::io::sink())?;
+            Ok::<_, std::io::Error>(buf)
+        })
+        .inspect_err(|_| stop(&mut child))?;
+    let start = std::time::Instant::now();
+    loop {
+        if start.elapsed() >= limit {
+            stop(&mut child);
+            let _ = reader.join();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "git fetch timed out",
+            ));
+        }
+        if reader.is_finished()
+            && let Some(status) = child.try_wait()?
+        {
+            let stderr = reader
+                .join()
+                .map_err(|_| std::io::Error::other("git output reader failed"))??;
+            return Ok(std::process::Output {
+                status,
+                stdout: vec![],
+                stderr,
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+#[test]
+fn stalled_fetch_ends_its_helpers() {
+    let mut cmd = command("sh");
+    cmd.args(["-c", "sleep 20 & wait"]);
+    let start = std::time::Instant::now();
+    let err = fetch_output(&mut cmd, std::time::Duration::from_millis(50)).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    assert!(start.elapsed().as_secs() < 3);
 }

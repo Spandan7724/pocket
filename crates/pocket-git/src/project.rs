@@ -407,7 +407,7 @@ impl Project {
             });
             let written = written.and_then(|()| match moved {
                 None => Ok(()),
-                Some(m) => crate::commits::forward(&self.folder, m).map_err(|e| {
+                Some(m) => self.move_commit(m, false).map_err(|e| {
                     let back = folder.plan_undo(&self.store, &j, &format!("b{id}"));
                     match back.and_then(|mut b| self.write_back(&folder, &mut b)) {
                         Ok(()) => WriteError::Git(e),
@@ -488,13 +488,13 @@ impl Project {
         let mut back = folder.plan_undo(&self.store, &u.journal, &id)?;
         // The branch first: with it back and the files not, this can be run again.
         if let Some(m) = back_to {
-            crate::commits::back(&self.folder, m)?;
+            self.move_commit(m, true)?;
         }
         if let Err(e) = self.write_back(&folder, &mut back) {
             if let Some(m) = back_to
                 && !matches!(e, WriteError::Unfinished { .. })
             {
-                crate::commits::forward(&self.folder, m)?;
+                self.move_commit(m, false)?;
             }
             return Err(e);
         }
@@ -544,9 +544,31 @@ impl Project {
         r
     }
 
+    fn move_commit(&self, m: &Moved, back: bool) -> Result<(), GitError> {
+        let marker = self.store.dir().join("moving.json");
+        write_file(&marker, &(m, back))?;
+        let result = if back {
+            crate::commits::back(&self.folder, m)
+        } else {
+            crate::commits::forward(&self.folder, m)
+        };
+        let _ = std::fs::remove_file(marker);
+        result
+    }
+
     /// Takes back a write that was cut off by a crash. Returns names of saved edits.
     pub fn recover(&self) -> Result<Vec<String>, WriteError> {
         let mut saved = vec![];
+        let marker = self.store.dir().join("moving.json");
+        if marker
+            .try_exists()
+            .map_err(|e| WriteError::Journal(e.to_string()))?
+        {
+            let (m, back): (Moved, bool) =
+                parse(&std::fs::read(&marker).map_err(|e| WriteError::Journal(e.to_string()))?)?;
+            crate::commits::finish_index(&self.folder, &m, back)?;
+            std::fs::remove_file(marker).map_err(|e| WriteError::Journal(e.to_string()))?;
+        }
         let undoing = self.store.dir().join("undoing.json");
         if let Ok(text) = std::fs::read(&undoing) {
             let j: Journal = parse(&text)?;
@@ -1058,6 +1080,34 @@ mod tests {
             assert_eq!(f, g);
             assert!(left.iter().any(|l| l.name() == "d/x"));
         });
+    }
+
+    #[test]
+    fn interrupted_commit_move_repairs_only_the_original_index() {
+        let l = lab("index-recovery", true);
+        let g = |args: &[&str]| crate::text(&l.p.folder, args).unwrap();
+        g(&["config", "user.name", "Host"]);
+        g(&["config", "user.email", "host@localhost"]);
+        g(&["add", "a.txt"]);
+        g(&["commit", "-qm", "old"]);
+        let old = g(&["rev-parse", "HEAD"]);
+        g(&["add", "b.txt"]);
+        g(&["commit", "-qm", "new"]);
+        let m = Moved {
+            old: Some(old.clone()),
+            new: g(&["rev-parse", "HEAD"]),
+            vm_base: None,
+        };
+        let marker = l.p.store.dir().join("moving.json");
+        g(&["read-tree", &old]);
+        write_file(&marker, &(&m, false)).unwrap();
+        l.p.recover().unwrap();
+        assert!(g(&["diff", "--cached", "--name-only"]).is_empty());
+        put(&l.p.folder, "a.txt", "later");
+        g(&["add", "a.txt"]);
+        write_file(&marker, &(&m, false)).unwrap();
+        l.p.recover().unwrap();
+        assert_eq!(g(&["diff", "--cached", "--name-only"]), "a.txt");
     }
 
     #[test]
