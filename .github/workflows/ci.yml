@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, v2]
   pull_request:
   workflow_dispatch:
   # Everything from scratch, without any cache: what a cache could hide, and changes upstream.
@@ -25,12 +25,21 @@ env:
   POCKET_TEST_FRESH: "1"
 
 jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - run: cargo install cargo-audit --version 0.22.1 --locked
+      - run: cargo audit
+      - run: cargo audit --file fuzz/Cargo.lock
+
   x86_64:
     # Pinned: ubuntu-latest moves to 26.04 and KVM access must be re-probed first (D14).
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Host packages
         run: |
@@ -65,7 +74,7 @@ jobs:
           rustup show
           rustup toolchain install nightly --profile minimal
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: github.event_name != 'schedule'
         with:
           cache-directories: ~/.cargo/bin
@@ -86,7 +95,7 @@ jobs:
       - name: Kernel, VMM and download cache
         id: assets
         if: github.event_name != 'schedule'
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ${{ env.POCKET_BUILD_DIR }}/kernel-build
@@ -99,7 +108,7 @@ jobs:
       - name: Base image cache
         id: base
         if: github.event_name != 'schedule'
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ env.POCKET_BUILD_DIR }}/presets/base-*.erofs
           key: base-${{ runner.os }}-${{ steps.key.outputs.base }}
@@ -108,7 +117,7 @@ jobs:
       - name: Tools layer cache
         id: tools
         if: github.event_name != 'schedule'
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ${{ env.POCKET_BUILD_DIR }}/presets/tools-*.erofs
@@ -124,7 +133,7 @@ jobs:
 
       - name: Save kernel and VMM
         if: steps.assets.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ${{ env.POCKET_BUILD_DIR }}/kernel-build
@@ -142,13 +151,13 @@ jobs:
 
       - name: Save base image
         if: steps.base.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ env.POCKET_BUILD_DIR }}/presets/base-*.erofs
           key: base-${{ runner.os }}-${{ steps.key.outputs.base }}
 
       - name: cargo-fuzz
-        run: command -v cargo-fuzz || cargo install cargo-fuzz --locked
+        run: cargo install cargo-fuzz --version 0.13.2 --locked
 
       # Ubuntu 24.04 has 1.10, which cannot share a folder read-only.
       - name: virtiofsd
@@ -165,7 +174,7 @@ jobs:
       # The tests build these, so they are complete only when all of them passed.
       - name: Save tools layers
         if: steps.tools.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ${{ env.POCKET_BUILD_DIR }}/presets/tools-*.erofs
@@ -178,14 +187,14 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Host packages
         run: |
           sudo apt-get update -q
           sudo apt-get install -q -y --no-install-recommends erofs-utils
       - name: Rust toolchain
         run: rustup toolchain install && rustup show
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build
         run: cargo build --workspace --locked
       - name: Unit tests (VM tests skip without KVM)

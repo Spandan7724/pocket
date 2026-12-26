@@ -249,11 +249,17 @@ fn parse_head(buf: &[u8], end: usize) -> io::Result<Head> {
 /// Every parser the proxy runs on guest bytes before any policy check; the fuzz target
 /// drives this.
 pub fn fuzz_parsers(data: &[u8]) {
+    let _ = chunk_size(data);
     let _ = sni::greeting(data);
     let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") else {
         return;
     };
     if let Ok(h) = parse_head(data, end) {
+        let _ = body_framing(&h.headers, true);
+        let _ = body_framing(&h.headers, false);
+        for chunk in data[end + 4..].split_inclusive(|b| *b == b'\n').take(128) {
+            let _ = chunk_size(chunk);
+        }
         let _ = split_authority(&h.target, None);
         let _ = split_authority(&h.target, Some(80));
         for (_, v) in &h.headers {

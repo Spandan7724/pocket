@@ -57,11 +57,8 @@ async fn ask_host(msg: &[u8]) -> Option<Vec<u8>> {
         .flatten()
 }
 
-/// `string` at `off` in an agent message: (bytes, next offset).
-fn string(b: &[u8], off: usize) -> Option<(&[u8], usize)> {
-    let len = u32::from_be_bytes(b.get(off..off + 4)?.try_into().ok()?) as usize;
-    Some((b.get(off + 4..off + 4 + len)?, off + 4 + len))
-}
+mod wire;
+use wire::string;
 
 fn fingerprint(blob: &[u8]) -> String {
     use base64::Engine as _;

@@ -551,6 +551,14 @@ pub fn fuzz_smoke(secs: u32) -> Result {
             .args(args);
         c
     };
+    for target in targets.lines() {
+        let seed = fuzz_dir.join("seeds").join(target).join("basic");
+        if seed.is_file() {
+            let corpus = fuzz_dir.join("corpus").join(target);
+            fs::create_dir_all(&corpus)?;
+            fs::copy(seed, corpus.join("basic"))?;
+        }
+    }
     run(&mut fuzz(&["build"]))?;
     let limit = format!("-max_total_time={secs}");
     let targets: Vec<&str> = targets.lines().filter(|l| !l.trim().is_empty()).collect();
