@@ -104,7 +104,10 @@ pub fn run(app: &mut App, src: &dyn Source) -> io::Result<Outcome> {
                 continue;
             }
             Event::Mouse(m) => app.mouse(m),
-            Event::Paste(p) => app.paste(&p),
+            Event::Paste(p) => {
+                app.paste(&p);
+                continue;
+            }
             _ => vec![],
         };
         for c in cmds {

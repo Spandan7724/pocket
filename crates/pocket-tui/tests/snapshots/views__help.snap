@@ -6,11 +6,11 @@ expression: "scenes::text(&buf)"
 ╭ VMS ──────────────────────────────────────╮╭ webapp-1 ─ [1 Session]  2 Diff   3 Network   4 Ports   5 Info  ─────────╮
 │▶ api-fix            ‖ paused              ││ codex ○ input needed  100×30  codex                                     │
 │▼ netlab             ● running    ⚠net     ││codex  gpt-5 · /work                                                     │
-│  └ build            ✓ e╭ keys ──────────────────────────────────────────────────────────────╮                        │
-│▶ scratch            ◌ h│ ↑↓ j k      move                                                   │                        │
-│▼ webapp-1           ● r│ ← → h l     collapse / expand                                      │                        │
-│  ├ claude           ● w│ ⏎           attach (full screen; Ctrl-] d returns here)            │ant to run:             │
-│  ├ codex            ○ i│ i           type into the session in the pane (Ctrl-] leaves)      │                        │
+│  └ build            ✓ exit 0              ││                                                                         │
+│▶ scratch            ◌ h╭ keys ──────────────────────────────────────────────────────────────╮                        │
+│▼ webapp-1           ● r│ ↑↓ j k      move                                                   │                        │
+│  ├ claude           ● w│ ← → h l     collapse / expand                                      │ant to run:             │
+│  ├ codex            ○ i│ ⏎           attach (full screen; Ctrl-] d returns here)            │                        │
 │  └ shell            · i│ Tab 1-5     Session · Diff · Network · Ports · Info                │                        │
 │                        │ d N P I     jump to Diff · Network · Ports · Info                  │                        │
 │                        │ g / z       grid of live sessions / zoom one                       │                        │
@@ -33,4 +33,4 @@ expression: "scenes::text(&buf)"
 │                                           ││                                                                         │
 │                                           ││                                                                         │
 ╰───────────────────────────────────────────╯╰─────────────────────────────────────────────────────────────────────────╯
- ⏎ attach · n new · t shell · i interact · p pause · x remove · g grid · / filter · : commands · ? help
+ ⏎ attach · n new · t shell · p pause · x remove · g grid · / filter · : commands · ? help

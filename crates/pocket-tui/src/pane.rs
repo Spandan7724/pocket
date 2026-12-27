@@ -32,7 +32,7 @@ pub fn viewport(screen: &vt100::Screen, area: Rect) -> (u16, u16) {
     (top, left)
 }
 
-pub fn draw(screen: &vt100::Screen, area: Rect, buf: &mut Buffer, theme: &Theme, cursor: bool) {
+pub fn draw(screen: &vt100::Screen, area: Rect, buf: &mut Buffer, theme: &Theme) {
     let (rows, cols) = screen.size();
     let (top, left) = viewport(screen, area);
     for y in 0..area.height.min(rows.saturating_sub(top)) {
@@ -75,17 +75,6 @@ pub fn draw(screen: &vt100::Screen, area: Rect, buf: &mut Buffer, theme: &Theme,
                     .add_modifier(m),
             };
             cell.set_style(style);
-        }
-    }
-    if cursor && !screen.hide_cursor() {
-        let (cr, cc) = screen.cursor_position();
-        if cr >= top
-            && cc >= left
-            && cr - top < area.height
-            && cc - left < area.width
-            && let Some(cell) = buf.cell_mut((area.x + cc - left, area.y + cr - top))
-        {
-            cell.set_style(Style::default().add_modifier(Modifier::REVERSED));
         }
     }
 }

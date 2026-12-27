@@ -33,4 +33,4 @@ expression: "scenes::text(&buf)"
 │▶ agent-14           ■ stopped             ││                                                                         │
 │▼ agent-15           ● running    ○1       ││                                                                         │
 ╰───────────────────────────────────────────╯╰─────────────────────────────────────────────────────────────────────────╯
- ⏎ attach · n new · t shell · i interact · p pause · x remove · g grid · / filter · : commands · ? help
+ ⏎ attach · n new · t shell · p pause · x remove · g grid · / filter · : commands · ? help

@@ -203,7 +203,7 @@ fn tree(f: &mut Frame, app: &mut App, area: Rect) {
     } else {
         Line::styled(" VMS ", t.title())
     };
-    let b = block(&t, title, !app.interact);
+    let b = block(&t, title, true);
     let inner = b.inner(area);
     f.render_widget(b, area);
     let rows = app.rows();
@@ -336,7 +336,7 @@ fn tabs_line(app: &App, width: u16) -> Line<'static> {
 
 fn detail(f: &mut Frame, app: &mut App, area: Rect) {
     let t = &app.theme;
-    let b = block(t, tabs_line(app, area.width), app.interact);
+    let b = block(t, tabs_line(app, area.width), false);
     let inner = b.inner(area);
     f.render_widget(b, area);
     match app.tab {
@@ -394,7 +394,7 @@ fn session_tab(f: &mut Frame, app: &App, area: Rect) {
     };
     let [head, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
     let code = s.info.exited.map(|e| e.code());
-    let mut spans = vec![
+    let spans = vec![
         Span::styled(format!(" {} ", s.info.name), t.title()),
         Span::styled(
             format!(
@@ -414,14 +414,11 @@ fn session_tab(f: &mut Frame, app: &App, area: Rect) {
             t.dim(),
         ),
     ];
-    if app.interact {
-        spans.push(Span::styled("  INTERACT · Ctrl-] leaves", t.attention()));
-    }
     f.render_widget(Paragraph::new(Line::from(spans)), head);
     match app.screens.get(&(p.info.name.clone(), s.info.name.clone())) {
         Some(screen) => {
             let parser = screen.lock().unwrap_or_else(|e| e.into_inner());
-            crate::pane::draw(parser.screen(), body, f.buffer_mut(), t, app.interact);
+            crate::pane::draw(parser.screen(), body, f.buffer_mut(), t);
         }
         None => centered_text(f, body, t, &["connecting to the session…"]),
     }
@@ -832,7 +829,7 @@ fn grid(f: &mut Frame, app: &App, area: Rect) {
         match app.screens.get(&(p.info.name.clone(), s.info.name.clone())) {
             Some(screen) => {
                 let parser = screen.lock().unwrap_or_else(|e| e.into_inner());
-                crate::pane::draw(parser.screen(), inner, f.buffer_mut(), t, false);
+                crate::pane::draw(parser.screen(), inner, f.buffer_mut(), t);
             }
             None => centered_text(f, inner, t, &["connecting…"]),
         }
@@ -840,9 +837,6 @@ fn grid(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
-    if app.interact {
-        return vec![("Ctrl-]", "back to the dashboard")];
-    }
     if app.filtering {
         return vec![("⏎", "keep filter"), ("Esc", "clear")];
     }
@@ -869,8 +863,7 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
         Tab::Diff => v.extend([("a", "apply"), ("P", "PR")]),
         Tab::Network => v.extend([("o/A/D", "approve")]),
         Tab::Ports => v.push(("o", "open")),
-        Tab::Session => v.push(("i", "interact")),
-        Tab::Info => {}
+        Tab::Session | Tab::Info => {}
     }
     let paused = app
         .current_pocket()
@@ -929,7 +922,6 @@ pub const HELP: &[(&str, &str)] = &[
     ("↑↓ j k", "move"),
     ("← → h l", "collapse / expand"),
     ("⏎", "attach (full screen; Ctrl-] d returns here)"),
-    ("i", "type into the session in the pane (Ctrl-] leaves)"),
     ("Tab 1-5", "Session · Diff · Network · Ports · Info"),
     ("d N P I", "jump to Diff · Network · Ports · Info"),
     ("g / z", "grid of live sessions / zoom one"),

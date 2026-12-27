@@ -15,7 +15,7 @@ pub const NOW: u64 = 1_792_300_000_000;
 
 pub const SCENES: &[&str] = &[
     "session", "diff", "network", "ports", "info", "grid", "wizard", "palette", "help", "confirm",
-    "empty", "interact", "light", "mono", "fifty",
+    "empty", "light", "mono", "fifty",
 ];
 
 fn info(name: &str, state: PocketState, repo: bool) -> PocketInfo {
@@ -412,13 +412,6 @@ pub fn scene(name: &str) -> Option<App> {
             a.loaded = true;
             a.now_ms = NOW;
             a.host_mem = 31 << 30;
-            a
-        }
-        "interact" => {
-            let mut a = fleet(Mode::Dark);
-            a.sel += 1;
-            key(&mut a, KeyCode::Char('i'));
-            a.status = None;
             a
         }
         "light" => fleet(Mode::Light),

@@ -1,7 +1,5 @@
-//! `pocket` without arguments: the dashboard. The UI thread only draws; a worker thread owns
-//! the daemon connection, slow actions get their own threads, and each previewed session is
-//! a direct attach stream at the session's own size that never sends input unless the user
-//! types into it.
+//! `pocket ui` keeps daemon work off the UI thread. Previews read at the session's own size.
+//! Only a full attach sends terminal input.
 
 use std::collections::HashMap;
 use std::io::IsTerminal;
@@ -11,8 +9,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use pocket_proto::frame::{recv, send};
-use pocket_proto::guest::{AttachIn, AttachOut, PtySize, SessionInfo, StreamOpen};
+use pocket_proto::frame::recv;
+use pocket_proto::guest::{AttachOut, PtySize, SessionInfo, StreamOpen};
 use pocket_proto::rpc::{
     Event, NewPocket, PocketInfo, PocketState, Request, Response, ReviewOf, Topic,
 };
@@ -38,7 +36,7 @@ impl Source for Worker {
 
 struct Preview {
     stop: Arc<AtomicBool>,
-    input: UnixStream,
+    stream: UnixStream,
     size: PtySize,
     screen: Screen,
 }
@@ -46,7 +44,7 @@ struct Preview {
 impl Drop for Preview {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        let _ = self.input.shutdown(std::net::Shutdown::Both);
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
     }
 }
 
@@ -313,16 +311,10 @@ impl State {
         });
         Ok(Preview {
             stop,
-            input: stream,
+            stream,
             size,
             screen,
         })
-    }
-
-    fn input(&mut self, pocket: String, session: String, bytes: Vec<u8>) {
-        if let Some(pv) = self.previews.get_mut(&(pocket, session)) {
-            let _ = send(&mut pv.input, &AttachIn::Data(bytes));
-        }
     }
 }
 
@@ -392,7 +384,6 @@ fn handle(st: &mut State, c: Cmd, kick: &Sender<()>) {
     match c {
         Cmd::Refresh => st.refresh(),
         Cmd::Previews(want) => st.previews(want),
-        Cmd::Input(p, s, b) => st.input(p, s, b),
         Cmd::LoadNet(p) => {
             let r = match st.request(Request::NetLog {
                 pocket: p.clone(),

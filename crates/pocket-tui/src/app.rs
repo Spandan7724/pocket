@@ -69,7 +69,6 @@ pub enum Cmd {
     LoadStat(String),
     /// The sessions to stream into panes (anything else is closed).
     Previews(Vec<(String, String)>),
-    Input(String, String, Vec<u8>),
     Pocket(String, Action),
     New(NewSpec),
     LoadSize,
@@ -257,8 +256,6 @@ pub struct App {
     pub approvals: Vec<ApprovalInfo>,
     pub(crate) drawn_approval: Option<ApprovalInfo>,
     pub screens: HashMap<(String, String), Screen>,
-    /// Keys go to the previewed session (Ctrl-] leaves).
-    pub interact: bool,
     pub grid_focus: usize,
     pub zoom: bool,
     pub detail_scroll: u16,
@@ -306,7 +303,6 @@ impl App {
             approvals: vec![],
             drawn_approval: None,
             screens: HashMap::new(),
-            interact: false,
             grid_focus: 0,
             zoom: false,
             detail_scroll: 0,
@@ -531,14 +527,7 @@ impl App {
                 self.screens.insert((p, s), screen);
             }
             Update::PreviewClosed(p, s) => {
-                self.screens.remove(&(p.clone(), s.clone()));
-                if self.interact
-                    && self
-                        .current_session()
-                        .is_some_and(|(cp, cs)| cp.info.name == p && cs.info.name == s)
-                {
-                    self.interact = false;
-                }
+                self.screens.remove(&(p, s));
             }
             Update::Redraw => {}
             Update::Status(m) => self.set_status(m, false),
@@ -688,15 +677,7 @@ impl App {
         }
     }
 
-    pub fn paste(&mut self, text: &str) -> Vec<Cmd> {
-        if self.interact
-            && let Some((p, s)) = self.current_session()
-        {
-            let mut b = b"\x1b[200~".to_vec();
-            b.extend(text.as_bytes());
-            b.extend(b"\x1b[201~");
-            return vec![Cmd::Input(p.info.name.clone(), s.info.name.clone(), b)];
-        }
+    pub fn paste(&mut self, text: &str) {
         if let Some(Overlay::Wizard(w)) = &mut self.overlay {
             let f = &mut w.fields[w.focus];
             if f.choices.is_empty() {
@@ -707,7 +688,6 @@ impl App {
         } else if self.filtering {
             self.filter.push_str(text.trim());
         }
-        vec![]
     }
 
     /// Returns the commands to send and, when the dashboard should exit, why.
@@ -717,24 +697,6 @@ impl App {
             return (vec![], None);
         }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-        if self.interact {
-            // Crossterm decodes the traditional Ctrl-] byte (0x1d) as Ctrl-5.
-            if ctrl && matches!(k.code, KeyCode::Char(']' | '5')) {
-                self.interact = false;
-                self.set_status("left the session; keys control the dashboard again", false);
-                return (vec![], None);
-            }
-            if let Some((p, s)) = self.current_session() {
-                let bytes = key_bytes(k);
-                if !bytes.is_empty() {
-                    return (
-                        vec![Cmd::Input(p.info.name.clone(), s.info.name.clone(), bytes)],
-                        None,
-                    );
-                }
-            }
-            return (vec![], None);
-        }
         if let Some(o) = self.overlay.take() {
             return self.overlay_key(o, k);
         }
@@ -840,21 +802,6 @@ impl App {
             }
             KeyCode::Char('z') if self.view == View::Grid => {
                 self.zoom = !self.zoom;
-                vec![]
-            }
-            KeyCode::Char('i') => {
-                if self.tab == Tab::Session
-                    && self.view == View::Tree
-                    && let Some((p, s)) = self.current_session()
-                {
-                    let key = (p.info.name.clone(), s.info.name.clone());
-                    if self.screens.contains_key(&key) {
-                        self.interact = true;
-                        self.set_status("typing into the session — Ctrl-] to leave", false);
-                    } else {
-                        self.set_status("no live view of this session yet", true);
-                    }
-                }
                 vec![]
             }
             KeyCode::Char('n') => {
@@ -1486,35 +1433,4 @@ pub fn verb(a: &Action) -> &'static str {
         Action::Pr => "opening a pull request for",
         Action::NewSession => "opening a shell in",
     }
-}
-
-/// Bytes a terminal would send for `k` (interact mode).
-pub fn key_bytes(k: KeyEvent) -> Vec<u8> {
-    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-    let alt = k.modifiers.contains(KeyModifiers::ALT);
-    let mut out = match k.code {
-        KeyCode::Char(c) if ctrl && c.is_ascii_alphabetic() => {
-            vec![(c.to_ascii_lowercase() as u8) & 0x1f]
-        }
-        KeyCode::Char(c) => c.to_string().into_bytes(),
-        KeyCode::Enter => b"\r".to_vec(),
-        KeyCode::Tab => b"\t".to_vec(),
-        KeyCode::BackTab => b"\x1b[Z".to_vec(),
-        KeyCode::Backspace => vec![0x7f],
-        KeyCode::Esc => vec![0x1b],
-        KeyCode::Up => b"\x1b[A".to_vec(),
-        KeyCode::Down => b"\x1b[B".to_vec(),
-        KeyCode::Right => b"\x1b[C".to_vec(),
-        KeyCode::Left => b"\x1b[D".to_vec(),
-        KeyCode::Home => b"\x1b[H".to_vec(),
-        KeyCode::End => b"\x1b[F".to_vec(),
-        KeyCode::Delete => b"\x1b[3~".to_vec(),
-        KeyCode::PageUp => b"\x1b[5~".to_vec(),
-        KeyCode::PageDown => b"\x1b[6~".to_vec(),
-        _ => vec![],
-    };
-    if alt && !out.is_empty() {
-        out.insert(0, 0x1b);
-    }
-    out
 }

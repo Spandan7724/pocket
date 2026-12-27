@@ -1,4 +1,4 @@
-//! The dashboard (`pocket` without arguments) on a real pseudo-terminal: live data, a preview
+//! The dashboard (`pocket ui`) on a real pseudo-terminal: live data, a preview
 //! that never resizes or types into a session, no waking of paused pockets, a clean hand-over
 //! to a full attach and back, and actions from keys.
 
@@ -68,6 +68,16 @@ fn dashboard_previews_attaches_and_acts_without_disturbing_sessions() {
     assert!(screen.contains("‖ paused"), "{screen}");
     assert!(screen.contains("● running"), "{screen}");
 
+    dash.write(b"i");
+    dash.write(b"\x1b[200~PREVIEW-PASTE\x1b[201~");
+    dash.write(b"?");
+    dash.wait_screen(|s| s.contains("attach (full screen"), T);
+    dash.write(b"\x1b");
+    dash.wait_screen(
+        |s| s.contains("MARK-42") && !s.contains("attach (full screen"),
+        T,
+    );
+
     // The preview kept the session's size, typed nothing, and the paused pocket slept on.
     std::thread::sleep(Duration::from_secs(3));
     let sessions = env.json(&["sessions", &live]);
@@ -94,21 +104,6 @@ fn dashboard_previews_attaches_and_acts_without_disturbing_sessions() {
         state(&env, &paused),
         "Paused",
         "polling woke the paused pocket"
-    );
-
-    // The terminal sends one byte for Ctrl-]. The next key must reach the dashboard.
-    dash.write(b"i");
-    dash.wait_screen(|s| s.contains("INTERACT"), T);
-    dash.write(b"echo IN-PANE-$((3+4))\r");
-    other.wait_for("IN-PANE-7", 0, T);
-    dash.write(b"\x1d");
-    dash.wait_screen(|s| s.contains("keys control the dashboard again"), T);
-    dash.write(b"?");
-    dash.wait_screen(|s| s.contains("type into the session"), T);
-    dash.write(b"\x1b");
-    dash.wait_screen(
-        |s| s.contains("MARK-42") && !s.contains("type into the session"),
-        T,
     );
 
     // ⏎ on the selected pocket: the dashboard leaves the screen and the attach owns it.
