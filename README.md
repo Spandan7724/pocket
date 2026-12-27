@@ -123,6 +123,19 @@ It does not protect from everything:
 - `--copy-login`, `--copy-secret`, `--share-dir` and `--net full` open a door on purpose, and say so.
 - A flaw in KVM or in the VMM could let a program out.
 
+## Stop the daemon
+
+Run these commands on the host to stop the daemon and check its status.
+
+```sh
+pocket daemon stop
+pocket daemon status
+```
+
+When the daemon is stopped, `status` prints `pocketd is not running`. Your VMs keep
+running, but open connections through the proxy close. The next command that needs
+the daemon, such as `pocket ls`, starts it automatically.
+
 ## Update and remove
 
 After an update run `pocket daemon restart` (the install script does it itself). Running VMs go on;
