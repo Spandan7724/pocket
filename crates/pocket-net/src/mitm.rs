@@ -706,7 +706,10 @@ where
                     Framing::Length(_) => gsrc.copy_n(remaining, &mut to).await,
                     Framing::Chunked if !complete => gsrc.copy_chunked(&mut to).await,
                     _ => Ok(0),
-                }
+                }?;
+                // TLS can accept the last bytes under backpressure without sending them.
+                // Reading the response will not drain that buffer.
+                to.flush().await
             })
             .await;
             o.entry.bytes_up = to.written;
@@ -729,22 +732,37 @@ where
                                 continue;
                             }
                             if guest.write_all(&replace.all(&r.raw)).await.is_err() {
-                                break Err(true);
+                                break Err(None);
                             }
                         }
                         Ok(Ok(r)) => break Ok(r),
-                        _ => break Err(false),
+                        Err(_) => {
+                            break Err(Some((
+                                504,
+                                "Gateway Timeout",
+                                "upstream response timed out",
+                            )));
+                        }
+                        Ok(Err(e)) => {
+                            let why = match e.kind() {
+                                io::ErrorKind::InvalidData => "invalid upstream response",
+                                io::ErrorKind::UnexpectedEof => {
+                                    "upstream closed without a response"
+                                }
+                                _ => "upstream response read failed",
+                            };
+                            break Err(Some((502, "Bad Gateway", why)));
+                        }
                     }
                 }
             })
             .await;
             let resp = match resp {
                 Ok(r) => r,
-                Err(guest_gone) => {
-                    if !guest_gone {
-                        o.entry.reason = "upstream closed without a response".into();
-                        let body = "pocket proxy: upstream closed\n";
-                        respond(guest, 502, "Bad Gateway", body).await;
+                Err(failure) => {
+                    if let Some((code, status, why)) = failure {
+                        o.entry.reason = why.into();
+                        respond(guest, code, status, &format!("pocket proxy: {why}\n")).await;
                     }
                     return (Some(o), false);
                 }

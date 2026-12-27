@@ -214,6 +214,29 @@ fn credentials_are_injected_and_never_enter_the_guest() {
         r#"python3 -c "import os,urllib.request as u; r=u.Request('https://api.github.com/user',headers={'Authorization':'token '+os.environ['GH_TOKEN']}); print(u.urlopen(r).read().decode())""#,
     );
     assert_eq!(out.trim(), "upstream");
+    // Tool results grow the next chat request on the same TLS connection.
+    let out = sh(r#"python3 - <<'PY'
+import http.client, os
+c = http.client.HTTPSConnection("api.openai.com", timeout=10)
+for i in range(1, 17):
+    body = b"x" * (16384 * i + 17)
+    c.request("POST", "/v1/chat/completions", body,
+              {"Authorization": "Bearer " + os.environ["OPENAI_API_KEY"]})
+    r = c.getresponse()
+    assert r.status == 200 and r.read() == b"upstream"
+print("16 replies")
+PY"#);
+    assert_eq!(out.trim(), "16 replies");
+    let uploads: Vec<_> = fk
+        .requests()
+        .into_iter()
+        .filter(|r| r.path == "/v1/chat/completions")
+        .collect();
+    assert_eq!(uploads.len(), 16);
+    for (i, r) in uploads.iter().enumerate() {
+        assert_eq!(r.body, vec![b'x'; 16384 * (i + 1) + 17]);
+        assert_eq!(r.header("authorization"), Some(format!("Bearer {openai}")));
+    }
     let cred = sh("printf 'protocol=https\\nhost=github.com\\n\\n' | git credential fill");
     assert!(
         cred.contains(&format!("password={}", vars[2])) && cred.contains("username=x-access-token"),

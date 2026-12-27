@@ -321,6 +321,33 @@ async fn bound_domain_is_intercepted_and_injected() {
     assert_eq!(blocked.reason, "push to main");
 }
 
+#[tokio::test]
+async fn flushes_the_last_bytes_of_an_intercepted_upload_before_waiting_for_headers() {
+    struct Buffered(Arc<dyn Connector>);
+    impl Connector for Buffered {
+        fn connect(&self, addr: SocketAddr) -> ConnectFut<'_> {
+            Box::pin(async move {
+                let stream = self.0.connect(addr).await?;
+                Ok(Box::new(tokio::io::BufWriter::new(stream)) as Box<dyn Upstream>)
+            })
+        }
+    }
+
+    let mut h = harness().await;
+    let ctx = Arc::get_mut(&mut h.ctx).unwrap();
+    ctx.connector = Arc::new(Buffered(ctx.connector.clone()));
+    let (mut t, _) = tunnel(&h, "bound.test", &h.pocket_ca).await.unwrap();
+    let body = "x".repeat(128 * 1024 + 17);
+    let req = format!(
+        "POST /chat/completions HTTP/1.1\r\nHost: bound.test\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let response = tokio::time::timeout(std::time::Duration::from_secs(3), get(&mut t, &req))
+        .await
+        .expect("upstream did not receive the complete body");
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+}
+
 /// A model can think for minutes before its first word.
 #[tokio::test]
 async fn a_request_is_logged_while_the_server_is_silent() {
@@ -338,6 +365,10 @@ async fn a_request_is_logged_while_the_server_is_silent() {
     let of = |e: &&NetEntry| e.path.as_deref() == Some("/think");
     let e = log.iter().find(of).unwrap_or_else(|| panic!("{log:?}"));
     assert!(e.reason.contains("still open"), "{}", e.reason);
+    tokio::time::advance(std::time::Duration::from_secs(300)).await;
+    tokio::time::resume();
+    let response = until(&mut t, b"upstream response timed out\n").await;
+    assert!(response.starts_with("HTTP/1.1 504"), "{response}");
 }
 
 #[tokio::test]
@@ -532,6 +563,24 @@ async fn until(t: &mut (impl AsyncRead + Unpin), end: &[u8]) -> String {
 }
 
 const ASK: &[u8] = b"GET / HTTP/1.1\r\nHost: bound.test\r\nx-api-key: PLACEHOLDER\r\n\r\n";
+
+#[tokio::test]
+async fn distinguishes_early_close_from_invalid_headers() {
+    for (reply, reason) in [
+        (b"".as_slice(), "upstream closed without a response"),
+        (
+            b"bad status\r\n\r\n".as_slice(),
+            "invalid upstream response",
+        ),
+    ] {
+        let (h, _, _) = scripted(vec![vec![reply.to_vec()]]).await;
+        let (mut t, _) = tunnel(&h, "bound.test", &h.pocket_ca).await.unwrap();
+        t.write_all(ASK).await.unwrap();
+        let response = until(&mut t, format!("{reason}\n").as_bytes()).await;
+        assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+        assert_eq!(h.log.lock().unwrap().last().unwrap().reason, reason);
+    }
+}
 
 #[tokio::test]
 async fn a_login_quoted_in_an_answer_does_not_reach_the_vm() {
