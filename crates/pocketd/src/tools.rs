@@ -257,20 +257,24 @@ pub async fn ensure(
     if let Some(i) = presets::find_version(d, NAME, &digest)? {
         return Ok(Some(i));
     }
+    let installing = |label: &str, version: &str| match version {
+        "latest" => format!("installing {label}"),
+        _ => format!("installing {label} {version}"),
+    };
     let scripts: Vec<(String, String, &str)> = agents
         .iter()
         .map(|(a, version)| {
-            (
-                format!("installing {}", a.label),
-                format!("{NPM}\n{}", a.install),
-                *version,
-            )
+            let mut what = installing(a.label, version);
+            if a.name == "mu" {
+                what.push_str(" and Bun");
+            }
+            (what, format!("{NPM}\n{}", a.install), *version)
         })
         .collect();
     let languages: Vec<(String, &str, &str)> = choice
         .languages()?
         .into_iter()
-        .map(|(name, label, version)| (format!("installing {label}"), name, version))
+        .map(|(name, label, version)| (installing(label, version), name, version))
         .collect();
     let mut steps: Vec<Step> = scripts
         .iter()
@@ -294,7 +298,7 @@ pub async fn ensure(
     }
     if choice.docker {
         steps.push(Step {
-            what: "installing Docker",
+            what: "installing Docker and Compose",
             script: DOCKER,
             env: vec![],
             as_user: false,
@@ -302,20 +306,24 @@ pub async fn ensure(
     }
     let names: Vec<&str> = agents.iter().map(|(a, _)| a.name).collect();
     steps.push(Step {
-        what: "making the agents available",
+        what: if agents.is_empty() {
+            "preparing the shell command directory"
+        } else {
+            "linking agent commands into the shell"
+        },
         script: STARTERS,
         env: vec![("AGENTS".into(), names.join(" "))],
         as_user: true,
     });
     steps.push(Step {
-        what: "cleaning up",
+        what: "clearing installer caches",
         script: CLEANUP,
         env: vec![],
         as_user: true,
     });
     // The layer may be used with another pocket CA later, like the base.
     steps.push(Step {
-        what: "removing traces of the builder",
+        what: "removing temporary VM settings",
         script: presets::SCRUB,
         env: vec![],
         as_user: false,

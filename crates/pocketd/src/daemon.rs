@@ -1104,7 +1104,7 @@ impl Daemon {
                 progress("checking the project's tools");
                 let at = self.dir_inside(&live, req.start_in.as_deref()).await?;
                 let dirs = crate::project_tools::dirs_inside(&live.dir, &at);
-                tools = crate::project_tools::ensure(&live, &dirs, progress).await;
+                tools = crate::project_tools::ensure(self,&live, &dirs, progress).await;
             }
             let setup = req.setup.as_ref().filter(|_| !from_template);
             if let Some(setup) = setup {

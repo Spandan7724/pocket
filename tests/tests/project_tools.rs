@@ -165,6 +165,14 @@ fn samples(tag: &str, which: &[&str]) {
         let dir = project(&env, name, files);
         let said = shell(&mut enter(&env, &dir), test);
         assert!(said.contains(installed), "{name}: {said}");
+        if *name == "rust" {
+            assert!(
+                said.contains("installing rust 1.90.0 for rust-toolchain.toml"),
+                "{said}"
+            );
+            assert!(said.contains("rust-toolchain.toml · VM ↓ "), "{said}");
+            assert!(!said.contains("30/30 kB"), "{said}");
+        }
         assert!(!said.contains("[y/N]"), "{name}: {said}");
         let again = shell(&mut enter(&env, &dir), test);
         assert!(!again.contains("install"), "{name}: {again}");

@@ -271,14 +271,31 @@ pub async fn save(d: &Arc<Daemon>, s: Settings) -> R<()> {
 
 /// The base image and the tools layer for new VMs.
 pub async fn prepare(d: &Arc<Daemon>, progress: &(dyn Fn(&str) + Send + Sync)) -> R<()> {
-    presets::current_layers(
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let cached = AtomicBool::new(true);
+    progress("checking saved images for the base system and selected tools");
+    let layers = presets::current_layers(
         d,
         presets::BASE,
         pocket_proto::rpc::PocketKind::Named,
-        progress,
+        &|s| {
+            cached.store(false, Ordering::Relaxed);
+            progress(s);
+        },
     )
-    .await
-    .map(drop)
+    .await?;
+    let images = if layers.tools.is_some() {
+        "Base system and selected tools"
+    } else {
+        "Base system"
+    };
+    let how = if cached.load(Ordering::Relaxed) {
+        "reused from cache"
+    } else {
+        "ready for new pockets"
+    };
+    progress(&format!("note: ✓ {images} {how}"));
+    Ok(())
 }
 
 /// Size and shell of a VM at its next full start.

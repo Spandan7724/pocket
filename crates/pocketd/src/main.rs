@@ -18,6 +18,7 @@ mod guest;
 mod host;
 mod images;
 mod inject;
+mod install;
 mod keys;
 mod lease;
 mod lifecycle;

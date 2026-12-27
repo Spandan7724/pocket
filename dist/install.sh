@@ -14,6 +14,13 @@ VERSION=@VERSION@
 SHA256_x86_64=@SHA256_x86_64@
 
 say() { printf '%s\n' "$*"; }
+step() {
+  if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != dumb ]; then
+    printf '  \033[1;38;2;255;85;120m%s/4\033[0m  %s\n' "$1" "$2"
+  else
+    printf '  %s/4  %s\n' "$1" "$2"
+  fi
+}
 fail() { say "pocket: $*" >&2; exit 1; }
 has() { command -v "$1" >/dev/null 2>&1; }
 
@@ -62,13 +69,15 @@ main() {
   trap 'rm -rf "$tmp"; if [ -n "$stage" ]; then rm -rf "$stage"; fi' EXIT
   trap 'exit 1' HUP INT TERM
 
+  say "pocket $VERSION  ·  Linux $arch"
   if [ $# -gt 0 ]; then
     file=$1
+    step 1 "Using local archive $file"
     [ -f "$file" ] || fail "there is no file $file"
   else
     file=$tmp/$name.tar.gz
     wait=20
-    say "downloading pocket $VERSION"
+    step 1 "Downloading the Pocket release"
     if has curl; then
       if [ -t 2 ]; then bar=--progress-bar; else bar=-sS; fi
       # Without limits, curl waits for ever for a connection that died.
@@ -80,11 +89,13 @@ main() {
       fail "neither curl nor wget is here"
     fi
   fi
+  step 2 "Verifying the release checksum (SHA-256)"
   sum=$(sha256sum < "$file")
   [ "${sum%% *}" = "$SHA256_x86_64" ] ||
     fail "$file is not pocket $VERSION as it was released; nothing was installed"
   # Every executable resolves its companion files beside its own real path.
   # Publish a complete tree with one rename, even when TMPDIR is on another disk.
+  step 3 "Installing the CLI, daemon, hypervisor, kernel and system image"
   lib=$prefix/lib/pocket
   mkdir -p "$prefix/bin" "$lib"
   stage=$(mktemp -d "$lib/.install.XXXXXXXX")
@@ -108,7 +119,7 @@ main() {
   done
   sync -f "$lib"
   [ -x "$prefix/bin/pocket" ] || fail "could not install to $prefix"
-  say "pocket $VERSION is in $prefix/bin"
+  step 4 "Restarting pocketd and checking KVM, host tools and PATH"
   # A pocketd that runs is still the old one, and the kernel and system it starts VMs with are
   # new now. VMs go on, but have no network until the next one runs.
   "$prefix/bin/pocket" daemon restart >/dev/null ||
@@ -120,13 +131,14 @@ main() {
     *) todo="$todo
 $(path)" ;;
   esac
+  say "  ✓  pocket $VERSION is in $prefix/bin"
   if [ -n "$todo" ]; then
     say ""
-    say "still needed:"
+    say "Before setup, complete these steps"
     say "$todo" | sed '/^$/d'
   fi
   say ""
-  say "then: pocket setup"
+  say "Next, run pocket setup to choose agents, tools and VM defaults."
 }
 
 main "$@"

@@ -2,10 +2,12 @@
 //! `guest/tools/project.js`; the host only hashes the lines that matter, to know which disk
 //! template fits.
 
+use crate::install::Meter;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::daemon::{Daemon, Live, R};
 use crate::guest::ExecReq;
@@ -173,13 +175,29 @@ pub async fn check(
     let live = d.running(&rec)?;
     let inside = d.dir_inside(&live, at).await?;
     let dirs = dirs_inside(&live.dir, &inside);
-    ensure(&live, &dirs, progress).await;
+    ensure(d, &live, &dirs, progress).await;
     Ok(())
+}
+
+/// Only project.js knows the whole step. A mise progress bar may describe a
+/// bootstrap script that finished long before the actual toolchain.
+fn install_stage(line: &str) -> Option<String> {
+    let (tool, file) = line
+        .strip_prefix("+ installing ")?
+        .strip_suffix(')')?
+        .rsplit_once(" (")?;
+    let label = format!("installing {tool} for {file}");
+    Some(pocket_git::files::printable(label.as_bytes()))
 }
 
 /// Installs what the VM lacks for the projects in `dirs`. A VM without a tool is still a VM, so
 /// a failure is only told.
-pub async fn ensure(live: &Live, dirs: &[String], progress: &(dyn Fn(&str) + Send + Sync)) -> Done {
+pub async fn ensure(
+    d: &Daemon,
+    live: &Live,
+    dirs: &[String],
+    progress: &(dyn Fn(&str) + Send + Sync),
+) -> Done {
     // The profile has the PATH and the certificates of a shell there.
     let start = "[ -r /etc/profile ] && . /etc/profile >/dev/null 2>&1; \
                  command -v mise >/dev/null 2>&1 || exit 0; exec /usr/local/bin/node - \"$@\"";
@@ -192,13 +210,17 @@ pub async fn ensure(live: &Live, dirs: &[String], progress: &(dyn Fn(&str) + Sen
         user: live.user.as_deref(),
         stdin: Some(SCRIPT.as_bytes().to_vec()),
     };
+    let activity = d.activity(&live.id);
+    let current = Mutex::new(Some(Meter::new("checking the project's tools", &activity)));
     let mut told = 0;
     let lines = live.guest.exec_lines(req, |l| {
-        if let Some(l) = l.strip_prefix("+ ") {
-            progress(l);
+        if let Some(stage) = install_stage(l) {
+            *current.lock().unwrap() = Some(Meter::new(&stage, &activity));
+            progress(&stage);
         } else if let Some(l) = l.strip_prefix("= ")
             && told < 50
         {
+            *current.lock().unwrap() = None;
             told += 1;
             let l = pocket_git::files::printable(l.as_bytes());
             tracing::info!("{}: {l}", live.name);
@@ -206,11 +228,29 @@ pub async fn ensure(live: &Live, dirs: &[String], progress: &(dyn Fn(&str) + Sen
         } else if let Some(l) = l.strip_prefix("! ")
             && told < 50
         {
+            *current.lock().unwrap() = None;
             told += 1;
             progress(&format!("warning: {l}"));
         }
     });
-    let why = match tokio::time::timeout(LIMIT, lines).await {
+    let monitor = async {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tokio::pin!(lines);
+        loop {
+            tokio::select! {
+                result = &mut lines => break result,
+                _ = tick.tick() => {
+                    let line = current.lock().unwrap().as_mut()
+                        .and_then(|m| m.sample(&activity, Instant::now()));
+                    if let Some(line) = line {
+                        progress(&line);
+                    }
+                }
+            }
+        }
+    };
+    let why = match tokio::time::timeout(LIMIT, monitor).await {
         Ok(Ok(out)) => match out.status.code() {
             0 => return Done::default(),
             c @ 21..=27 => {
@@ -262,6 +302,21 @@ pub const INCOMPLETE_FOR: Duration = Duration::from_secs(3600);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ignore_individual_download_bars() {
+        assert_eq!(
+            install_stage("+ installing rust stable (rust-toolchain.toml)").as_deref(),
+            Some("installing rust stable for rust-toolchain.toml")
+        );
+        for line in [
+            "+ rust@stable 30/30 kB 386 B/s",
+            "+ installing rustup",
+            "+ download https://sh.rustup.rs",
+        ] {
+            assert!(install_stage(line).is_none());
+        }
+    }
 
     #[test]
     fn only_what_asks_for_a_tool_changes_the_key() {

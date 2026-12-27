@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 
 use pocket_image::oci::{ImageStore, build_erofs_from_tar, hex};
 use pocket_proto::guest::{Account, ExitStatus};
@@ -482,13 +482,13 @@ pub async fn pull(
             account: None,
             steps: vec![
                 Step {
-                    what: "installing the base system",
+                    what: "installing Ubuntu packages, Git, Python, Node.js and C/C++ tools",
                     script: p.script,
                     env: vec![],
                     as_user: false,
                 },
                 Step {
-                    what: "removing traces of the builder",
+                    what: "removing temporary VM settings",
                     script: SCRUB,
                     env: vec![],
                     as_user: false,
@@ -598,13 +598,6 @@ fn record(
     Ok(image)
 }
 
-fn megabytes(n: u64) -> String {
-    match n {
-        0..10_000_000 => format!("{:.1} MB", n as f64 / 1e6),
-        _ => format!("{:.0} MB", n as f64 / 1e6),
-    }
-}
-
 /// For every curl of an install step, also in installers from elsewhere: a connection that died
 /// gives no error, and curl would wait for it for ever. Trying again is up to each step: curl
 /// would write what it already had into a pipe twice.
@@ -664,14 +657,14 @@ async fn build(
             &dir.join("disk.raw"),
         )
         .map_err(|e| err(ErrorCode::HostSetup, e.to_string()))?;
-        progress("starting a builder VM");
+        progress(&format!("starting a temporary VM to build {name}"));
         let live = d.boot_builder(&rec, recipe.layers).await?;
         let received = d.activity(&id);
         let count = recipe.steps.len();
         for (n, step) in recipe.steps.iter().enumerate() {
-            let what = format!("{} ({} of {count})", step.what, n + 1);
+            let what = format!("[{}/{count}] {}", n + 1, step.what);
             progress(&what);
-            let before = received.received.load(Ordering::Relaxed);
+            let mut meter = crate::install::Meter::new(&what, &received);
             let script = [CURL, step.script].concat();
             let argv = ["/bin/bash", "-c", &script];
             let r = live.guest.exec(
@@ -691,9 +684,8 @@ async fn build(
                 tokio::select! {
                     r = &mut r => break r,
                     _ = tick.tick() => {
-                        let got = received.received.load(Ordering::Relaxed) - before;
-                        if got >= 100_000 {
-                            progress(&format!("{what} · {} downloaded", megabytes(got)));
+                        if let Some(line) = meter.sample(&received, Instant::now()) {
+                            progress(&line);
                         }
                     }
                 }
@@ -712,8 +704,11 @@ async fn build(
                     ),
                 ));
             }
+            if let Some(name) = step.what.strip_prefix("installing ") {
+                progress(&format!("note: ✓ Installed {name}"));
+            }
         }
-        progress("saving the image");
+        progress(&format!("exporting the {name} image from the temporary VM"));
         let tar = dir.join("rootfs.tar");
         let mut f = tokio::io::BufWriter::new(
             tokio::fs::File::create(&tar)
@@ -742,6 +737,7 @@ async fn build(
             ));
         }
         d.stop_builder(&live).await;
+        progress(&format!("compressing the {name} image for reuse"));
         let (mkfs, tar2, out2) = (d.paths.tool("mkfs.erofs"), tar.clone(), out.to_path_buf());
         tokio::task::spawn_blocking(move || build_erofs_from_tar(&mkfs, &tar2, &out2))
             .await

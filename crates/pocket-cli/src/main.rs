@@ -871,6 +871,8 @@ fn local_checks() -> Vec<Check> {
 
 fn progress_printer(json: bool) -> impl FnMut(&str) {
     let tty = term::is_tty(2);
+    let theme =
+        tty.then(|| pocket_tui::theme::Theme::detect(notice::ui_setting("theme").as_deref()));
     let mut last = String::new();
     move |stage: &str| {
         // Also when nobody is watching: what follows may not work.
@@ -882,21 +884,22 @@ fn progress_printer(json: bool) -> impl FnMut(&str) {
         if json {
             return;
         }
-        // The count behind the dot changes every second: for a log, the step alone will do.
-        let step = stage.split(" · ").next().unwrap_or(stage);
-        if !tty && std::mem::replace(&mut last, step.into()) == step {
-            return;
-        }
         // Not a stage that passes: something to read.
         if let Some(note) = stage.strip_prefix("note: ") {
             let clear = if tty { "\r\x1b[2K" } else { "" };
             eprintln!("{clear}{note}");
             return;
         }
-        if tty {
-            eprint!("\r\x1b[2K\x1b[2m· {stage}\x1b[0m");
+        if let Some(theme) = theme {
+            let stage = stage.replace(['\n', '\t'], " ");
+            let line = pocket_tui::progress::line(&stage, term::size().1, theme);
+            eprint!("\r\x1b[2K{line}");
         } else {
-            eprintln!("· {stage}");
+            let step = stage.split(" · ").next().unwrap_or(stage);
+            if step != last {
+                last = step.into();
+                eprintln!("· {stage}");
+            }
         }
         let _ = std::io::stderr().flush();
     }

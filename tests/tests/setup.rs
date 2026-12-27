@@ -260,6 +260,16 @@ fn the_first_pocket_in_a_terminal_asks_and_enter_is_enough() {
     p.write(b"\r");
     // Setup installs, then the folder's VM opens.
     p.wait_screen(|s| s.contains("a VM with a copy of"), T);
+    let output = p.text_since(0);
+    for message in [
+        "Saved defaults",
+        "Checking virtualization",
+        "Ubuntu · Git",
+        "Agents   mu",
+        "Base system and selected tools",
+    ] {
+        assert!(output.contains(message), "missing {message}: {output}");
+    }
     p.write(b"cat hello.txt; mu --version >/dev/null && printf 'mu is %d\\n' 42\r");
     p.wait_screen(|s| s.contains("from the host") && s.contains("mu is 42"), T);
     p.write(b"exit\r");
@@ -525,6 +535,13 @@ fn setup_goes_on_where_vms_can_run() {
     let said = String::from_utf8_lossy(&o.stderr).into_owned();
     assert!(o.status.success(), "{said}");
     assert!(said.contains("warning: 1.9 GiB free"), "{said}");
+    assert!(!said.contains('\x1b'), "{said}");
+    let again = env.pocket(&["setup", "--yes", "--agents", "none"]);
+    let log = String::from_utf8_lossy(&again.stderr);
+    assert!(
+        again.status.success() && log.contains("Base system reused from cache"),
+        "{log}"
+    );
 }
 
 #[test]

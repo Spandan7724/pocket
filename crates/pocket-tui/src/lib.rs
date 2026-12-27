@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod pane;
+pub mod progress;
 pub mod run;
 pub mod scenes;
 pub mod setup;

@@ -279,9 +279,25 @@ pub fn setup(c: &mut Client, args: &SettingsArgs, j: bool) -> Result<Option<()>>
     Ok(Some(()))
 }
 
+fn size(mib: u64) -> String {
+    match mib % 1024 {
+        0 => format!("{} GB", mib / 1024),
+        _ => format!("{mib} MB"),
+    }
+}
+
 fn save(c: &mut Client, info: &SetupInfo, a: Answers, build: bool, j: bool) -> Result<()> {
     let new = a.settings.clone();
     c.request(Request::SaveSettings(new.clone()))?;
+    if build && !j {
+        eprintln!(
+            "✓ Saved defaults · {} · {} CPUs · {} RAM · {} disk",
+            new.shell,
+            new.cpus,
+            size(new.memory_mib.into()),
+            size(new.disk_mib)
+        );
+    }
     let stored = info.stored.iter().any(|p| p == "github");
     if a.github && !stored {
         github(c, j)?;
@@ -306,9 +322,25 @@ fn save(c: &mut Client, info: &SetupInfo, a: Answers, build: bool, j: bool) -> R
     let layer = |s: &Settings| (s.agents.clone(), s.languages.clone(), s.docker);
     let tools = layer(&new) != layer(old);
     if build {
+        if !j {
+            eprintln!("· Checking virtualization, disk space and host tools");
+        }
         host_is_ready(c)?;
     }
     if build || tools {
+        if !j {
+            eprintln!("  Base     Ubuntu · Git · Python · Node.js · C/C++");
+            if !new.agents.is_empty() {
+                eprintln!("  Agents   {}", new.agents.join(", "));
+            }
+            let mut extras = new.languages.clone();
+            if new.docker {
+                extras.push("Docker + Compose".into());
+            }
+            if !extras.is_empty() {
+                eprintln!("  Tools    {}", extras.join(", "));
+            }
+        }
         let r = c.request_with(Request::Prepare, progress_printer(j));
         end_progress();
         r.map_err(|e| {
@@ -522,10 +554,6 @@ fn show(info: &SetupInfo, j: bool) {
     let or_none = |v: &[String]| match v.is_empty() {
         true => "none".to_string(),
         false => v.join(", "),
-    };
-    let size = |mib: u64| match mib % 1024 {
-        0 => format!("{} GB", mib / 1024),
-        _ => format!("{mib} MB"),
     };
     let git = [s.git_name.clone(), s.git_email.clone()];
     let git: Vec<String> = git.into_iter().flatten().collect();
