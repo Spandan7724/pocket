@@ -1,0 +1,28 @@
+---
+source: crates/pocket-tui/tests/setup.rs
+expression: "screen(&f, 80, 24)"
+---
+ pocket setup   Change later with pocket config                         15 / 25
+
+ Logins          [ ] Copy amazon-bedrock for Pi  ⚠ readable in the VM          ↑
+
+ Git             [ ] GitHub as you         push, pull requests
+                 Name    Sam Doe
+                 Email   sam@example.com
+
+ Shell           Default ‹ fish ›
+                 [x] Copy its settings     2 files, 1 line with keys left out
+
+ Included        Python · C · C++ · Node.js
+ Toolchains    ▸ [ ] Go
+                 [ ] Rust
+                 [ ] Java
+                 [ ] Ruby
+
+ JS runtimes     [ ] Bun                   also installed by mu
+                 [ ] Deno                  JavaScript / TypeScript             ↓
+────────────────────────────────────────────────────────────────────────────────
+ Install Go in every new VM.
+ Leave it off to let projects request it as needed.
+
+ ↑↓ move  PgUp/PgDn section  space toggle  enter install  esc cancel

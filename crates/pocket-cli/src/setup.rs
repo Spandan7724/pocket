@@ -37,7 +37,8 @@ pub struct SettingsArgs {
     shell_settings: bool,
     #[arg(long)]
     no_shell_settings: bool,
-    /// go, rust, java, ruby, bun, deno. `none` for none.
+    /// Extra toolchains (go, rust, java, ruby) and JS runtimes (bun, deno).
+    /// Python, C, C++ and Node.js are included. Use `none` for no extras.
     #[arg(long, value_delimiter = ',', value_name = "LIST")]
     languages: Option<Vec<String>>,
     /// Install Docker, with compose, inside VMs.
@@ -436,7 +437,7 @@ pub fn config(c: &mut Client, args: &ConfigArgs, j: bool) -> Result<u8> {
         only_new.push("agents");
     }
     if old.languages != new.languages {
-        only_new.push("languages");
+        only_new.push("toolchains and runtimes");
     }
     if old.docker != new.docker {
         only_new.push("Docker setting");
@@ -543,7 +544,7 @@ fn show(info: &SetupInfo, j: bool) {
                 false => s.shell.clone(),
             },
         ),
-        ("languages", or_none(&s.languages)),
+        ("extra tools", or_none(&s.languages)),
         ("docker", if s.docker { "on" } else { "off" }.into()),
         (
             "size",

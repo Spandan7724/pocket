@@ -50,12 +50,19 @@ fn info() -> SetupInfo {
                 found,
             })
             .to_vec(),
-        languages: [("go", "Go"), ("rust", "Rust")]
-            .map(|(name, label)| LanguageChoice {
-                name: name.into(),
-                label: label.into(),
-            })
-            .to_vec(),
+        languages: [
+            ("go", "Go"),
+            ("rust", "Rust"),
+            ("java", "Java"),
+            ("ruby", "Ruby"),
+            ("bun", "Bun"),
+            ("deno", "Deno"),
+        ]
+        .map(|(name, label)| LanguageChoice {
+            name: name.into(),
+            label: label.into(),
+        })
+        .to_vec(),
         shells: ["bash", "zsh", "fish"]
             .map(|n| ShellChoice {
                 name: n.into(),
@@ -96,7 +103,9 @@ fn form() -> Form {
 }
 
 fn screen(f: &Form, w: u16, h: u16) -> String {
-    scenes::text(&draw(f, w, h))
+    let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+    t.draw(|fr| draw(fr, f)).unwrap();
+    scenes::text(t.backend().buffer())
 }
 
 fn press(f: &mut Form, keys: &[KeyCode]) -> Option<Done> {
@@ -249,4 +258,36 @@ fn small_terminals_and_escape() {
         press(&mut f, &[KeyCode::Home]);
     }
     assert_eq!(press(&mut f, &[KeyCode::Esc]), Some(Done::Cancel));
+}
+
+#[test]
+fn section_keys_show_included_tools_and_separate_runtimes() {
+    let mut f = form();
+    go(&mut f, "[ ] Go");
+    insta::assert_snapshot!("setup-tools-80x24", screen(&f, 80, 24));
+    press(&mut f, &[KeyCode::PageDown, SPACE]);
+    assert!(screen(&f, 80, 24).contains("JS runtimes   ▸ [x] Bun"));
+    assert!(screen(&f, 40, 10).contains("JS runtimes"));
+    press(&mut f, &[KeyCode::PageUp]);
+    assert!(screen(&f, 80, 24).contains("▸ [ ] Go"));
+    go(&mut f, "[x] mu");
+    press(&mut f, &[SPACE]);
+    go(&mut f, "[x] Bun");
+    assert!(!screen(&f, 80, 24).contains("installed by mu"));
+    assert_eq!(save(&mut f).settings.languages, ["bun"]);
+}
+
+#[test]
+fn config_is_compact_even_in_a_large_terminal() {
+    let mut f = form();
+    f.install = false;
+    let text = screen(&f, 160, 50);
+    let lines: Vec<_> = text.lines().collect();
+    let last = lines
+        .iter()
+        .position(|l| l.contains("Open a port"))
+        .unwrap();
+    let footer = lines.iter().position(|l| l.contains("enter save")).unwrap();
+    assert!(footer - last <= 6);
+    assert!(text.contains("pocket config") && text.contains("enter save"));
 }

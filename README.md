@@ -52,7 +52,7 @@ base image in `target/dist`. It uploads nothing.
 
 | Command | |
 |---|---|
-| `pocket setup` | Choose agents, logins, shell, languages, Docker and size. Once; `pocket config` changes it later |
+| `pocket setup` | Choose agents, logins, shell, extra tools, Docker and size. Once; `pocket config` changes it later |
 | `pocket` | A shell in this folder's VM |
 | `pocket run -- npm test` | One command in a VM that is deleted afterwards, with its exit code |
 | `pocket new` | One more VM with its own copy of the folder, for work side by side |

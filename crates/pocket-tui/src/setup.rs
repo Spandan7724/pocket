@@ -2,14 +2,12 @@
 //! alone is enough. A pure model driven by keys, drawn by [`draw`].
 
 use pocket_proto::rpc::{HostLogin, Settings, SetupInfo};
-use ratatui::buffer::Buffer;
+use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::crossterm::{cursor, execute, queue, terminal};
 use ratatui::layout::Rect;
-use ratatui::prelude::{IntoCrossterm, Widget};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
-use std::io::{self, Write};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use std::io;
 
 use crate::theme::Theme;
 
@@ -187,15 +185,14 @@ impl Form {
             KeyCode::Down | KeyCode::Tab => self.focus = (self.focus + 1).min(last),
             KeyCode::PageDown | KeyCode::PageUp => {
                 let rows = self.rows();
-                let section = Self::section(row);
-                let start =
-                    |i: usize| i == 0 || Self::section(rows[i - 1]) != Self::section(rows[i]);
+                let section = self.section(row);
+                let start = |i: usize| i == 0 || self.section(rows[i - 1]) != self.section(rows[i]);
                 self.focus = if k.code == KeyCode::PageDown {
                     (self.focus + 1..=last).find(|&i| start(i)).unwrap_or(last)
                 } else {
                     (0..self.focus)
                         .rev()
-                        .find(|&i| start(i) && Self::section(rows[i]) != section)
+                        .find(|&i| start(i) && self.section(rows[i]) != section)
                         .unwrap_or(0)
                 };
             }
@@ -346,13 +343,16 @@ impl Form {
         }
     }
 
-    fn section(row: Row) -> &'static str {
+    fn section(&self, row: Row) -> &'static str {
         match row {
             Row::Agent(_) => "Agents",
             Row::Login(_) | Row::ClaudeToken | Row::Copy(_) => "Logins",
             Row::GitHub | Row::GitName | Row::GitEmail => "Git",
             Row::Shell | Row::ShellSettings => "Shell",
-            Row::Language(_) => "Languages",
+            Row::Language(i) if matches!(self.info.languages[i].name.as_str(), "bun" | "deno") => {
+                "JS runtimes"
+            }
+            Row::Language(_) => "Toolchains",
             Row::Docker => "Containers",
             Row::Cpus | Row::Memory | Row::Disk => "Size of a VM",
             Row::Port => "Local models",
@@ -434,7 +434,21 @@ impl Form {
             }
             Row::Language(i) => {
                 let l = &self.info.languages[i];
-                (tick(has(&s.languages, &l.name), &l.label), String::new())
+                let note = match l.name.as_str() {
+                    "bun" if has(&s.agents, "mu") => "also installed by mu",
+                    "bun" | "deno" => "JavaScript / TypeScript",
+                    _ => "",
+                };
+                let version = s
+                    .languages
+                    .iter()
+                    .filter_map(|v| v.split_once('@'))
+                    .find(|(name, _)| *name == l.name);
+                let label = match version {
+                    Some((_, v)) => format!("{} {v}", l.label),
+                    None => l.label.clone(),
+                };
+                (tick(has(&s.languages, &l.name), &label), note.into())
             }
             Row::Docker => (tick(s.docker, "Docker"), "with compose".into()),
             Row::Cpus => (
@@ -465,12 +479,12 @@ impl Form {
     }
 
     /// What the row in focus means.
-    fn help(&self, row: Row) -> Vec<String> {
+    fn help(&self, row: Row, narrow: bool) -> Vec<String> {
         let one = |t: &str| vec![t.to_string()];
         match row {
-            Row::Agent(_) => {
-                one("New VMs include these agents. Change them later with pocket config.")
-            }
+            Row::Agent(_) => one(
+                "Install selected agents in every new VM. Each VM can update them independently.",
+            ),
             Row::Login(_) => {
                 one("The VM uses this login through pocket. The real key stays on this machine.")
             }
@@ -499,8 +513,23 @@ impl Form {
                 v[1..].sort_by_key(|l| !l.contains("  left out: "));
                 v
             }
-            Row::Language(_) => {
-                one("Python and Node are included. Projects can add other languages as needed.")
+            Row::Language(_) if narrow => vec![
+                "Included in every VM: Python, C, C++ and Node.js.".into(),
+                "Select extras here for all new VMs, or let projects request them as needed."
+                    .into(),
+            ],
+            Row::Language(i)
+                if self.info.languages[i].name == "bun"
+                    && has(&self.answers.settings.agents, "mu") =>
+            {
+                one("mu already installs Bun. Select it here to also install it through mise.")
+            }
+            Row::Language(i) => {
+                let label = &self.info.languages[i].label;
+                vec![
+                    format!("Install {label} in every new VM."),
+                    "Leave it off to let projects request it as needed.".into(),
+                ]
             }
             Row::Docker => {
                 one("Starts on first use inside the VM, separate from Docker on this machine.")
@@ -517,201 +546,235 @@ fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
-const HEIGHT: u16 = 10;
+fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    let w = width.min(area.width);
+    let h = height.min(area.height);
+    Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    )
+}
 
-pub fn draw(form: &Form, width: u16, height: u16) -> Buffer {
-    let area = Rect::new(0, 0, width.min(100), height.min(HEIGHT));
-    let mut buf = Buffer::empty(area);
+pub fn draw(f: &mut Frame, form: &Form) {
     let t = form.theme;
-    let line = |y| Rect::new(0, y, area.width, 1);
+    let screen = f.area();
+    let rows = form.rows();
+    let focus = form.focus.min(rows.len() - 1);
+    let row = rows[focus];
+    let narrow = screen.width < 58;
+    let mut lines = Vec::new();
+    let mut at = 0;
+    let mut included = None;
+    for (i, &item) in rows.iter().enumerate() {
+        let section = form.section(item);
+        if i > 0 && section != form.section(rows[i - 1]) && screen.height >= 17 {
+            lines.push(None);
+        }
+        if item == Row::Language(0) && !narrow {
+            included = Some(lines.len());
+            lines.push(None);
+        }
+        if i == focus {
+            at = lines.len();
+        }
+        lines.push(Some(item));
+    }
+    let header = if screen.height >= 14 {
+        2
+    } else {
+        u16::from(screen.height >= 4)
+    };
+    let help = match screen.height {
+        0..=7 => 0,
+        8..=13 => 2,
+        _ => 4,
+    };
+    let footer = u16::from(screen.height >= 2);
+    let area = centered(screen, 88, lines.len() as u16 + header + help + footer);
+    let line = |y| Rect::new(area.x, y, area.width, 1);
+    if header > 0 {
+        let name = if form.install {
+            "pocket setup"
+        } else {
+            "pocket config"
+        };
+        let note = if narrow {
+            form.section(row)
+        } else if form.install {
+            "Change later with pocket config"
+        } else {
+            "Defaults for new VMs"
+        };
+        f.render_widget(
+            Line::from(vec![
+                Span::styled(format!(" {name}"), t.title()),
+                Span::styled(format!("   {note}"), t.dim()),
+            ]),
+            line(area.y),
+        );
+        if area.width >= 54 {
+            f.render_widget(
+                Line::styled(format!("{} / {} ", focus + 1, rows.len()), t.dim()).right_aligned(),
+                line(area.y),
+            );
+        }
+    }
+    let h = usize::from(area.height.saturating_sub(header + help + footer));
+    let mut top = (at + 1 + h * 2 / 5)
+        .saturating_sub(h)
+        .min(lines.len().saturating_sub(h));
+    if lines[top].is_none() && Some(top) != included {
+        top += 1;
+    }
+    let mut previous = "";
+    for (j, &item) in lines.iter().skip(top).take(h).enumerate() {
+        if Some(j + top) == included {
+            f.render_widget(
+                Line::from(vec![
+                    Span::styled(" Included        ", t.title()),
+                    Span::styled("Python · C · C++ · Node.js", t.dim()),
+                ]),
+                line(area.y + header + j as u16),
+            );
+        }
+        let Some(item) = item else { continue };
+        let section = form.section(item);
+        let here = j + top == at;
+        let (text, note) = form.line(item);
+        let mut spans = vec![];
+        if !narrow {
+            let label = if section == previous { "" } else { section };
+            spans.push(Span::styled(format!(" {label:<14}"), t.title()));
+        }
+        previous = section;
+        spans.push(Span::styled(if here { "▸ " } else { "  " }, t.key()));
+        let pad = if narrow {
+            0
+        } else {
+            24usize.saturating_sub(Span::raw(&text).width())
+        };
+        spans.push(Span::styled(
+            format!("{text}{}", " ".repeat(pad)),
+            if here {
+                t.selected()
+            } else {
+                Default::default()
+            },
+        ));
+        spans.push(Span::styled(format!("  {note}"), t.dim()));
+        f.render_widget(Line::from(spans), line(area.y + header + j as u16));
+    }
+    for (show, y, mark) in [
+        (top > 0, area.y + header, "↑"),
+        (
+            top + h < lines.len(),
+            area.bottom().saturating_sub(footer + help + 1),
+            "↓",
+        ),
+    ] {
+        if show && area.width > 2 {
+            f.render_widget(
+                Span::styled(mark, t.key()),
+                Rect::new(area.right() - 1, y, 1, 1),
+            );
+        }
+    }
+    if help > 0 {
+        let rect = Rect::new(area.x, area.bottom() - footer - help, area.width, help);
+        let text: Vec<_> = form.help(row, narrow).into_iter().map(Line::from).collect();
+        let border = if help >= 4 {
+            Borders::TOP
+        } else {
+            Borders::NONE
+        };
+        let block = Block::new()
+            .borders(border)
+            .border_style(t.dim())
+            .padding(ratatui::widgets::Padding::horizontal(1));
+        f.render_widget(
+            Paragraph::new(text).wrap(Wrap { trim: true }).block(block),
+            rect,
+        );
+    }
+    if footer > 0 {
+        let change = match row {
+            Row::Shell | Row::Cpus | Row::Memory | Row::Disk => ("←→", "change"),
+            Row::GitName | Row::GitEmail => ("type", "edit"),
+            Row::Port => ("space", "toggle or type"),
+            _ => ("space", "toggle"),
+        };
+        let mut hints = vec![("↑↓", "move")];
+        if area.width >= 76 {
+            hints.push(("PgUp/PgDn", "section"));
+        }
+        hints.extend([
+            change,
+            ("enter", if form.install { "install" } else { "save" }),
+            ("esc", "cancel"),
+        ]);
+        let mut spans = vec![];
+        for (key, action) in hints {
+            spans.push(Span::styled(format!(" {key}"), t.key()));
+            if !narrow || key == "enter" {
+                spans.push(Span::styled(format!(" {action} "), t.dim()));
+            }
+        }
+        f.render_widget(Line::from(spans), line(area.bottom() - 1));
+    }
     if let Some(l) = form.asking.and_then(|i| form.copies().get(i).copied()) {
+        f.render_widget(Clear, screen);
+        if copy_too_small(screen) {
+            f.render_widget(Line::from("Enlarge to 42×11 or Esc to cancel"), screen);
+            return;
+        }
+        let rect = centered(screen, 70, if screen.width >= 70 { 8 } else { 11 });
         let question = format!(
             "Copy the {} login for {} into every new VM?",
             l.provider,
             form.label(&l.agent)
         );
-        Paragraph::new(vec![
+        let prompt = vec![
             Line::styled(question, t.attention()),
             Line::default(),
             Line::from(COPY_WARNING),
             Line::default(),
             Line::styled("y copy it   any other key keep it out", t.key()),
-        ])
-        .wrap(Wrap { trim: true })
-        .render(area, &mut buf);
-        return buf;
-    }
-    let rows = form.rows();
-    let focus = form.focus.min(rows.len() - 1);
-    let row = rows[focus];
-    let name = if form.install {
-        "pocket setup"
-    } else {
-        "pocket config"
-    };
-    let narrow = area.width < 56;
-    let header = u16::from(area.height >= 3);
-    if header > 0 {
-        Line::from(vec![
-            Span::styled(name, t.title()),
-            Span::styled(format!("   {} / {}", focus + 1, rows.len()), t.dim()),
-            Span::styled(
-                if narrow {
-                    format!("   {}", Form::section(row))
-                } else {
-                    "   PgUp/PgDn sections".into()
-                },
-                t.dim(),
-            ),
-        ])
-        .render(line(0), &mut buf);
-    }
-    let details = if area.height < 7 {
-        0
-    } else if row == Row::ShellSettings {
-        4
-    } else {
-        2
-    };
-    let count = area.height.saturating_sub(header + details + 1).max(1) as usize;
-    let top = (focus + 2)
-        .saturating_sub(count)
-        .min(focus)
-        .min(rows.len().saturating_sub(count));
-    for (i, &item) in rows.iter().enumerate().skip(top).take(count) {
-        let here = i == focus;
-        let section = Form::section(item);
-        let label = if i == top || section != Form::section(rows[i - 1]) {
-            section
-        } else {
-            ""
-        };
-        let (text, note) = form.line(item);
-        let mut spans = vec![];
-        if !narrow {
-            spans.push(Span::styled(format!("{label:<14}"), t.dim()));
-        }
-        spans.push(Span::styled(if here { "▸ " } else { "  " }, t.key()));
-        spans.push(Span::styled(
-            text,
-            if here { t.title() } else { Default::default() },
-        ));
-        if !note.is_empty() {
-            spans.push(Span::styled(format!("  {note}"), t.dim()));
-        }
-        Line::from(spans).render(line(header + (i - top) as u16), &mut buf);
-    }
-    if details > 0 {
-        let help: Vec<Line> = form.help(row).into_iter().map(Line::from).collect();
-        Paragraph::new(help)
-            .style(t.dim())
-            .wrap(Wrap { trim: true })
-            .render(
-                Rect::new(0, area.height - details - 1, area.width, details),
-                &mut buf,
-            );
-    }
-    if area.height > 1 {
-        let change = match row {
-            Row::Shell | Row::Cpus | Row::Memory | Row::Disk => "←→ change",
-            Row::GitName | Row::GitEmail => "type to edit  ctrl+u clear",
-            Row::Port => "space toggle  type port",
-            _ => "space toggle",
-        };
-        let save = if form.install {
-            "enter install"
-        } else {
-            "enter save"
-        };
-        let hints = if area.width < 64 {
-            format!(
-                "↑↓  {}  {save}  esc",
-                change.split("  ").next().unwrap_or_default()
-            )
-        } else {
-            format!("↑↓ move   {change}   {save}   esc cancel")
-        };
-        Line::styled(hints, t.accent()).render(line(area.height - 1), &mut buf);
-    }
-    buf
-}
-
-// Stay relative to the command line. An inline ratatui viewport would need a cursor
-// position reply, which some terminals and PTYs never send.
-fn paint(out: &mut impl Write, buf: &Buffer) -> io::Result<()> {
-    use ratatui::crossterm::style::{ContentStyle, PrintStyledContent};
-    let width = buf.area.width as usize;
-    for (i, row) in buf.content.chunks(width).enumerate() {
-        if i > 0 {
-            write!(out, "\r\n")?;
-        }
-        queue!(out, terminal::Clear(terminal::ClearType::CurrentLine))?;
-        let mut x = 0;
-        let end = row
-            .iter()
-            .rposition(|c| c.symbol() != " ")
-            .map_or(0, |i| i + 1);
-        while x < end {
-            let style = row[x].style();
-            let mut run = String::new();
-            while x < end && row[x].style() == style {
-                let symbol = row[x].symbol();
-                run.push_str(symbol);
-                x += Span::raw(symbol).width().max(1);
-            }
-            let style: ContentStyle = style.into_crossterm();
-            queue!(out, PrintStyledContent(style.apply(run)))?;
-        }
-    }
-    write!(out, "\r")?;
-    if buf.area.height > 1 {
-        queue!(out, cursor::MoveUp(buf.area.height - 1))?;
-    }
-    out.flush()
-}
-
-struct Inline;
-
-impl Drop for Inline {
-    fn drop(&mut self) {
-        let _ = execute!(
-            io::stdout(),
-            terminal::Clear(terminal::ClearType::FromCursorDown),
-            ratatui::crossterm::event::DisableBracketedPaste,
-            cursor::Show
+        ];
+        f.render_widget(
+            Paragraph::new(prompt)
+                .wrap(Wrap { trim: true })
+                .block(Block::bordered().border_style(t.accent())),
+            rect,
         );
-        let _ = terminal::disable_raw_mode();
     }
+}
+
+fn copy_too_small(area: Rect) -> bool {
+    area.width < 42 || area.height < 11
 }
 
 pub fn run(form: &mut Form) -> io::Result<Done> {
     use ratatui::crossterm::event::{self, Event};
-    terminal::enable_raw_mode()?;
-    let _guard = Inline;
-    let mut out = io::BufWriter::new(io::stdout().lock());
-    execute!(out, cursor::Hide, event::EnableBracketedPaste)?;
+    let _guard = crate::run::Guard::enter()?;
+    let mut term = ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(io::stdout()))?;
     loop {
-        let (w, h) = terminal::size()?;
-        let too_small = form.asking.is_some() && (w < 41 || h < HEIGHT);
-        let buf = if too_small {
-            let mut buf = Buffer::empty(Rect::new(0, 0, w.max(1), 1));
-            Line::from("Enlarge to 41×10 or Esc to cancel").render(buf.area, &mut buf);
-            buf
-        } else {
-            draw(form, w.saturating_sub(1).max(1), h.max(1))
-        };
-        paint(&mut out, &buf)?;
+        let screen = term.draw(|f| draw(f, form))?.area;
         match event::read()? {
-            Event::Key(k) if too_small && matches!(k.code, KeyCode::Char('y' | 'Y')) => continue,
+            Event::Key(k)
+                if form.asking.is_some()
+                    && copy_too_small(screen)
+                    && matches!(k.code, KeyCode::Char('y' | 'Y')) =>
+            {
+                continue;
+            }
             Event::Key(k) => {
                 if let Some(d) = form.key(k) {
                     return Ok(d);
                 }
             }
             Event::Paste(p) => form.paste(&p),
-            Event::Resize(..) => {
-                execute!(out, terminal::Clear(terminal::ClearType::FromCursorDown))?
-            }
             _ => {}
         }
     }

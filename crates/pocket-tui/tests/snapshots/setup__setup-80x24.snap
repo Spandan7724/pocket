@@ -2,13 +2,27 @@
 source: crates/pocket-tui/tests/setup.rs
 expression: "screen(&f, 80, 24)"
 ---
-pocket setup   1 / 21   PgUp/PgDn sections
-Agents        ▸ [x] mu  detected
-                [x] Claude Code  detected
-                [ ] Codex
-                [ ] OpenCode
-                [x] Pi  detected
-Logins          [x] mu  ChatGPT login, anthropic API key
-New VMs include these agents. Change them later with pocket config.
+ pocket setup   Change later with pocket config                          1 / 25
 
-↑↓ move   space toggle   enter install   esc cancel
+ Agents        ▸ [x] mu                    detected
+                 [x] Claude Code           detected
+                 [ ] Codex
+                 [ ] OpenCode
+                 [x] Pi                    detected
+
+ Logins          [x] mu                    ChatGPT login, anthropic API key
+                 [x] Pi                    anthropic API key
+                 [ ] Give Claude Code a token  asked for next
+                 [ ] Copy amazon-bedrock for Pi  ⚠ readable in the VM
+
+ Git             [ ] GitHub as you         push, pull requests
+                 Name    Sam Doe
+                 Email   sam@example.com
+
+ Shell           Default ‹ fish ›
+                 [x] Copy its settings     2 files, 1 line with keys left out  ↓
+────────────────────────────────────────────────────────────────────────────────
+ Install selected agents in every new VM. Each VM can update them
+ independently.
+
+ ↑↓ move  PgUp/PgDn section  space toggle  enter install  esc cancel

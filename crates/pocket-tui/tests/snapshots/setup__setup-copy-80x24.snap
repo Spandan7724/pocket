@@ -2,9 +2,19 @@
 source: crates/pocket-tui/tests/setup.rs
 expression: "screen(&f, 80, 24)"
 ---
-Copy the amazon-bedrock login for Pi into every new VM?
 
-Anything that runs in the VM can read it, send it elsewhere and keep using it.
-Pocket cannot revoke it.
 
-y copy it   any other key keep it out
+
+
+
+
+
+
+     ┌────────────────────────────────────────────────────────────────────┐
+     │Copy the amazon-bedrock login for Pi into every new VM?             │
+     │                                                                    │
+     │Anything that runs in the VM can read it, send it elsewhere and keep│
+     │using it. Pocket cannot revoke it.                                  │
+     │                                                                    │
+     │y copy it   any other key keep it out                               │
+     └────────────────────────────────────────────────────────────────────┘
