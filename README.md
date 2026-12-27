@@ -50,13 +50,14 @@ base image in `target/dist`. It uploads nothing.
 
 ## Everyday use
 
-| Command | |
+| Command | What it does |
 |---|---|
 | `pocket setup` | Choose agents, logins, shell, extra tools, Docker and size. Once; `pocket config` changes it later |
 | `pocket` | A shell in this folder's VM |
 | `pocket run -- npm test` | One command in a VM that is deleted afterwards, with its exit code |
 | `pocket new` | One more VM with its own copy of the folder, for work side by side |
 | `pocket ls` | Your VMs |
+| `pocket logs -f` | Follow network requests from this folder's VM |
 | `pocket web` | Manage pockets in a local browser dashboard |
 | `pocket apply` | Bring a VM's changes into your folder; `--undo` takes them back |
 | `pocket rm` | Delete VMs |
@@ -85,6 +86,26 @@ changes you have not applied.
 **Ports** that programs open in the VM appear on `127.0.0.1` by themselves.
 
 **Docker** is a choice in `setup`. It runs inside the VM, and containers follow the VM's network rules.
+
+## Troubleshoot an interrupted agent request
+
+If your agent reports `pocket proxy: upstream closed`, the proxy didn't receive a complete
+response header. Check the request from another terminal on the host. Run `pocket ls` to
+find the VM name, then replace `NAME` below.
+
+```sh
+pocket logs NAME --json
+pocket logs NAME -f
+```
+
+Find the provider's hostname in the JSON output and check `verdict`, `reason`, and `status`.
+An allowed request can still fail. A missing status with `allowed, still open` means the
+request was in progress when pocket logged it. Look for a later entry with the result.
+
+If requests stall as the conversation grows, update pocket and run `pocket daemon restart`
+on the host after active transfers finish. Older builds could leave the end of a large
+request buffered. Check what the agent already changed with `pocket diff NAME` before
+resuming. Watch the live log for a response status from the provider.
 
 ## What it protects from, and what it does not
 
