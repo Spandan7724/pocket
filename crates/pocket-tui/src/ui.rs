@@ -7,7 +7,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 
-use crate::app::{App, Loaded, Overlay, Row, TABS, Tab, View};
+use crate::app::{App, Loaded, Overlay, Row, TABS, Tab};
 use crate::theme::{self, Theme};
 
 fn count(n: usize, what: &str) -> String {
@@ -29,10 +29,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         centered_text(f, body, &app.theme, &["connecting to pocketd…"]);
     } else if app.pockets.is_empty() {
         empty_state(f, app, body);
-    } else if app.view == View::Grid {
-        grid(f, app, body);
     } else {
-        let left_w = (body.width * 38 / 100).clamp(28, 46).min(body.width);
+        let left_w = (body.width * 34 / 100).clamp(28, 40).min(body.width);
         let [left, right] =
             Layout::horizontal([Constraint::Length(left_w), Constraint::Min(10)]).areas(body);
         tree(f, app, left);
@@ -74,17 +72,15 @@ fn ago(now_ms: u64, t: u64) -> String {
 
 fn header(f: &mut Frame, app: &App, area: Rect) {
     let t = &app.theme;
-    let sessions: usize = app
+    let attention = app
         .pockets
         .iter()
-        .map(|p| {
-            p.sessions
-                .iter()
-                .filter(|s| s.state != SessionState::Exited)
-                .count()
+        .filter(|p| {
+            p.waiting() > 0
+                || matches!(p.info.state, PocketState::Broken { .. })
+                || app.approvals.iter().any(|a| a.pocket == p.info.name)
         })
-        .sum();
-    let waiting: usize = app.pockets.iter().map(|p| p.waiting()).sum();
+        .count();
     let mem: u64 = app
         .pockets
         .iter()
@@ -92,14 +88,13 @@ fn header(f: &mut Frame, app: &App, area: Rect) {
         .map(|p| (p.info.memory_mib as u64) << 20)
         .sum();
     // Most important first; the rest only when it fits.
-    let mut parts: Vec<Vec<Span>> = vec![vec![Span::raw(format!(
-        "{} · {}",
-        count(app.pockets.len(), "VM"),
-        count(sessions, "session")
-    ))]];
-    if waiting > 0 {
+    let mut parts = vec![vec![Span::raw(count(app.pockets.len(), "pocket"))]];
+    if attention > 0 {
         parts.push(vec![Span::styled(
-            format!("○ {waiting} need input"),
+            format!(
+                "○ {attention} {} attention",
+                if attention == 1 { "needs" } else { "need" }
+            ),
             t.attention(),
         )]);
     }
@@ -111,10 +106,6 @@ fn header(f: &mut Frame, app: &App, area: Rect) {
         } else {
             "?".into()
         }
-    ))]);
-    parts.push(vec![Span::raw(format!(
-        "↑{} req/min",
-        app.requests_per_min()
     ))]);
     if !app.connected {
         parts.insert(0, vec![Span::styled("⚠ pocketd unreachable", t.bad())]);
@@ -152,12 +143,12 @@ fn header(f: &mut Frame, app: &App, area: Rect) {
 fn empty_state(f: &mut Frame, app: &App, area: Rect) {
     let t = &app.theme;
     let lines = vec![
-        Line::styled("No VMs yet", t.title()),
+        Line::styled("No pockets yet", t.title()),
         Line::raw(""),
         Line::from(vec![
             Span::raw("Press "),
             Span::styled("n", t.key()),
-            Span::raw(" to create your first VM"),
+            Span::raw(" to create your first pocket"),
         ]),
         Line::styled("or run `pocket` in a project folder", t.dim()),
     ];
@@ -196,12 +187,12 @@ fn tree(f: &mut Frame, app: &mut App, area: Rect) {
     let t = app.theme;
     let title = if app.filtering || !app.filter.is_empty() {
         Line::from(vec![
-            Span::styled(" VMS ", t.title()),
+            Span::styled(" Pockets ", t.title()),
             Span::styled(format!("/{}", app.filter), t.accent()),
             Span::raw(if app.filtering { "▏ " } else { " " }),
         ])
     } else {
-        Line::styled(" VMS ", t.title())
+        Line::styled(" Pockets ", t.title())
     };
     let b = block(&t, title, true);
     let inner = b.inner(area);
@@ -224,7 +215,9 @@ fn tree(f: &mut Frame, app: &mut App, area: Rect) {
                 let p = &app.pockets[i];
                 let st = &p.info.state;
                 let mut spans = vec![
-                    Span::raw(if p.expanded && !p.sessions.is_empty() {
+                    Span::raw(if p.sessions.is_empty() {
+                        "  "
+                    } else if p.expanded {
                         "▼ "
                     } else {
                         "▶ "
@@ -243,8 +236,8 @@ fn tree(f: &mut Frame, app: &mut App, area: Rect) {
                         theme::pocket_style(&t, st),
                     ),
                 ];
-                if p.waiting() > 0 {
-                    spans.push(Span::styled(format!(" ○{}", p.waiting()), t.attention()));
+                if p.waiting() > 0 || app.approvals.iter().any(|a| a.pocket == p.info.name) {
+                    spans.push(Span::styled(" ○", t.attention()));
                 }
                 if p.info.net_mode.as_deref() == Some("full") {
                     spans.push(Span::styled(" ⚠net", t.bad()));
@@ -310,16 +303,24 @@ fn tabs_line(app: &App, width: u16) -> Line<'static> {
         .current_pocket()
         .map(|p| p.info.name.clone())
         .unwrap_or_default();
-    let mut spans = vec![
-        Span::styled(format!(" {name} "), t.title()),
-        Span::raw("─ "),
-    ];
-    let short = width < 64 + name.chars().count() as u16;
+    let mut spans = vec![Span::raw(" ")];
+    if width >= 60 {
+        spans.push(Span::styled(
+            format!("{} ", trunc(&name, usize::from(width - 56))),
+            t.title(),
+        ));
+        spans.push(Span::raw("─ "));
+    }
     for (i, tab) in TABS.iter().enumerate() {
-        let label = if short {
-            format!("{} {}", i + 1, &tab.label()[..3])
+        let title = if *tab == Tab::Overview && matches!(app.current(), Some(Row::Session(..))) {
+            "Session"
         } else {
-            format!("{} {}", i + 1, tab.label())
+            tab.label()
+        };
+        let label = if width < 50 {
+            format!("{} {}", i + 1, &title[..3])
+        } else {
+            format!("{} {}", i + 1, title)
         };
         if *tab == app.tab {
             spans.push(Span::styled(
@@ -340,11 +341,13 @@ fn detail(f: &mut Frame, app: &mut App, area: Rect) {
     let inner = b.inner(area);
     f.render_widget(b, area);
     match app.tab {
-        Tab::Session => session_tab(f, app, inner),
+        Tab::Overview if matches!(app.current(), Some(Row::Session(..))) => {
+            session_tab(f, app, inner)
+        }
+        Tab::Overview => overview(f, app, inner),
         Tab::Diff => diff_tab(f, app, inner),
         Tab::Network => net_tab(f, app, inner),
         Tab::Ports => ports_tab(f, app, inner),
-        Tab::Info => info_tab(f, app, inner),
     }
 }
 
@@ -420,6 +423,7 @@ fn session_tab(f: &mut Frame, app: &App, area: Rect) {
             let parser = screen.lock().unwrap_or_else(|e| e.into_inner());
             crate::pane::draw(parser.screen(), body, f.buffer_mut(), t);
         }
+        None if s.state == SessionState::Exited => centered_text(f, body, t, &["session ended"]),
         None => centered_text(f, body, t, &["connecting to the session…"]),
     }
 }
@@ -449,19 +453,34 @@ fn loading<T>(f: &mut Frame, t: &Theme, area: Rect, l: Option<&Loaded<T>>) -> Op
 /// Files and +/- counts of a unified diff.
 pub fn diff_files(text: &str) -> Vec<(String, u32, u32)> {
     let mut out: Vec<(String, u32, u32)> = vec![];
+    let mut hunk = false;
     for l in text.lines() {
-        if let Some(rest) = l.strip_prefix("diff --git a/") {
+        if let Some(rest) = l.strip_prefix("diff --git ") {
+            hunk = false;
+            let rest = rest.strip_prefix("a/").unwrap_or(rest);
             let name = rest.split(" b/").next().unwrap_or(rest).to_string();
             out.push((name, 0, 0));
-        } else if let Some(last) = out.last_mut() {
-            if l.starts_with('+') && !l.starts_with("+++") {
+        } else if l.starts_with("@@ ") {
+            hunk = true;
+        } else if hunk && let Some(last) = out.last_mut() {
+            if l.starts_with('+') {
                 last.1 += 1;
-            } else if l.starts_with('-') && !l.starts_with("---") {
+            } else if l.starts_with('-') {
                 last.2 += 1;
             }
         }
     }
     out
+}
+
+pub fn change_summary(text: &str) -> crate::app::ChangeSummary {
+    let files = diff_files(text);
+    crate::app::ChangeSummary {
+        files: files.len(),
+        added: files.iter().map(|f| f.1).sum(),
+        removed: files.iter().map(|f| f.2).sum(),
+        partial: (!text.trim().is_empty() && files.is_empty()) || text.contains("\n… cut:"),
+    }
 }
 
 fn diff_tab(f: &mut Frame, app: &App, area: Rect) {
@@ -471,6 +490,14 @@ fn diff_tab(f: &mut Frame, app: &App, area: Rect) {
     };
     if p.info.repo_path.is_none() {
         return centered_text(f, area, t, &["scratch pocket — no repository to diff"]);
+    }
+    if p.info.state != PocketState::Running {
+        return centered_text(
+            f,
+            area,
+            t,
+            &["Start or resume this pocket to review changes"],
+        );
     }
     let d = app.details.get(&p.info.name).and_then(|d| d.diff.as_ref());
     if loading(f, t, area, d).is_none() {
@@ -492,11 +519,11 @@ fn diff_tab(f: &mut Frame, app: &App, area: Rect) {
     let files = diff_files(text);
     let (add, del) = files.iter().fold((0, 0), |(a, d), f| (a + f.1, d + f.2));
     let mut lines = vec![Line::from(vec![
-        Span::styled(format!(" {} files ", files.len()), t.title()),
+        Span::styled(format!(" {} ", count(files.len(), "file")), t.title()),
         Span::styled(format!("+{add}"), t.added()),
         Span::raw(" "),
         Span::styled(format!("-{del}"), t.removed()),
-        Span::styled("   a apply · P pull request · J/K scroll", t.dim()),
+        Span::styled("   J/K scroll", t.dim()),
     ])];
     for (name, a, d) in files.iter().take(8) {
         lines.push(Line::from(vec![
@@ -706,176 +733,192 @@ fn ports_tab(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(lines), area);
 }
 
-fn info_tab(f: &mut Frame, app: &App, area: Rect) {
+fn overview(f: &mut Frame, app: &App, area: Rect) {
     let t = &app.theme;
     let Some(p) = app.current_pocket() else {
-        return;
-    };
-    let i = &p.info;
-    let kv = |k: &str, v: String| {
-        Line::from(vec![
-            Span::styled(format!(" {k:<14}"), t.dim()),
-            Span::raw(v),
-        ])
-    };
-    let mut lines = vec![
-        kv(
-            "state",
-            format!("{} {}", theme::pocket_glyph(&i.state), i.state.label()),
-        ),
-        kv("image", i.preset.clone()),
-        kv("version", trunc(&i.image_digest, 30)),
-        kv(
-            "resources",
-            format!(
-                "{} vCPU · {} MiB RAM · {} disk ({} used)",
-                i.vcpus,
-                i.memory_mib,
-                human(i.disk_bytes),
-                human(i.disk_used_bytes)
-            ),
-        ),
-        kv(
-            "network",
-            format!(
-                "{} profile · {} mode",
-                i.net_profile,
-                i.net_mode.clone().unwrap_or_else(|| "proxy".into())
-            ),
-        ),
-        kv(
-            "started from",
-            i.started_from.clone().unwrap_or_else(|| "-".into()),
-        ),
-        kv("template", i.template.clone().unwrap_or_else(|| "-".into())),
-        kv(
-            "repository",
-            i.repo_path
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "none (scratch)".into()),
-        ),
-        kv("branch", i.branch.clone().unwrap_or_else(|| "-".into())),
-        kv(
-            "base",
-            i.base_ref
-                .clone()
-                .map(|b| trunc(&b, 12))
-                .unwrap_or_else(|| "-".into()),
-        ),
-        kv("created", format!("{} ago", ago(app.now_ms, i.created_at))),
-        kv(
-            "last active",
-            format!("{} ago", ago(app.now_ms, i.last_active_at)),
-        ),
-        kv("sessions", format!("{}", p.sessions.len())),
-    ];
-    if i.net_mode.as_deref() == Some("full") {
-        lines.push(Line::raw(""));
-        lines.push(Line::styled(
-            " ⚠ full network access: not filtered by the pocket proxy",
-            t.bad(),
-        ));
-    }
-    f.render_widget(Paragraph::new(lines), area);
-}
-
-fn grid(f: &mut Frame, app: &App, area: Rect) {
-    let t = &app.theme;
-    let cells = app.grid();
-    if cells.is_empty() {
         return centered_text(
             f,
             area,
             t,
-            &["no live sessions to show", "", "g returns to the tree"],
+            &["No matching pockets", "Esc clears the filter"],
         );
-    }
-    let shown: Vec<(usize, usize)> = if app.zoom {
-        vec![cells[app.grid_focus.min(cells.len() - 1)]]
-    } else {
-        cells.clone()
     };
-    let n = if shown.len() <= 1 {
-        1
-    } else if shown.len() <= 4 {
-        2
-    } else {
-        3
+    let i = &p.info;
+    let kv = |key: &str, value: String| {
+        Line::from(vec![
+            Span::styled(format!("  {key:<13}"), t.dim()),
+            Span::raw(value),
+        ])
     };
-    let rows = Layout::vertical(vec![Constraint::Ratio(1, n as u32); n]).split(area);
-    for (k, &(i, j)) in shown.iter().enumerate() {
-        let r = rows[k / n];
-        let cols = Layout::horizontal(vec![Constraint::Ratio(1, n as u32); n]).split(r);
-        let cell = cols[k % n];
-        let p = &app.pockets[i];
-        let s = &p.sessions[j];
-        let focused = !app.zoom && cells.get(app.grid_focus) == Some(&(i, j)) || app.zoom;
-        let code = s.info.exited.map(|e| e.code());
-        let title = Line::from(vec![
-            Span::styled(format!(" {}:{} ", p.info.name, s.info.name), t.title()),
+    let mut lines = vec![
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled(
+                format!("  {} {}  ", theme::pocket_glyph(&i.state), i.state.label()),
+                theme::pocket_style(t, &i.state),
+            ),
             Span::styled(
                 format!(
-                    "{} {} ",
-                    theme::session_glyph(s.state, code),
-                    theme::session_label(s.state)
+                    "{} vCPU · {} RAM · {} disk",
+                    i.vcpus,
+                    human(u64::from(i.memory_mib) << 20),
+                    human(i.disk_bytes)
                 ),
-                theme::session_style(t, s.state, code),
+                t.title(),
             ),
-        ]);
-        let b = block(t, title, focused);
-        let inner = b.inner(cell);
-        f.render_widget(b, cell);
-        match app.screens.get(&(p.info.name.clone(), s.info.name.clone())) {
-            Some(screen) => {
-                let parser = screen.lock().unwrap_or_else(|e| e.into_inner());
-                crate::pane::draw(parser.screen(), inner, f.buffer_mut(), t);
-            }
-            None => centered_text(f, inner, t, &["connecting…"]),
+        ]),
+        Line::raw(""),
+        kv(
+            "Repository",
+            i.repo_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "Scratch pocket".into()),
+        ),
+    ];
+    if let Some(branch) = &i.branch {
+        lines.push(kv("Branch", branch.clone()));
+    }
+    lines.push(kv("Network", i.net_profile.clone()));
+    if i.net_mode.as_deref() == Some("full") {
+        lines.push(Line::styled(
+            "  ⚠ Full access · network traffic is unfiltered",
+            t.bad(),
+        ));
+    }
+    if let PocketState::Broken { reason } = &i.state {
+        lines.push(Line::styled(format!("  ⚠ {reason}"), t.bad()));
+    }
+    let approvals = app.approvals.iter().filter(|a| a.pocket == i.name).count();
+    if approvals > 0 {
+        lines.push(Line::styled(
+            format!("  ○ {} pending · 3 Network", count(approvals, "approval")),
+            t.attention(),
+        ));
+    }
+    if i.state == PocketState::Running && !app.advanced {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(vec![
+            Span::styled("  Sessions", t.title()),
+            Span::styled(
+                if p.sessions.is_empty() {
+                    "   t new shell"
+                } else if p.expanded {
+                    "   ↓ select to preview"
+                } else {
+                    "   → expand to preview"
+                },
+                t.dim(),
+            ),
+        ]));
+        for s in &p.sessions {
+            let code = s.info.exited.map(|e| e.code());
+            let label = code
+                .map(|n| format!("exit {n}"))
+                .unwrap_or_else(|| theme::session_label(s.state).into());
+            lines.push(Line::from(vec![
+                Span::raw(format!("  {:<20}", trunc(&s.info.name, 19))),
+                Span::styled(
+                    format!("{} {label}", theme::session_glyph(s.state, code)),
+                    theme::session_style(t, s.state, code),
+                ),
+            ]));
+        }
+        if i.repo_path.is_some() {
+            lines.push(Line::raw(""));
+            lines.push(Line::from(vec![
+                Span::styled("  Changes", t.title()),
+                Span::styled("   2 review · r refresh", t.dim()),
+            ]));
+            lines.push(
+                match app.details.get(&i.name).and_then(|d| d.summary.as_ref()) {
+                    Some(Loaded::Ready(c)) if c.partial => {
+                        Line::styled("  See Changes for the partial diff", t.dim())
+                    }
+                    Some(Loaded::Ready(c)) if c.files == 0 => Line::styled("  No changes", t.dim()),
+                    Some(Loaded::Ready(c)) => Line::from(vec![
+                        Span::raw(format!("  {:<20}", count(c.files, "file"))),
+                        Span::styled(format!("+{}", c.added), t.added()),
+                        Span::styled(format!("  −{}", c.removed), t.removed()),
+                    ]),
+                    Some(Loaded::Failed(_)) => {
+                        Line::styled("  Review unavailable · 2 for details", t.attention())
+                    }
+                    _ => Line::styled("  Checking changes…", t.dim()),
+                },
+            );
         }
     }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        if app.advanced {
+            "  v Hide advanced details"
+        } else {
+            "  v Advanced details"
+        },
+        t.dim(),
+    ));
+    if app.advanced {
+        lines.extend([
+            kv("Image", i.preset.clone()),
+            kv("Digest", i.image_digest.clone()),
+            kv("Disk used", human(i.disk_used_bytes)),
+            kv("Mode", i.net_mode.clone().unwrap_or_else(|| "proxy".into())),
+            kv("Created", format!("{} ago", ago(app.now_ms, i.created_at))),
+            kv(
+                "Last active",
+                format!("{} ago", ago(app.now_ms, i.last_active_at)),
+            ),
+        ]);
+        for (label, value) in [
+            ("Started from", &i.started_from),
+            ("Template", &i.template),
+            ("Base", &i.base_ref),
+        ] {
+            if let Some(v) = value {
+                lines.push(kv(label, v.clone()));
+            }
+        }
+    }
+    let height: usize = lines
+        .iter()
+        .map(|l| l.width().max(1).div_ceil(usize::from(area.width.max(1))))
+        .sum();
+    let max = height.saturating_sub(area.height as usize);
+    let body = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .scroll((usize::from(app.detail_scroll).min(max) as u16, 0));
+    f.render_widget(body, area);
 }
 
 fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
     if app.filtering {
         return vec![("⏎", "keep filter"), ("Esc", "clear")];
     }
-    if app.pockets.is_empty() {
-        return vec![
-            ("n", "new VM"),
-            (":", "commands"),
-            ("?", "help"),
-            ("q", "quit"),
-        ];
-    }
-    if app.view == View::Grid {
-        return vec![
-            ("⏎", "attach"),
-            ("↑↓", "focus"),
-            ("z", "zoom"),
-            ("g", "tree"),
-            ("?", "help"),
-            ("q", "quit"),
-        ];
-    }
-    let mut v = vec![("⏎", "attach"), ("n", "new"), ("t", "shell")];
+    let Some(p) = app.current_pocket() else {
+        return vec![("n", "new pocket"), ("?", "help"), ("q", "quit")];
+    };
+    let mut v = match p.info.state {
+        PocketState::Stopped | PocketState::Broken { .. } => vec![("s", "start"), ("n", "new")],
+        PocketState::Creating => vec![("n", "new")],
+        PocketState::Paused | PocketState::Hibernated => {
+            vec![("⏎", "attach"), ("n", "new"), ("p", "resume")]
+        }
+        PocketState::Running => vec![("⏎", "attach"), ("n", "new"), ("p", "pause")],
+    };
     match app.tab {
-        Tab::Diff => v.extend([("a", "apply"), ("P", "PR")]),
-        Tab::Network => v.extend([("o/A/D", "approve")]),
-        Tab::Ports => v.push(("o", "open")),
-        Tab::Session | Tab::Info => {}
+        Tab::Diff if p.info.repo_path.is_some() && p.info.state == PocketState::Running => {
+            v.extend([("a", "apply"), ("P", "PR")])
+        }
+        Tab::Network if app.approvals.iter().any(|a| a.pocket == p.info.name) => {
+            v.push(("o/A/D", "decide"))
+        }
+        Tab::Ports if matches!(app.details.get(&p.info.name).and_then(|d|d.ports.as_ref()),Some(Loaded::Ready(ports)) if !ports.is_empty()) => {
+            v.push(("o", "open"))
+        }
+        _ => v.extend([("x", "remove"), ("/", "filter")]),
     }
-    let paused = app
-        .current_pocket()
-        .is_some_and(|p| matches!(p.info.state, PocketState::Paused | PocketState::Hibernated));
-    v.push(("p", if paused { "resume" } else { "pause" }));
-    v.extend([
-        ("x", "remove"),
-        ("g", "grid"),
-        ("/", "filter"),
-        (":", "commands"),
-        ("?", "help"),
-    ]);
+    v.push(("?", "help"));
     v
 }
 
@@ -922,24 +965,22 @@ pub const HELP: &[(&str, &str)] = &[
     ("↑↓ j k", "move"),
     ("← → h l", "collapse / expand"),
     ("⏎", "attach (full screen; Ctrl-] d returns here)"),
-    ("Tab 1-5", "Session · Diff · Network · Ports · Info"),
-    ("d N P I", "jump to Diff · Network · Ports · Info"),
-    ("g / z", "grid of live sessions / zoom one"),
-    ("n", "new VM"),
+    ("Tab 1-4", "Overview · Changes · Network · Ports"),
+    ("v", "advanced pocket details (Overview)"),
+    ("PgUp PgDn", "scroll details"),
+    ("n", "new pocket"),
     ("t", "new shell session"),
     ("p / H", "pause–resume / hibernate"),
     ("s / x", "stop–start / remove (asks first)"),
-    ("a / P", "apply / pull request (Diff tab)"),
+    ("a / P", "apply / pull request (Changes tab)"),
     (
         "o A D",
         "allow once · allow for the VM · deny (Network tab)",
     ),
     ("o", "open forwarded port (Ports tab)"),
     ("/", "filter"),
-    (": Ctrl-P", "command palette"),
-    ("T", "theme: dark · light · no colour"),
     ("r", "refresh"),
-    ("q", "quit (VMs keep running)"),
+    ("q", "quit (pockets keep running)"),
 ];
 
 fn overlay(f: &mut Frame, app: &App, o: &Overlay, area: Rect) {
@@ -959,37 +1000,12 @@ fn overlay(f: &mut Frame, app: &App, o: &Overlay, area: Rect) {
                 .collect();
             let mut lines = lines;
             lines.push(Line::raw(""));
-            lines.push(Line::styled(" ● working  ○ input needed  · idle  ‖ paused  ◌ hibernated  ✓ ✗ exited  ⚠ attention", t.dim()));
+            lines.push(Line::styled(
+                " ● working  ○ attention  · idle  ‖ paused  ◌ hibernated  ✓ ✗ exited",
+                t.dim(),
+            ));
             f.render_widget(
                 Paragraph::new(lines).block(block(t, Line::styled(" keys ", t.title()), true)),
-                r,
-            );
-        }
-        Overlay::Palette { query, sel } => {
-            let items = App::palette_matches(query);
-            let r = centered(area, 60, (items.len() as u16 + 4).min(20));
-            f.render_widget(Clear, r);
-            let mut lines = vec![Line::from(vec![
-                Span::styled(" › ", t.accent()),
-                Span::raw(query.clone()),
-                Span::raw("▏"),
-            ])];
-            for (i, it) in items.iter().enumerate() {
-                let line = Line::from(vec![
-                    Span::raw(format!("   {:<44}", it.label)),
-                    Span::styled(it.key, t.key()),
-                ]);
-                lines.push(if i == *sel {
-                    line.style(t.selected())
-                } else {
-                    line
-                });
-            }
-            if items.is_empty() {
-                lines.push(Line::styled("   no matching command", t.dim()));
-            }
-            f.render_widget(
-                Paragraph::new(lines).block(block(t, Line::styled(" commands ", t.title()), true)),
                 r,
             );
         }
@@ -1031,7 +1047,11 @@ fn overlay(f: &mut Frame, app: &App, o: &Overlay, area: Rect) {
                 Span::raw(" cancel"),
             ]));
             f.render_widget(
-                Paragraph::new(lines).block(block(t, Line::styled(" new VM ", t.title()), true)),
+                Paragraph::new(lines).block(block(
+                    t,
+                    Line::styled(" new pocket ", t.title()),
+                    true,
+                )),
                 r,
             );
         }

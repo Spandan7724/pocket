@@ -414,12 +414,33 @@ fn handle(st: &mut State, c: Cmd, kick: &Sender<()>) {
         Cmd::LoadDiff(p) | Cmd::LoadStat(p) if !st.pockets.iter().any(|x| x.name == p) => {
             let _ = up.send(Update::Diff(p, Err("no such pocket".into())));
         }
+        Cmd::LoadSummary(p) => {
+            if !st
+                .pockets
+                .iter()
+                .any(|x| x.name == p && x.state == PocketState::Running && x.repo_path.is_some())
+            {
+                let _ = up.send(Update::Summary(p, Err("pocket unavailable".into())));
+                return;
+            }
+            std::thread::spawn(move || {
+                let r = Client::connect()
+                    .and_then(|mut c| crate::review::of(&mut c, &p, ReviewOf::Diff))
+                    .map(|r| pocket_tui::ui::change_summary(r.diff.as_deref().unwrap_or_default()))
+                    .map_err(|e| e.message);
+                let _ = up.send(Update::Summary(p, r));
+            });
+        }
         Cmd::LoadDiff(p) => {
             let up = up.clone();
             std::thread::spawn(move || {
                 let r = Client::connect()
                     .and_then(|mut c| crate::review::of(&mut c, &p, ReviewOf::Diff))
-                    .map(|r| r.diff.unwrap_or_default())
+                    .map(|r| {
+                        let text = r.diff.unwrap_or_default();
+                        let summary = pocket_tui::ui::change_summary(&text);
+                        (text, summary)
+                    })
                     .map_err(|e| e.message);
                 let _ = up.send(Update::Diff(p, r));
             });
@@ -483,6 +504,7 @@ fn handle(st: &mut State, c: Cmd, kick: &Sender<()>) {
         }
         Cmd::Pocket(name, a) => {
             let kick = kick.clone();
+            let applied = up.clone();
             background(&up, kick, move |c| {
                 let pocket = name.clone();
                 let (req, done) = match a {
@@ -527,7 +549,11 @@ fn handle(st: &mut State, c: Cmd, kick: &Sender<()>) {
                         "opened a pull request for",
                     ),
                 };
+                let applying = matches!(req, Request::ApplyFiles { .. });
                 let r = c.request(req)?;
+                if applying {
+                    let _ = applied.send(Update::Applied(name.clone()));
+                }
                 Ok(match r {
                     Response::Text { url: Some(u), .. } => format!("{done} {name}: {u}"),
                     Response::Text { text, .. } if !text.trim().is_empty() => {
@@ -621,6 +647,7 @@ pub fn run() -> Result<u8> {
             Outcome::Quit => return Ok(0),
             Outcome::Attach { pocket, session } => {
                 // The dashboard has left the screen; the attach owns the terminal now.
+                app.details.remove(&pocket);
                 let mut c = Client::connect()?;
                 if let Err(e) = crate::attach::attach(&mut c, &pocket, session) {
                     app.set_status(format!("attach {pocket}: {}", e.message), true);

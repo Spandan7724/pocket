@@ -8,13 +8,13 @@ use pocket_proto::rpc::{
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::app::{App, Details, Loaded, PocketRow, SessionRow, Tab, Update, View};
+use crate::app::{App, Details, Loaded, PocketRow, SessionRow, Tab, Update};
 use crate::theme::{Mode, Theme};
 
 pub const NOW: u64 = 1_792_300_000_000;
 
 pub const SCENES: &[&str] = &[
-    "session", "diff", "network", "ports", "info", "grid", "wizard", "palette", "help", "confirm",
+    "overview", "session", "diff", "network", "ports", "advanced", "wizard", "help", "confirm",
     "empty", "light", "mono", "fifty",
 ];
 
@@ -157,7 +157,7 @@ fn net(
     }
 }
 
-/// The three-pocket fleet from TUI.md.
+/// Sample fleet with a mix of pocket and session states.
 pub fn fleet(mode: Mode) -> App {
     let mut a = App::new(Theme::new(mode));
     a.now_ms = NOW;
@@ -175,7 +175,7 @@ pub fn fleet(mode: Mode) -> App {
                 1,
             ),
         ],
-        expanded: true,
+        expanded: false,
     };
     web.sessions[1].info.tail = "Allow this command? [y/n]".into();
     let mut api = info("api-fix", PocketState::Paused, true);
@@ -193,7 +193,7 @@ pub fn fleet(mode: Mode) -> App {
         PocketRow {
             info: full,
             sessions: vec![session("build", &["make"], SessionState::Exited, 0)],
-            expanded: true,
+            expanded: false,
         },
         PocketRow {
             info: scratch,
@@ -215,6 +215,7 @@ pub fn fleet(mode: Mode) -> App {
         .insert(("webapp-1".into(), "codex".into()), screen(CODEX));
     a.screens.insert(("webapp-1".into(), "shell".into()), screen("dev@webapp-1:/work$ npm run dev\r\n\x1b[32m  VITE v6.2  ready in 312 ms\x1b[0m\r\n  ➜  Local: http://localhost:5173/\r\n"));
     let d = Details {
+        summary: Some(Loaded::Ready(crate::ui::change_summary(DIFF))),
         diff: Some(Loaded::Ready(DIFF.into())),
         net: Some(Loaded::Ready(vec![
             net(
@@ -280,9 +281,6 @@ pub fn fleet(mode: Mode) -> App {
         },
         created_ms: NOW - 30_000,
     }];
-    for i in 0..37 {
-        a.requests.push_back(NOW - i * 1500);
-    }
     a
 }
 
@@ -321,7 +319,7 @@ pub fn fifty() -> App {
         a.pockets.push(PocketRow {
             info: info(&format!("agent-{n:02}"), st, true),
             sessions,
-            expanded: running,
+            expanded: false,
         });
         if running {
             a.screens
@@ -338,7 +336,14 @@ pub fn scene(name: &str) -> Option<App> {
         a.now_ms = NOW;
     };
     Some(match name {
-        "session" => fleet(Mode::Dark),
+        "overview" => fleet(Mode::Dark),
+        "session" => {
+            let mut a = fleet(Mode::Dark);
+            key(&mut a, KeyCode::Right);
+            key(&mut a, KeyCode::Down);
+            key(&mut a, KeyCode::Down);
+            a
+        }
         "diff" => {
             let mut a = fleet(Mode::Dark);
             a.tab = Tab::Diff;
@@ -354,14 +359,9 @@ pub fn scene(name: &str) -> Option<App> {
             a.tab = Tab::Ports;
             a
         }
-        "info" => {
+        "advanced" => {
             let mut a = fleet(Mode::Dark);
-            a.tab = Tab::Info;
-            a
-        }
-        "grid" => {
-            let mut a = fleet(Mode::Dark);
-            a.view = View::Grid;
+            a.advanced = true;
             a
         }
         "wizard" => {
@@ -373,14 +373,6 @@ pub fn scene(name: &str) -> Option<App> {
                 agents: vec!["mu".into(), "claude".into()],
             });
             key(&mut a, KeyCode::Char('n'));
-            a
-        }
-        "palette" => {
-            let mut a = fleet(Mode::Dark);
-            key(&mut a, KeyCode::Char(':'));
-            for c in "pa".chars() {
-                key(&mut a, KeyCode::Char(c));
-            }
             a
         }
         "help" => {

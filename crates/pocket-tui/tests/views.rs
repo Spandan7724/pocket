@@ -39,6 +39,11 @@ fn session_preview_keeps_keys_in_the_dashboard() {
 fn narrow_terminal() {
     let mut app = scenes::scene("session").unwrap();
     let buf = scenes::render(&mut app, 80, 24);
+    let mut overview = scenes::scene("overview").unwrap();
+    insta::assert_snapshot!(
+        "overview-80x24",
+        scenes::text(&scenes::render(&mut overview, 80, 24))
+    );
     insta::assert_snapshot!("narrow-80x24", scenes::text(&buf));
 }
 
@@ -63,6 +68,8 @@ fn cherry_focus_stays_distinct_from_terminal_red() {
 #[test]
 fn mono_keeps_glyphs_and_words() {
     let mut app = scenes::scene("mono").unwrap();
+    app.pockets[1].expanded = true;
+    app.sel = app.rows().len() - 1;
     let t = scenes::text(&scenes::render(&mut app, 120, 32));
     for s in [
         "● running",
@@ -135,7 +142,7 @@ fn a_stuck_daemon_never_stalls_the_ui() {
             KeyCode::Down,
             KeyCode::Up,
             KeyCode::Tab,
-            KeyCode::Char('d'),
+            KeyCode::Char('2'),
             KeyCode::Char('x'),
             KeyCode::Esc,
         ][i % 6];
@@ -158,16 +165,12 @@ fn a_stuck_daemon_never_stalls_the_ui() {
 }
 
 #[test]
-fn palette_and_wizard_flows() {
+fn hibernate_and_wizard_flows() {
     use pocket_tui::app::{Action, Overlay};
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let k = |c| KeyEvent::new(c, KeyModifiers::NONE);
     let mut app = scenes::scene("session").unwrap();
-    app.key(k(KeyCode::Char(':')));
-    for c in "hiber".chars() {
-        app.key(k(KeyCode::Char(c)));
-    }
-    let (cmds, _) = app.key(k(KeyCode::Enter));
+    let (cmds, _) = app.key(k(KeyCode::Char('H')));
     assert_eq!(
         cmds,
         vec![Cmd::Pocket("webapp-1".into(), Action::Hibernate)]
@@ -307,4 +310,72 @@ fn an_apply_carries_the_token_of_what_was_shown() {
     app.apply(Update::Stat("webapp-1".into(), Ok(shown("asks", 1))));
     let (cmds, _) = app.key(k(KeyCode::Char('y')));
     assert!(cmds.is_empty(), "questions need `pocket apply`");
+}
+
+#[test]
+fn pockets_start_collapsed_and_only_selected_sessions_stream() {
+    use pocket_tui::app::{App, Row, Tab};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let fleet = scenes::scene("overview").unwrap();
+    let mut app = App::new(fleet.theme);
+    let p = fleet.pockets.last().unwrap();
+    let name = p.info.name.clone();
+    let sessions: Vec<_> = p.sessions.iter().map(|s| s.info.clone()).collect();
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    assert!(app.apply(Update::Pockets(vec![p.info.clone()])).is_empty());
+    assert!(
+        app.apply(Update::Sessions(name.clone(), sessions.clone()))
+            .is_empty()
+    );
+    assert_eq!(app.rows(), [Row::Pocket(0)]);
+    for c in "gz:TidNPI5".chars() {
+        let (cmds, out) = app.key(key(KeyCode::Char(c)));
+        assert!(cmds.is_empty() && out.is_none() && app.overlay.is_none());
+    }
+    assert!(
+        app.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL))
+            .0
+            .is_empty()
+    );
+    assert_eq!(app.tab, Tab::Overview);
+    assert_eq!(app.theme.mode, fleet.theme.mode);
+    assert!(app.key(key(KeyCode::Right)).0.is_empty());
+    assert_eq!(
+        app.key(key(KeyCode::Down)).0,
+        [Cmd::Previews(vec![(name.clone(), "claude".into())])]
+    );
+    assert_eq!(
+        app.apply(Update::Sessions(name.clone(), sessions[1..].to_vec())),
+        [Cmd::Previews(vec![])]
+    );
+    assert_eq!(app.current(), Some(Row::Pocket(0)));
+    for tab in [Tab::Diff, Tab::Network, Tab::Ports, Tab::Overview] {
+        app.key(key(KeyCode::Tab));
+        assert_eq!(app.tab, tab);
+    }
+}
+
+#[test]
+fn overview_waits_for_a_running_project_and_caches_its_summary() {
+    use pocket_tui::ui::change_summary;
+    let mut app = scenes::scene("overview").unwrap();
+    app.details.clear();
+    let now = Instant::now();
+    let later = now + Duration::from_secs(1);
+    assert!(app.overview_request(now).is_none());
+    for i in 0..3 {
+        app.sel = i;
+        assert!(app.overview_request(later).is_none());
+    }
+    app.sel = 3;
+    assert_eq!(
+        app.overview_request(later),
+        Some(Cmd::LoadSummary("webapp-1".into()))
+    );
+    assert!(app.overview_request(later).is_none());
+    let summary =
+        change_summary("diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n---old\n+++new\n");
+    assert_eq!((summary.files, summary.added, summary.removed), (1, 1, 1));
+    app.apply(Update::Summary("webapp-1".into(), Ok(summary)));
+    assert!(app.overview_request(later).is_none());
 }

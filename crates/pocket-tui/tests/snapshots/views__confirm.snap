@@ -2,16 +2,16 @@
 source: crates/pocket-tui/tests/views.rs
 expression: "scenes::text(&buf)"
 ---
- pocket                                    4 VMs · 4 sessions · ○ 1 need input · 6.0G of 31G RAM reserved · ↑37 req/min
-╭ VMS ──────────────────────────────────────╮╭ webapp-1 ─ [1 Session]  2 Diff   3 Network   4 Ports   5 Info  ─────────╮
-│▶ api-fix            ‖ paused              ││ codex ○ input needed  100×30  codex                                     │
-│▼ netlab             ● running    ⚠net     ││codex  gpt-5 · /work                                                     │
-│  └ build            ✓ exit 0              ││                                                                         │
-│▶ scratch            ◌ hibernated          ││user fix the flaky date test                                             │
-│▼ webapp-1           ● running    ○1       ││                                                                         │
-│  ├ claude           ● working             ││codex The test depends on the local timezone. I want to run:             │
-│  ├ codex            ○ input needed        ││                                                                         │
-│  └ shell            · idle ⇄1             ││TZ=UTC npm test -- dates                                                 │
+ pocket                                                      4 pockets · ○ 1 needs attention · 6.0G of 31G RAM reserved
+╭ Pockets ─────────────────────────────╮╭ webapp-1 ─ [1 Overview]  2 Changes   3 Network   4 Ports  ───────────────────╮
+│▶ api-fix            ‖ paused         ││                                                                              │
+│▶ netlab             ● running    ⚠net││  ● running  2 vCPU · 2.0G RAM · 20G disk                                     │
+│  scratch            ◌ hibernated     ││                                                                              │
+│▶ webapp-1           ● running    ○   ││  Repository   /home/dev/code/webapp                                          │
+│                                      ││  Branch       pocket/webapp-1                                                │
+│                                      ││  Network      dev                                                            │
+│                                      ││  ○ 1 approval pending · 3 Network                                            │
+│                                      ││                                                                              │
 │              ╭ Remove webapp-1? ──────────────────────────────────────────────────────────────────────╮              │
 │              │ ⚠ not applied yet:                                                                     │              │
 │              │   changed  .vscode/tasks.json  ! your editor may run commands from it                  │              │
@@ -20,17 +20,17 @@ expression: "scenes::text(&buf)"
 │              │   not taken over: .env  secret files are not exchanged                                 │              │
 │              │                                                                                        │              │
 │              │ Deletes the VM, its disk and 3 running session(s).                                     │              │
-│              │ Work not applied with `a` (diff tab) or pushed with P is lost.                         │              │
+│              │ Work not applied with `a` (Changes tab) or pushed with P is lost.                      │              │
 │              │                                                                                        │              │
 │              │ y / ⏎ confirm · n / Esc cancel                                                         │              │
 │              ╰────────────────────────────────────────────────────────────────────────────────────────╯              │
-│                                           ││                                                                         │
-│                                           ││                                                                         │
-│                                           ││                                                                         │
-│                                           ││                                                                         │
-│                                           ││                                                                         │
-│                                           ││                                                                         │
-│                                           ││                                                                         │
-│                                           ││                                                                         │
-╰───────────────────────────────────────────╯╰─────────────────────────────────────────────────────────────────────────╯
- ⏎ attach · n new · t shell · p pause · x remove · g grid · / filter · : commands · ? help
+│                                      ││                                                                              │
+│                                      ││                                                                              │
+│                                      ││                                                                              │
+│                                      ││                                                                              │
+│                                      ││                                                                              │
+│                                      ││                                                                              │
+│                                      ││                                                                              │
+│                                      ││                                                                              │
+╰──────────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────╯
+ ⏎ attach · n new · p pause · x remove · / filter · ? help

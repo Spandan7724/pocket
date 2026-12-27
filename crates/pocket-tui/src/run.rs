@@ -83,6 +83,9 @@ pub fn run(app: &mut App, src: &dyn Source) -> io::Result<Outcome> {
     let mut drawn = Instant::now();
     let outcome = loop {
         dirty |= pump(app, src);
+        if let Some(cmd) = app.overview_request(Instant::now()) {
+            src.send(cmd);
+        }
         if dirty || drawn.elapsed() > Duration::from_secs(1) {
             term.draw(|f| crate::ui::draw(f, app))?;
             drawn = Instant::now();

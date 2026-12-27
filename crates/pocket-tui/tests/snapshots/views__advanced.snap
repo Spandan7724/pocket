@@ -1,0 +1,36 @@
+---
+source: crates/pocket-tui/tests/views.rs
+expression: "scenes::text(&buf)"
+---
+ pocket                                                      4 pockets · ○ 1 needs attention · 6.0G of 31G RAM reserved
+╭ Pockets ─────────────────────────────╮╭ webapp-1 ─ [1 Overview]  2 Changes   3 Network   4 Ports  ───────────────────╮
+│▶ api-fix            ‖ paused         ││                                                                              │
+│▶ netlab             ● running    ⚠net││  ● running  2 vCPU · 2.0G RAM · 20G disk                                     │
+│  scratch            ◌ hibernated     ││                                                                              │
+│▶ webapp-1           ● running    ○   ││  Repository   /home/dev/code/webapp                                          │
+│                                      ││  Branch       pocket/webapp-1                                                │
+│                                      ││  Network      dev                                                            │
+│                                      ││  ○ 1 approval pending · 3 Network                                            │
+│                                      ││                                                                              │
+│                                      ││  v Hide advanced details                                                     │
+│                                      ││  Image        base                                                           │
+│                                      ││  Digest       sha256:cd549319b1741248f0aa                                    │
+│                                      ││  Disk used    412M                                                           │
+│                                      ││  Mode         proxy                                                          │
+│                                      ││  Created      1h ago                                                         │
+│                                      ││  Last active  40s ago                                                        │
+│                                      ││  Started from pool                                                           │
+│                                      ││  Template     2ac8b6f87166f04a0603                                           │
+│                                      ││  Base         4f2a9c1e0b7d                                                   │
+│                                      ││                                                                              │
+│                                      ││                                                                              │
+│                                      ││                                                                              │
+│                                      ││                                                                              │
+│                                      ││                                                                              │
+│                                      ││                                                                              │
+│                                      ││                                                                              │
+│                                      ││                                                                              │
+│                                      ││                                                                              │
+│                                      ││                                                                              │
+╰──────────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────╯
+ ⏎ attach · n new · p pause · x remove · / filter · ? help

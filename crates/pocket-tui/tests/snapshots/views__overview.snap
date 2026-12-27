@@ -1,0 +1,36 @@
+---
+source: crates/pocket-tui/tests/views.rs
+expression: "scenes::text(&buf)"
+---
+ pocket                                                      4 pockets · ○ 1 needs attention · 6.0G of 31G RAM reserved
+╭ Pockets ─────────────────────────────╮╭ webapp-1 ─ [1 Overview]  2 Changes   3 Network   4 Ports  ───────────────────╮
+│▶ api-fix            ‖ paused         ││                                                                              │
+│▶ netlab             ● running    ⚠net││  ● running  2 vCPU · 2.0G RAM · 20G disk                                     │
+│  scratch            ◌ hibernated     ││                                                                              │
+│▶ webapp-1           ● running    ○   ││  Repository   /home/dev/code/webapp                                          │
+│                                      ││  Branch       pocket/webapp-1                                                │
+│                                      ││  Network      dev                                                            │
+│                                      ││  ○ 1 approval pending · 3 Network                                            │
+│                                      ││                                                                              │
+│                                      ││  Sessions   → expand to preview                                              │
+│                                      ││  claude              ● working                                               │
+│                                      ││  codex               ○ input needed                                          │
+│                                      ││  shell               · idle                                                  │
+│                                      ││                                                                              │
+│                                      ││  Changes   2 review · r refresh                                              │
+│                                      ││  2 files             +14  −1                                                 │
+│                                      ││                                                                              │
+│                                      ││  v Advanced details                                                          │
+│                                      ││                                                                              │
+│                                      ││                                                                              │
+│                                      ││                                                                              │
+│                                      ││                                                                              │
+│                                      ││                                                                              │
+│                                      ││                                                                              │
+│                                      ││                                                                              │
+│                                      ││                                                                              │
+│                                      ││                                                                              │
+│                                      ││                                                                              │
+│                                      ││                                                                              │
+╰──────────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────╯
+ ⏎ attach · n new · p pause · x remove · / filter · ? help

@@ -2,35 +2,35 @@
 source: crates/pocket-tui/tests/views.rs
 expression: "scenes::text(&buf)"
 ---
- pocket                                    4 VMs · 4 sessions · ○ 1 need input · 6.0G of 31G RAM reserved · ↑37 req/min
-╭ VMS ──────────────────────────────────────╮╭ webapp-1 ─ [1 Session]  2 Diff   3 Network   4 Ports   5 Info  ─────────╮
-│▶ api-fix            ‖ paused              ││ codex ○ input needed  100×30  codex                                     │
-│▼ netlab             ● running    ⚠net     ││codex  gpt-5 · /work                                                     │
-│  └ build            ✓ exit 0              ││                                                                         │
-│▶ scratch            ◌ h╭ keys ──────────────────────────────────────────────────────────────╮                        │
-│▼ webapp-1           ● r│ ↑↓ j k      move                                                   │                        │
-│  ├ claude           ● w│ ← → h l     collapse / expand                                      │ant to run:             │
-│  ├ codex            ○ i│ ⏎           attach (full screen; Ctrl-] d returns here)            │                        │
-│  └ shell            · i│ Tab 1-5     Session · Diff · Network · Ports · Info                │                        │
-│                        │ d N P I     jump to Diff · Network · Ports · Info                  │                        │
-│                        │ g / z       grid of live sessions / zoom one                       │                        │
-│                        │ n           new VM                                                 │                        │
+ pocket                                                      4 pockets · ○ 1 needs attention · 6.0G of 31G RAM reserved
+╭ Pockets ─────────────────────────────╮╭ webapp-1 ─ [1 Overview]  2 Changes   3 Network   4 Ports  ───────────────────╮
+│▶ api-fix            ‖ paused         ││                                                                              │
+│▶ netlab             ● running    ⚠net││  ● running  2 vCPU · 2.0G RAM · 20G disk                                     │
+│  scratch            ◌ hibernated     ││                                                                              │
+│▶ webapp-1           ● running    ○   ││  Repository   /home/dev/code/webapp                                          │
+│                        ╭ keys ──────────────────────────────────────────────────────────────╮                        │
+│                        │ ↑↓ j k      move                                                   │                        │
+│                        │ ← → h l     collapse / expand                                      │                        │
+│                        │ ⏎           attach (full screen; Ctrl-] d returns here)            │                        │
+│                        │ Tab 1-4     Overview · Changes · Network · Ports                   │                        │
+│                        │ v           advanced pocket details (Overview)                     │                        │
+│                        │ PgUp PgDn   scroll details                                         │                        │
+│                        │ n           new pocket                                             │                        │
 │                        │ t           new shell session                                      │                        │
 │                        │ p / H       pause–resume / hibernate                               │                        │
 │                        │ s / x       stop–start / remove (asks first)                       │                        │
-│                        │ a / P       apply / pull request (Diff tab)                        │                        │
+│                        │ a / P       apply / pull request (Changes tab)                     │                        │
 │                        │ o A D       allow once · allow for the VM · deny (Network tab)     │                        │
 │                        │ o           open forwarded port (Ports tab)                        │                        │
 │                        │ /           filter                                                 │                        │
-│                        │ : Ctrl-P    command palette                                        │                        │
-│                        │ T           theme: dark · light · no colour                        │                        │
 │                        │ r           refresh                                                │                        │
-│                        │ q           quit (VMs keep running)                                │                        │
+│                        │ q           quit (pockets keep running)                            │                        │
 │                        │                                                                    │                        │
-│                        │ ● working  ○ input needed  · idle  ‖ paused  ◌ hibernated  ✓ ✗ exit│                        │
+│                        │ ● working  ○ attention  · idle  ‖ paused  ◌ hibernated  ✓ ✗ exited │                        │
 │                        ╰────────────────────────────────────────────────────────────────────╯                        │
-│                                           ││                                                                         │
-│                                           ││                                                                         │
-│                                           ││                                                                         │
-╰───────────────────────────────────────────╯╰─────────────────────────────────────────────────────────────────────────╯
- ⏎ attach · n new · t shell · p pause · x remove · g grid · / filter · : commands · ? help
+│                                      ││                                                                              │
+│                                      ││                                                                              │
+│                                      ││                                                                              │
+│                                      ││                                                                              │
+╰──────────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────╯
+ ⏎ attach · n new · p pause · x remove · / filter · ? help

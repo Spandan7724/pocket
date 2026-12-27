@@ -61,13 +61,21 @@ fn dashboard_previews_attaches_and_acts_without_disturbing_sessions() {
     c.arg("ui").current_dir(&env.root);
     let mut dash = Pty::spawn(c, 36, 120);
     let screen = dash.wait_screen(
-        |s| s.contains("╭ VMS") && s.contains(&live) && s.contains("MARK-42"),
+        |s| {
+            s.contains("╭ Pockets")
+                && s.contains(&live)
+                && s.contains("Overview")
+                && s.contains("shell")
+        },
         T,
     );
     eprintln!("dashboard:\n{screen}");
     assert!(screen.contains("‖ paused"), "{screen}");
     assert!(screen.contains("● running"), "{screen}");
 
+    assert!(!screen.contains("MARK-42"));
+    dash.write(b"\x1b[C\x1b[B");
+    dash.wait_screen(|s| s.contains("MARK-42"), T);
     dash.write(b"i");
     dash.write(b"\x1b[200~PREVIEW-PASTE\x1b[201~");
     dash.write(b"?");
@@ -109,7 +117,7 @@ fn dashboard_previews_attaches_and_acts_without_disturbing_sessions() {
     // ⏎ on the selected pocket: the dashboard leaves the screen and the attach owns it.
     let m = dash.mark();
     dash.write(b"\r");
-    let s = dash.wait_screen(|s| s.contains("MARK-42") && !s.contains("VMS"), T);
+    let s = dash.wait_screen(|s| s.contains("MARK-42") && !s.contains("Pockets"), T);
     eprintln!("attached from the dashboard:\n{s}");
     dash.write(b"echo FROM-DASH-$((1+1))\r");
     dash.wait_for("FROM-DASH-2", m, T);
@@ -117,7 +125,7 @@ fn dashboard_previews_attaches_and_acts_without_disturbing_sessions() {
     // Ctrl-] d returns to the dashboard.
     dash.write(b"\x1d");
     dash.write(b"d");
-    dash.wait_screen(|s| s.contains("╭ VMS") && s.contains(&paused), T);
+    dash.wait_screen(|s| s.contains("╭ Pockets") && s.contains(&paused), T);
 
     // p pauses the selected (running) pocket, p again resumes it.
     dash.write(b"p");
@@ -138,7 +146,7 @@ fn dashboard_previews_attaches_and_acts_without_disturbing_sessions() {
     // n opens the wizard: name, then preset; ⏎ creates.
     let made = format!("dash-c{p}");
     dash.write(b"n");
-    dash.wait_screen(|s| s.contains("new VM"), T);
+    dash.wait_screen(|s| s.contains("new pocket"), T);
     dash.write(made.as_bytes());
     dash.write(b"\x1b[B\x1b[B"); // ↓ ↓ to Preset (Repository is empty: scratch)
     dash.write(b"\x7f\x7f\x7f\x7ftest");
@@ -154,4 +162,45 @@ fn dashboard_previews_attaches_and_acts_without_disturbing_sessions() {
     assert!(is_cooked(&dash.termios()), "terminal left raw");
     let tail = dash.text_since(0);
     assert!(tail.contains("\x1b[?1049l"), "alternate screen not left");
+}
+
+#[test]
+fn overview_summarizes_project_edits_without_applying_them() {
+    let Some(a) = kvm_or_skip() else { return };
+    let env = Env::new("overview", a.system.parent().unwrap()).set("POCKET_IDLE_PAUSE", "never");
+    let name = format!("summary-{}", std::process::id());
+    let project = env.root.join("app");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("file"), "first\n").unwrap();
+    env.ok(&[
+        "new",
+        &name,
+        "--preset",
+        "base",
+        "--repo",
+        project.to_str().unwrap(),
+        "--detach",
+        "--mem",
+        "512M",
+    ]);
+    let edit = || env.ok(&["exec", &name, "--", "sh", "-c", "echo second >> file"]);
+    edit();
+    let mut c = env.cmd("pocket");
+    c.arg("ui").current_dir(&env.root);
+    let mut dash = Pty::spawn(c, 32, 120);
+    dash.wait_screen(
+        |s| s.contains("1 file") && s.contains("+1") && s.contains("Overview"),
+        T,
+    );
+    edit();
+    dash.write(b"r");
+    dash.wait_screen(|s| s.contains("1 file") && s.contains("+2"), T);
+    dash.write(b"2");
+    dash.wait_screen(|s| s.contains("+second"), T);
+    dash.write(b"q");
+    assert!(dash.wait_exit(T).success());
+    assert_eq!(
+        std::fs::read_to_string(project.join("file")).unwrap(),
+        "first\n"
+    );
 }

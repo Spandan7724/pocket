@@ -2,7 +2,7 @@
 //! goes out as a [`Cmd`] to the worker and comes back as an [`Update`], so a slow or dead
 //! daemon can never stall a frame.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -63,6 +63,7 @@ pub struct NewSpec {
 pub enum Cmd {
     Refresh,
     LoadDiff(String),
+    LoadSummary(String),
     LoadNet(String),
     LoadPorts(String),
     /// Diff stat for a removal confirmation.
@@ -82,17 +83,19 @@ pub enum Update {
     Connected(bool),
     Pockets(Vec<PocketInfo>),
     Sessions(String, Vec<SessionInfo>),
-    Diff(String, Result<String, String>),
+    Diff(String, Result<(String, ChangeSummary), String>),
+    Summary(String, Result<ChangeSummary, String>),
     Stat(String, Result<Shown, String>),
     Net(String, Result<Vec<NetEntry>, String>),
     Ports(String, Result<Vec<PortInfo>, String>),
     Approvals(Vec<ApprovalInfo>),
-    /// A live request seen on the event stream (header rate).
+    /// A live request seen on the event stream.
     Request(NetEntry),
     Preview(String, String, Screen),
     PreviewClosed(String, String),
     /// A preview screen changed.
     Redraw,
+    Applied(String),
     Status(String),
     Error(String),
     Prefs(NewSpec),
@@ -115,31 +118,23 @@ pub enum Outcome {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
-    Session,
+    Overview,
     Diff,
     Network,
     Ports,
-    Info,
 }
 
-pub const TABS: [Tab; 5] = [Tab::Session, Tab::Diff, Tab::Network, Tab::Ports, Tab::Info];
+pub const TABS: [Tab; 4] = [Tab::Overview, Tab::Diff, Tab::Network, Tab::Ports];
 
 impl Tab {
     pub fn label(self) -> &'static str {
         match self {
-            Tab::Session => "Session",
-            Tab::Diff => "Diff",
+            Tab::Overview => "Overview",
+            Tab::Diff => "Changes",
             Tab::Network => "Network",
             Tab::Ports => "Ports",
-            Tab::Info => "Info",
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum View {
-    Tree,
-    Grid,
 }
 
 pub enum Loaded<T> {
@@ -148,8 +143,16 @@ pub enum Loaded<T> {
     Failed(String),
 }
 
+pub struct ChangeSummary {
+    pub files: usize,
+    pub added: u32,
+    pub removed: u32,
+    pub partial: bool,
+}
+
 #[derive(Default)]
 pub struct Details {
+    pub summary: Option<Loaded<ChangeSummary>>,
     pub diff: Option<Loaded<String>>,
     pub net: Option<Loaded<Vec<NetEntry>>>,
     pub ports: Option<Loaded<Vec<PortInfo>>>,
@@ -219,18 +222,8 @@ fn around(usual: &[&str], now: &str) -> Vec<String> {
     v
 }
 
-pub struct PaletteItem {
-    pub label: &'static str,
-    pub key: &'static str,
-    pub run: fn(&mut App) -> Vec<Cmd>,
-}
-
 pub enum Overlay {
     Help,
-    Palette {
-        query: String,
-        sel: usize,
-    },
     Wizard(Wizard),
     Confirm {
         title: String,
@@ -246,7 +239,6 @@ pub struct App {
     pub sel: usize,
     pub tree_offset: usize,
     pub tab: Tab,
-    pub view: View,
     pub overlay: Option<Overlay>,
     pub filter: String,
     pub filtering: bool,
@@ -256,10 +248,8 @@ pub struct App {
     pub approvals: Vec<ApprovalInfo>,
     pub(crate) drawn_approval: Option<ApprovalInfo>,
     pub screens: HashMap<(String, String), Screen>,
-    pub grid_focus: usize,
-    pub zoom: bool,
+    pub advanced: bool,
     pub detail_scroll: u16,
-    pub requests: VecDeque<u64>,
     pub connected: bool,
     pub loaded: bool,
     pub prefs: NewSpec,
@@ -276,6 +266,8 @@ pub struct App {
     pub tree_area: ratatui::layout::Rect,
     pub now_ms: u64,
     pub cwd_repo: Option<String>,
+    overview_since: Instant,
+    summary_pending: bool,
     last_previews: Vec<(String, String)>,
 }
 
@@ -292,8 +284,7 @@ impl App {
             pockets: vec![],
             sel: 0,
             tree_offset: 0,
-            tab: Tab::Session,
-            view: View::Tree,
+            tab: Tab::Overview,
             overlay: None,
             filter: String::new(),
             filtering: false,
@@ -303,10 +294,8 @@ impl App {
             approvals: vec![],
             drawn_approval: None,
             screens: HashMap::new(),
-            grid_focus: 0,
-            zoom: false,
+            advanced: false,
             detail_scroll: 0,
-            requests: VecDeque::new(),
             connected: true,
             loaded: false,
             prefs: NewSpec {
@@ -322,6 +311,8 @@ impl App {
             tree_area: Default::default(),
             now_ms: now_ms(),
             cwd_repo: None,
+            overview_since: Instant::now(),
+            summary_pending: false,
             last_previews: vec![],
         }
     }
@@ -364,54 +355,12 @@ impl App {
         }
     }
 
-    /// The session the detail pane shows: the selected one, else the pocket's busiest.
     pub fn current_session(&self) -> Option<(&PocketRow, &SessionRow)> {
-        match self.current()? {
-            Row::Session(i, j) => {
-                let p = self.pockets.get(i)?;
-                Some((p, p.sessions.get(j)?))
-            }
-            Row::Pocket(i) => {
-                let p = self.pockets.get(i)?;
-                let s = p
-                    .sessions
-                    .iter()
-                    .filter(|s| s.state != SessionState::Exited)
-                    .max_by_key(|s| {
-                        (
-                            s.state == SessionState::Waiting,
-                            s.state == SessionState::Working,
-                            s.info.last_output_unix_ms,
-                        )
-                    })?;
-                Some((p, s))
-            }
-        }
-    }
-
-    /// Sessions in the grid: live sessions of running pockets, those needing input first.
-    pub fn grid(&self) -> Vec<(usize, usize)> {
-        let mut v: Vec<(usize, usize)> = vec![];
-        for (i, p) in self.pockets.iter().enumerate() {
-            if p.info.state != PocketState::Running || !self.matches(p) {
-                continue;
-            }
-            for (j, s) in p.sessions.iter().enumerate() {
-                if s.state != SessionState::Exited {
-                    v.push((i, j));
-                }
-            }
-        }
-        v.sort_by_key(|&(i, j)| {
-            let s = &self.pockets[i].sessions[j];
-            (
-                s.state != SessionState::Waiting,
-                s.state != SessionState::Working,
-                std::cmp::Reverse(s.info.last_output_unix_ms),
-            )
-        });
-        v.truncate(9);
-        v
+        let Row::Session(i, j) = self.current()? else {
+            return None;
+        };
+        let p = self.pockets.get(i)?;
+        Some((p, p.sessions.get(j)?))
     }
 
     fn select_by(&mut self, delta: isize) {
@@ -421,7 +370,6 @@ impl App {
             return;
         }
         self.sel = (self.sel as isize + delta).clamp(0, n as isize - 1) as usize;
-        self.detail_scroll = 0;
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>, error: bool) {
@@ -433,11 +381,6 @@ impl App {
             .as_ref()
             .filter(|(_, t, e)| t.elapsed() < Duration::from_secs(if *e { 8 } else { 4 }))
             .map(|(m, _, e)| (m.as_str(), *e))
-    }
-
-    pub fn requests_per_min(&self) -> usize {
-        let cut = self.now_ms.saturating_sub(60_000);
-        self.requests.iter().filter(|&&t| t >= cut).count()
     }
 
     // ---- updates from the worker -----------------------------------------------------
@@ -454,14 +397,7 @@ impl App {
             }
             Update::Pockets(list) => {
                 let keep_name = self.current_pocket().map(|p| p.info.name.clone());
-                let keep_session = match self.current() {
-                    Some(Row::Session(i, j)) => self
-                        .pockets
-                        .get(i)
-                        .and_then(|p| p.sessions.get(j))
-                        .map(|s| s.info.name.clone()),
-                    _ => None,
-                };
+                let keep_session = self.current_session().map(|(_, s)| s.info.name.clone());
                 let mut old: HashMap<String, PocketRow> = self
                     .pockets
                     .drain(..)
@@ -470,23 +406,31 @@ impl App {
                 self.pockets = list
                     .into_iter()
                     .map(|info| match old.remove(&info.name) {
-                        Some(mut p) => {
+                        Some(mut p) if p.info.id == info.id => {
+                            if p.info.state != info.state {
+                                self.details.remove(&info.name);
+                            }
                             p.info = info;
                             p
                         }
-                        None => PocketRow {
-                            expanded: true,
+                        _ => PocketRow {
+                            expanded: false,
                             info,
                             sessions: vec![],
                         },
                     })
                     .collect();
+                self.details
+                    .retain(|name, _| self.pockets.iter().any(|p| &p.info.name == name));
                 self.pockets.sort_by(|a, b| a.info.name.cmp(&b.info.name));
                 self.loaded = true;
                 self.reselect(keep_name.as_deref(), keep_session.as_deref());
                 out.extend(self.wanted_previews());
+                out.extend(self.load_tab());
             }
             Update::Sessions(pocket, list) => {
+                let selected = self.current_pocket().map(|p| p.info.name.clone());
+                let session = self.current_session().map(|(_, s)| s.info.name.clone());
                 let now = self.now_ms;
                 if let Some(p) = self.pockets.iter_mut().find(|p| p.info.name == pocket) {
                     p.sessions = list
@@ -497,10 +441,23 @@ impl App {
                         })
                         .collect();
                 }
+                self.reselect(selected.as_deref(), session.as_deref());
                 out.extend(self.wanted_previews());
             }
+            Update::Summary(p, r) => {
+                self.summary_pending = false;
+                if let Some(d) = self.details.get_mut(&p)
+                    && matches!(d.summary, Some(Loaded::Loading))
+                {
+                    d.summary = Some(loaded(r));
+                }
+            }
             Update::Diff(p, r) => {
-                self.details.entry(p).or_default().diff = Some(loaded(r));
+                let d = self.details.entry(p).or_default();
+                d.diff = Some(loaded(r.map(|(text, summary)| {
+                    d.summary = Some(Loaded::Ready(summary));
+                    text
+                })));
             }
             Update::Stat(p, r) => {
                 self.stat.insert(p, loaded(r));
@@ -513,10 +470,6 @@ impl App {
             }
             Update::Approvals(a) => self.approvals = a,
             Update::Request(e) => {
-                self.requests.push_back(e.ts_ms);
-                while self.requests.len() > 10_000 {
-                    self.requests.pop_front();
-                }
                 if let Some(Loaded::Ready(v)) =
                     self.details.get_mut(&e.pocket).and_then(|d| d.net.as_mut())
                 {
@@ -530,6 +483,10 @@ impl App {
                 self.screens.remove(&(p, s));
             }
             Update::Redraw => {}
+            Update::Applied(p) => {
+                self.details.remove(&p);
+                out.extend(self.load_tab());
+            }
             Update::Status(m) => self.set_status(m, false),
             Update::Error(m) => self.set_status(m, true),
             Update::Prefs(p) => self.prefs = p,
@@ -588,25 +545,16 @@ impl App {
         self.sel = self.sel.min(rows.len().saturating_sub(1));
     }
 
-    /// Previews follow what is on screen: the detail pane's session, or the grid.
     pub fn wanted_previews(&mut self) -> Vec<Cmd> {
-        let want: Vec<(String, String)> = match self.view {
-            View::Grid => self
-                .grid()
-                .into_iter()
-                .map(|(i, j)| {
-                    let p = &self.pockets[i];
-                    (p.info.name.clone(), p.sessions[j].info.name.clone())
-                })
-                .collect(),
-            View::Tree if self.tab == Tab::Session => self
-                .current_session()
+        let want = if self.tab == Tab::Overview {
+            self.current_session()
                 .filter(|(p, s)| {
                     p.info.state == PocketState::Running && s.state != SessionState::Exited
                 })
                 .map(|(p, s)| vec![(p.info.name.clone(), s.info.name.clone())])
-                .unwrap_or_default(),
-            View::Tree => vec![],
+                .unwrap_or_default()
+        } else {
+            vec![]
         };
         if want == self.last_previews {
             return vec![];
@@ -617,9 +565,16 @@ impl App {
 
     /// Loads what the visible tab needs.
     fn load_tab(&mut self) -> Vec<Cmd> {
-        let Some(p) = self.current_pocket().map(|p| p.info.name.clone()) else {
+        let Some(row) = self.current_pocket() else {
             return vec![];
         };
+        if self.tab == Tab::Overview
+            || (self.tab == Tab::Diff
+                && (row.info.repo_path.is_none() || row.info.state != PocketState::Running))
+        {
+            return vec![];
+        }
+        let p = row.info.name.clone();
         let d = self.details.entry(p.clone()).or_default();
         match self.tab {
             Tab::Diff if d.diff.is_none() => {
@@ -638,7 +593,45 @@ impl App {
         }
     }
 
+    pub fn overview_request(&mut self, now: Instant) -> Option<Cmd> {
+        if self.summary_pending
+            || self.overlay.is_some()
+            || self.filtering
+            || self.advanced
+            || self.tab != Tab::Overview
+            || now.duration_since(self.overview_since) < Duration::from_millis(500)
+        {
+            return None;
+        }
+        let Row::Pocket(i) = self.current()? else {
+            return None;
+        };
+        let p = &self.pockets[i].info;
+        if p.repo_path.is_none()
+            || p.state != PocketState::Running
+            || self
+                .details
+                .get(&p.name)
+                .is_some_and(|d| d.summary.is_some())
+        {
+            return None;
+        }
+        self.details.entry(p.name.clone()).or_default().summary = Some(Loaded::Loading);
+        self.summary_pending = true;
+        Some(Cmd::LoadSummary(p.name.clone()))
+    }
+
     fn after_move(&mut self) -> Vec<Cmd> {
+        if matches!(self.current(), Some(Row::Session(..))) {
+            self.tab = Tab::Overview;
+        }
+        self.after_tab()
+    }
+
+    fn after_tab(&mut self) -> Vec<Cmd> {
+        self.overview_since = Instant::now();
+        self.advanced = false;
+        self.detail_scroll = 0;
         let mut out = self.wanted_previews();
         out.extend(self.load_tab());
         out
@@ -683,8 +676,6 @@ impl App {
             if f.choices.is_empty() {
                 f.value.push_str(text.trim());
             }
-        } else if let Some(Overlay::Palette { query, .. }) = &mut self.overlay {
-            query.push_str(text.trim());
         } else if self.filtering {
             self.filter.push_str(text.trim());
         }
@@ -716,36 +707,21 @@ impl App {
             self.sel = 0;
             return (self.after_move(), None);
         }
-        if ctrl && k.code == KeyCode::Char('p') {
-            self.overlay = Some(Overlay::Palette {
-                query: String::new(),
-                sel: 0,
-            });
-            return (vec![], None);
-        }
-        if ctrl && k.code == KeyCode::Char('c') {
-            return (vec![], Some(Outcome::Quit));
+        if ctrl {
+            return (
+                vec![],
+                (k.code == KeyCode::Char('c')).then_some(Outcome::Quit),
+            );
         }
         let cmds = match k.code {
             KeyCode::Char('q') => return (vec![], Some(Outcome::Quit)),
             KeyCode::Down | KeyCode::Char('j') => {
-                if self.view == View::Grid {
-                    self.grid_focus =
-                        (self.grid_focus + 1).min(self.grid().len().saturating_sub(1));
-                    vec![]
-                } else {
-                    self.select_by(1);
-                    self.after_move()
-                }
+                self.select_by(1);
+                self.after_move()
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                if self.view == View::Grid {
-                    self.grid_focus = self.grid_focus.saturating_sub(1);
-                    vec![]
-                } else {
-                    self.select_by(-1);
-                    self.after_move()
-                }
+                self.select_by(-1);
+                self.after_move()
             }
             KeyCode::Home => {
                 self.sel = 0;
@@ -766,6 +742,7 @@ impl App {
             KeyCode::Right | KeyCode::Char('l') => {
                 if let Some(Row::Pocket(i)) = self.current() {
                     self.pockets[i].expanded = true;
+                    self.advanced = false;
                 }
                 vec![]
             }
@@ -778,30 +755,17 @@ impl App {
                     i + TABS.len() - 1
                 };
                 self.tab = TABS[n % TABS.len()];
-                self.detail_scroll = 0;
-                self.after_move()
+                self.after_tab()
             }
-            KeyCode::Char(c @ '1'..='5') => {
+            KeyCode::Char(c @ '1'..='4') => {
                 self.tab = TABS[(c as u8 - b'1') as usize];
+                self.after_tab()
+            }
+            KeyCode::Char('v')
+                if self.tab == Tab::Overview && matches!(self.current(), Some(Row::Pocket(_))) =>
+            {
+                self.advanced = !self.advanced;
                 self.detail_scroll = 0;
-                self.after_move()
-            }
-            KeyCode::Char('d') => self.goto_tab(Tab::Diff),
-            KeyCode::Char('N') => self.goto_tab(Tab::Network),
-            KeyCode::Char('P') if self.tab != Tab::Diff => self.goto_tab(Tab::Ports),
-            KeyCode::Char('I') => self.goto_tab(Tab::Info),
-            KeyCode::Char('g') => {
-                self.view = if self.view == View::Grid {
-                    View::Tree
-                } else {
-                    View::Grid
-                };
-                self.grid_focus = 0;
-                self.zoom = false;
-                self.wanted_previews()
-            }
-            KeyCode::Char('z') if self.view == View::Grid => {
-                self.zoom = !self.zoom;
                 vec![]
             }
             KeyCode::Char('n') => {
@@ -876,58 +840,25 @@ impl App {
                 self.filtering = true;
                 vec![]
             }
-            KeyCode::Char(':') => {
-                self.overlay = Some(Overlay::Palette {
-                    query: String::new(),
-                    sel: 0,
-                });
-                vec![]
-            }
             KeyCode::Char('?') => {
                 self.overlay = Some(Overlay::Help);
                 vec![]
             }
-            KeyCode::Char('T') => {
-                self.cycle_theme();
-                vec![]
-            }
             KeyCode::Esc => {
+                if self.filter.is_empty() {
+                    self.advanced = false;
+                    self.detail_scroll = 0;
+                    return (vec![], None);
+                }
                 self.filter.clear();
-                vec![]
+                self.after_move()
             }
             _ => vec![],
         };
         (cmds, None)
     }
 
-    pub fn cycle_theme(&mut self) {
-        use crate::theme::Mode;
-        self.theme.mode = match self.theme.mode {
-            Mode::Dark => Mode::Light,
-            Mode::Light => Mode::Mono,
-            Mode::Mono => Mode::Dark,
-        };
-        let name = format!("{:?}", self.theme.mode).to_lowercase();
-        self.set_status(format!("theme: {name}"), false);
-    }
-
-    fn goto_tab(&mut self, t: Tab) -> Vec<Cmd> {
-        self.tab = t;
-        self.view = View::Tree;
-        self.detail_scroll = 0;
-        self.after_move()
-    }
-
     pub fn attach_target(&mut self) -> Option<Outcome> {
-        if self.view == View::Grid {
-            let g = self.grid();
-            let (i, j) = *g.get(self.grid_focus)?;
-            let p = &self.pockets[i];
-            return Some(Outcome::Attach {
-                pocket: p.info.name.clone(),
-                session: Some(p.sessions[j].info.name.clone()),
-            });
-        }
         let out = match self.current()? {
             Row::Session(i, j) => {
                 let p = &self.pockets[i];
@@ -1006,7 +937,7 @@ impl App {
                 format!("Remove {name}?"),
                 vec![
                     format!("Deletes the VM, its disk and {sessions} running session(s)."),
-                    "Work not applied with `a` (diff tab) or pushed with P is lost.".into(),
+                    "Work not applied with `a` (Changes tab) or pushed with P is lost.".into(),
                 ],
                 p.info.repo_path.is_some(),
             ),
@@ -1131,139 +1062,6 @@ impl App {
         }
     }
 
-    pub fn palette_items() -> Vec<PaletteItem> {
-        fn k(code: KeyCode) -> KeyEvent {
-            KeyEvent::new(code, KeyModifiers::NONE)
-        }
-        fn press(a: &mut App, code: KeyCode) -> Vec<Cmd> {
-            a.key(k(code)).0
-        }
-        vec![
-            PaletteItem {
-                label: "New VM",
-                key: "n",
-                run: |a| press(a, KeyCode::Char('n')),
-            },
-            PaletteItem {
-                label: "New shell session",
-                key: "t",
-                run: |a| press(a, KeyCode::Char('t')),
-            },
-            PaletteItem {
-                label: "Pause / resume",
-                key: "p",
-                run: |a| press(a, KeyCode::Char('p')),
-            },
-            PaletteItem {
-                label: "Hibernate",
-                key: "H",
-                run: |a| press(a, KeyCode::Char('H')),
-            },
-            PaletteItem {
-                label: "Stop / start",
-                key: "s",
-                run: |a| press(a, KeyCode::Char('s')),
-            },
-            PaletteItem {
-                label: "Remove pocket",
-                key: "x",
-                run: |a| press(a, KeyCode::Char('x')),
-            },
-            PaletteItem {
-                label: "Show diff",
-                key: "d",
-                run: |a| press(a, KeyCode::Char('d')),
-            },
-            PaletteItem {
-                label: "Apply changes",
-                key: "a",
-                run: |a| {
-                    a.tab = Tab::Diff;
-                    a.confirm_pocket(Action::Apply(String::new()))
-                },
-            },
-            PaletteItem {
-                label: "Open pull request",
-                key: "P",
-                run: |a| {
-                    a.tab = Tab::Diff;
-                    a.confirm_pocket(Action::Pr)
-                },
-            },
-            PaletteItem {
-                label: "Network log",
-                key: "N",
-                run: |a| press(a, KeyCode::Char('N')),
-            },
-            PaletteItem {
-                label: "Ports",
-                key: "P",
-                run: |a| a.goto_tab(Tab::Ports),
-            },
-            PaletteItem {
-                label: "Info",
-                key: "I",
-                run: |a| press(a, KeyCode::Char('I')),
-            },
-            PaletteItem {
-                label: "Grid view",
-                key: "g",
-                run: |a| press(a, KeyCode::Char('g')),
-            },
-            PaletteItem {
-                label: "Filter",
-                key: "/",
-                run: |a| press(a, KeyCode::Char('/')),
-            },
-            PaletteItem {
-                label: "Refresh",
-                key: "r",
-                run: |a| press(a, KeyCode::Char('r')),
-            },
-            PaletteItem {
-                label: "Cycle theme (dark/light/no colour)",
-                key: "T",
-                run: |a| {
-                    a.cycle_theme();
-                    vec![]
-                },
-            },
-            PaletteItem {
-                label: "Help",
-                key: "?",
-                run: |a| {
-                    a.overlay = Some(Overlay::Help);
-                    vec![]
-                },
-            },
-        ]
-    }
-
-    /// Subsequence match, case-insensitive; earlier and tighter matches rank first.
-    pub fn palette_matches(query: &str) -> Vec<PaletteItem> {
-        let q: Vec<char> = query
-            .to_lowercase()
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        let mut scored: Vec<(usize, PaletteItem)> = App::palette_items()
-            .into_iter()
-            .filter_map(|it| {
-                let l: Vec<char> = it.label.to_lowercase().chars().collect();
-                let mut pos = 0;
-                let mut first = None;
-                for &c in &q {
-                    let at = l[pos..].iter().position(|&x| x == c)? + pos;
-                    first.get_or_insert(at);
-                    pos = at + 1;
-                }
-                Some((pos - first.unwrap_or(0) + first.unwrap_or(0), it))
-            })
-            .collect();
-        scored.sort_by_key(|(s, _)| *s);
-        scored.into_iter().map(|(_, it)| it).collect()
-    }
-
     fn overlay_key(&mut self, o: Overlay, k: KeyEvent) -> (Vec<Cmd>, Option<Outcome>) {
         match o {
             Overlay::Help => {
@@ -1324,32 +1122,6 @@ impl App {
                     (vec![], None)
                 }
             },
-            Overlay::Palette { mut query, mut sel } => {
-                let n = App::palette_matches(&query).len();
-                match k.code {
-                    KeyCode::Esc => return (vec![], None),
-                    KeyCode::Enter => {
-                        let items = App::palette_matches(&query);
-                        return match items.get(sel) {
-                            Some(it) => ((it.run)(self), None),
-                            None => (vec![], None),
-                        };
-                    }
-                    KeyCode::Down => sel = (sel + 1).min(n.saturating_sub(1)),
-                    KeyCode::Up => sel = sel.saturating_sub(1),
-                    KeyCode::Backspace => {
-                        query.pop();
-                        sel = 0;
-                    }
-                    KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
-                        query.push(c);
-                        sel = 0;
-                    }
-                    _ => {}
-                }
-                self.overlay = Some(Overlay::Palette { query, sel });
-                (vec![], None)
-            }
             Overlay::Wizard(mut w) => {
                 match k.code {
                     KeyCode::Esc => return (vec![], None),
