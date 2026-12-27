@@ -96,9 +96,7 @@ fn form() -> Form {
 }
 
 fn screen(f: &Form, w: u16, h: u16) -> String {
-    let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
-    t.draw(|fr| draw(fr, f)).unwrap();
-    scenes::text(t.backend().buffer())
+    scenes::text(&draw(f, w, h))
 }
 
 fn press(f: &mut Form, keys: &[KeyCode]) -> Option<Done> {

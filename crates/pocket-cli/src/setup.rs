@@ -220,8 +220,9 @@ fn ask(c: &mut Client) -> Result<SetupInfo> {
     }
 }
 
-fn form(info: &SetupInfo) -> Result<Option<Answers>> {
+fn form(info: &SetupInfo, install: bool) -> Result<Option<Answers>> {
     let mut f = Form::new(info.clone(), Theme::detect(None));
+    f.install = install;
     match pocket_tui::setup::run(&mut f).map_err(|e| CliError::io("terminal", e))? {
         Done::Save(a) => Ok(Some(*a)),
         Done::Cancel => Ok(None),
@@ -234,7 +235,7 @@ pub fn first_time(c: &mut Client) -> Result<First> {
     if info.configured {
         return Ok(First::Before);
     }
-    Ok(match form(&info)? {
+    Ok(match form(&info, true)? {
         Some(a) => {
             save(c, &info, a, true, false)?;
             First::Done
@@ -259,7 +260,7 @@ pub fn setup(c: &mut Client, args: &SettingsArgs, j: bool) -> Result<Option<()>>
     let answers = if args.any() || args.yes || j {
         args.apply(&info)?
     } else if term::is_tty(0) && term::is_tty(1) {
-        match form(&info)? {
+        match form(&info, true)? {
             Some(a) => a,
             None => {
                 eprintln!("nothing changed");
@@ -403,7 +404,7 @@ pub fn config(c: &mut Client, args: &ConfigArgs, j: bool) -> Result<u8> {
     }
     let answers = match given {
         true => args.settings.apply(&info)?,
-        false => match form(&info)? {
+        false => match form(&info, false)? {
             Some(a) => a,
             None => {
                 eprintln!("nothing changed");
