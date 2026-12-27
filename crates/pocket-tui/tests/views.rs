@@ -27,6 +27,23 @@ fn narrow_terminal() {
     insta::assert_snapshot!("narrow-80x24", scenes::text(&buf));
 }
 
+#[test]
+fn cherry_focus_stays_distinct_from_terminal_red() {
+    use ratatui::style::Color;
+
+    for (scene, cherry) in [
+        ("session", Color::Rgb(0xff, 0x55, 0x78)),
+        ("light", Color::Rgb(0xbb, 0x17, 0x45)),
+    ] {
+        let mut app = scenes::scene(scene).unwrap();
+        let buf = scenes::render(&mut app, 120, 32);
+        assert!(buf.content().iter().any(|cell| cell.fg == cherry));
+        assert_eq!(app.theme.key().fg, Some(cherry));
+        assert_eq!(app.theme.bad().fg, Some(Color::Red));
+        assert_eq!(app.theme.removed().fg, Some(Color::Red));
+    }
+}
+
 /// State is never colour-only: the mono theme still shows every glyph and label.
 #[test]
 fn mono_keeps_glyphs_and_words() {

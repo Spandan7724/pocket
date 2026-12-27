@@ -52,10 +52,11 @@ impl Theme {
 
     /// Accent for active controls, the selection and key labels.
     pub fn accent(&self) -> Style {
-        self.fg(match self.mode {
-            Mode::Light => Color::Magenta,
-            _ => Color::Cyan,
-        })
+        match self.mode {
+            Mode::Dark => self.fg(Color::Rgb(0xff, 0x55, 0x78)),
+            Mode::Light => self.fg(Color::Rgb(0xbb, 0x17, 0x45)),
+            Mode::Mono => Style::default(),
+        }
     }
 
     pub fn title(&self) -> Style {
