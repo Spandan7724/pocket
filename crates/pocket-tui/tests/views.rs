@@ -21,6 +21,21 @@ fn every_scene_has_a_snapshot() {
 }
 
 #[test]
+fn interact_consumes_both_encodings_of_ctrl_bracket() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    for c in [']', '5'] {
+        let mut app = scenes::scene("interact").unwrap();
+        let (input, _) = app.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        assert!(matches!(input.as_slice(), [Cmd::Input(_, _, bytes)] if bytes == &[c as u8]));
+        let (cmds, outcome) = app.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+        assert!(
+            !app.interact && cmds.is_empty() && outcome.is_none(),
+            "Ctrl-{c}"
+        );
+    }
+}
+
+#[test]
 fn narrow_terminal() {
     let mut app = scenes::scene("session").unwrap();
     let buf = scenes::render(&mut app, 80, 24);

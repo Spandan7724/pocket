@@ -718,7 +718,8 @@ impl App {
         }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         if self.interact {
-            if ctrl && k.code == KeyCode::Char(']') {
+            // Crossterm decodes the traditional Ctrl-] byte (0x1d) as Ctrl-5.
+            if ctrl && matches!(k.code, KeyCode::Char(']' | '5')) {
                 self.interact = false;
                 self.set_status("left the session; keys control the dashboard again", false);
                 return (vec![], None);

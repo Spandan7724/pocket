@@ -96,6 +96,21 @@ fn dashboard_previews_attaches_and_acts_without_disturbing_sessions() {
         "polling woke the paused pocket"
     );
 
+    // The terminal sends one byte for Ctrl-]. The next key must reach the dashboard.
+    dash.write(b"i");
+    dash.wait_screen(|s| s.contains("INTERACT"), T);
+    dash.write(b"echo IN-PANE-$((3+4))\r");
+    other.wait_for("IN-PANE-7", 0, T);
+    dash.write(b"\x1d");
+    dash.wait_screen(|s| s.contains("keys control the dashboard again"), T);
+    dash.write(b"?");
+    dash.wait_screen(|s| s.contains("type into the session"), T);
+    dash.write(b"\x1b");
+    dash.wait_screen(
+        |s| s.contains("MARK-42") && !s.contains("type into the session"),
+        T,
+    );
+
     // ⏎ on the selected pocket: the dashboard leaves the screen and the attach owns it.
     let m = dash.mark();
     dash.write(b"\r");
