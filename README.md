@@ -57,11 +57,21 @@ base image in `target/dist`. It uploads nothing.
 | `pocket run -- npm test` | One command in a VM that is deleted afterwards, with its exit code |
 | `pocket new` | One more VM with its own copy of the folder, for work side by side |
 | `pocket ls` | Your VMs |
+| `pocket web` | Manage pockets in a local browser dashboard |
 | `pocket apply` | Bring a VM's changes into your folder; `--undo` takes them back |
 | `pocket rm` | Delete VMs |
 
 `pocket help --all` lists the rest: `diff`, `sync`, `cp`, `pr`, `exec`, `port`, `allow`, `code` (VS Code,
 Cursor, Zed), the dashboard `pocket ui` and more.
+
+**Web dashboard.** Run `pocket web` and open the private link it prints. Keep the link private.
+Anyone who can use it locally can see session output and manage your VMs. Ctrl-C stops the web
+server and leaves your VMs running. Try `pocket web --demo` for sample data without starting a VM.
+
+Create an empty pocket or copy the folder where you started the dashboard. Select a session’s eye
+icon for a live, read-only view. The copy button gives you the `pocket attach` command for typing
+in your terminal. Review diffs, network activity and forwarded ports in the other tabs. Run
+`pocket apply NAME` in the terminal when you want to bring changes back.
 
 **Your project** is at the same path inside, with its git history and your uncommitted edits. Files
 that look like secrets (`.env`, private keys, credential files) stay out, and pocket names them;

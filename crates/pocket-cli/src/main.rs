@@ -21,6 +21,7 @@ mod ssh;
 mod term;
 mod vm;
 mod vsock;
+mod web;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -80,6 +81,12 @@ enum Cmd {
     Run(run::RunArgs),
     /// The dashboard: all VMs and what runs in them.
     Ui,
+    /// Serve the local web dashboard until Ctrl-C. Open the private URL it prints.
+    Web {
+        /// Use sample data only, without contacting pocketd.
+        #[arg(long)]
+        demo: bool,
+    },
     /// Show help: the everyday commands, every command (--all), or one of them.
     Help {
         #[arg(long)]
@@ -939,6 +946,7 @@ fn run(cli: Cli) -> Result<u8> {
     match cmd {
         Cmd::Help { all, command } => help::help(all, &command),
         Cmd::Ui => dashboard::run(),
+        Cmd::Web { demo } => web::run(demo, j),
         Cmd::Doctor => {
             let checks = match Client::connect() {
                 Ok(mut c) => match c.request(Request::Doctor)? {
@@ -2011,7 +2019,12 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
         } => config_pull(c, &pocket, yes, j),
         Cmd::Config { cmd: None, args } => setup::config(c, &args, j),
         Cmd::Setup(args) => setup::setup(c, &args, j).map(|_| 0),
-        Cmd::Doctor | Cmd::Daemon { .. } | Cmd::Init { .. } | Cmd::Help { .. } | Cmd::Ui => {
+        Cmd::Doctor
+        | Cmd::Daemon { .. }
+        | Cmd::Init { .. }
+        | Cmd::Help { .. }
+        | Cmd::Ui
+        | Cmd::Web { .. } => {
             unreachable!()
         }
     }

@@ -573,10 +573,14 @@ fn new_request(spec: NewSpec) -> Result<NewPocket> {
     let mut req = crate::default_new(spec.name, Some(crate::vm::image(&spec.preset)), repo);
     req.cpus = spec.cpus;
     req.memory_mib = memory_mib;
-    let full = Some("full".to_string());
     req.net_profile = (spec.net != pocket_tui::app::AUTO).then_some(spec.net);
-    let asked_for_full = req.net_profile == full;
     req.command = command;
+    with_project(req)
+}
+
+pub(crate) fn with_project(mut req: NewPocket) -> Result<NewPocket> {
+    let full = Some("full".to_string());
+    let asked_for_full = req.net_profile == full;
     if let Some(r) = req.repo.clone()
         && let Some((_, p)) = crate::project::load(&r)?
     {
