@@ -405,7 +405,7 @@ pub fn new_info(req: &SecretAdd, storage: &str) -> R<SecretInfo> {
             ErrorCode::BadRequest,
             format!("invalid secret name {:?}", req.name),
         )
-        .hint("use 1–40 lowercase letters, digits, `-` and `_`"));
+        .hint("use 1–40 lowercase letters, digits, `-` and `_`, starting with a letter or digit (e.g. stripe_key); --env may be uppercase"));
     }
     let value = req.value.trim();
     if value.is_empty() || value.len() > MAX_VALUE || value.contains('\0') {

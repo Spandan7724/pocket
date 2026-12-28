@@ -21,7 +21,7 @@ pub struct RunArgs {
     #[command(flatten)]
     vm: vm::VmArgs,
     /// The command. A single argument runs in a shell: `pocket run "npm ci && npm test"`.
-    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    #[arg(required = true, trailing_var_arg = true)]
     command: Vec<String>,
 }
 

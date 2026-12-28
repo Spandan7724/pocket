@@ -16,6 +16,7 @@ pub enum SecretsCmd {
     Ls,
     /// Store a secret; the value is read from the terminal (hidden) or stdin.
     Add {
+        /// Storage name, e.g. stripe_key. Use 1–40 lowercase letters, digits, hyphens or underscores, starting with a letter or digit.
         name: String,
         /// Destination host the value is injected for (`host` or `*.domain`); repeatable.
         #[arg(long = "host")]

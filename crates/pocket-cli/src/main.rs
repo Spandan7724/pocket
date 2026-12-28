@@ -334,7 +334,7 @@ enum Cmd {
         #[arg(value_name = "VM")]
         pocket: Option<String>,
     },
-    /// Answer a pending request. By default, allow network access for two minutes or approve one other action.
+    /// Answer a request (default: two minutes of network access or one action).
     Approve {
         id: u64,
         /// Allow for the VM's lifetime (network requests).
@@ -1657,7 +1657,7 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
                         "remove {p}? Its disk, sessions and any work not applied to the host are lost"
                     );
                     if !confirm(&q) {
-                        return Err(CliError::usage(format!("not removing {p}"))
+                        return Err(CliError::new("needs_yes", 5, format!("not removing {p}"))
                             .hint("confirm interactively, or pass --force"));
                     }
                 }
@@ -2187,9 +2187,32 @@ fn config_pull(c: &mut Client, pocket: &str, yes: bool, j: bool) -> Result<u8> {
     Ok(0)
 }
 
+fn json_error(e: &CliError, exit: u8) -> ExitCode {
+    eprintln!(
+        "{}",
+        serde_json::json!({"error":{"code":e.code,"message":e.message,"hint":e.hint,"exit":exit}})
+    );
+    ExitCode::from(exit)
+}
+
 fn main() -> ExitCode {
     term::mute_signal_default(libc::SIGPIPE);
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            // Guest arguments after the separator cannot select the host's output format.
+            let json = std::env::args_os()
+                .skip(1)
+                .take_while(|a| a != "--")
+                .any(|a| a == "--json");
+            if !json || !e.use_stderr() {
+                e.exit();
+            }
+            let error = CliError::usage(e.to_string().trim_end())
+                .hint("run `pocket help COMMAND` to see the options");
+            return json_error(&error, error.exit);
+        }
+    };
     let json_errors = cli.json;
     let is_run = matches!(cli.cmd, Some(Cmd::Run(_)));
     if !is_run && !matches!(cli.cmd, Some(Cmd::Exec { .. })) {
@@ -2203,13 +2226,9 @@ fn main() -> ExitCode {
         Err(e) => {
             let exit = if is_run { 125 } else { e.exit };
             if json_errors {
-                eprintln!(
-                    "{}",
-                    serde_json::json!({"error":{"code":e.code,"message":e.message,"hint":e.hint,"exit":exit}})
-                );
-            } else {
-                eprintln!("{:?}", miette::Report::new(e));
+                return json_error(&e, exit);
             }
+            eprintln!("{:?}", miette::Report::new(e));
             ExitCode::from(exit)
         }
     }
@@ -2218,6 +2237,19 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_rejects_unknown_options_but_passes_guest_flags() {
+        assert!(Cli::try_parse_from(["pocket", "run", "--bogus", "--", "echo"]).is_err());
+        for args in [
+            ["pocket", "run", "ls", "-A"],
+            ["pocket", "run", "--", "--bogus"],
+            ["pocket", "run", "echo", "--json"],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert!(!cli.json);
+        }
+    }
 
     #[test]
     fn sizes_and_targets() {

@@ -114,6 +114,11 @@ fn ports_urls_notifications_approvals_and_project_config() {
     let info = env.json(&["ls"]);
     assert_eq!(info[0]["net_profile"], "strict");
 
+    let refused = env.pocket(&["--json", "rm", &n]);
+    assert_eq!(refused.status.code(), Some(5));
+    let error: serde_json::Value = serde_json::from_slice(&refused.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "needs_yes");
+
     // Runtime port forwarding: a server started later is forwarded automatically.
     sh(
         "mkdir -p /tmp/w; echo hello-from-pocket > /tmp/w/index.html; setsid python3 -m http.server 8765 -d /tmp/w >/dev/null 2>&1 &",

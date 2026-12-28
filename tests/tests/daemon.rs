@@ -457,6 +457,41 @@ fn doctor_reports_checks_and_fixes() {
 fn errors_say_what_happened_and_how_to_fix_it() {
     let Some(assets) = assets() else { return };
     let env = Env::new("errors", &assets);
+    let invalid: &[&[&str]] = &[
+        &["--json", "ls", "--bogus"],
+        &["run", "--json"],
+        &["--json", "run", "--bogus", "--", "echo", "hi"],
+        &[
+            "--json",
+            "run",
+            "--no-files",
+            "--include",
+            ".env",
+            "--",
+            "true",
+        ],
+        &[
+            "--json",
+            "allow",
+            "vm",
+            "example.org",
+            "--once",
+            "--project",
+        ],
+    ];
+    for args in invalid {
+        let o = env.pocket(args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}");
+        assert!(o.stdout.is_empty());
+        let e: serde_json::Value = serde_json::from_slice(&o.stderr).unwrap();
+        assert_eq!(e["error"]["code"], "usage");
+        assert_eq!(e["error"]["exit"], 2);
+        assert!(e["error"]["message"].as_str().unwrap().contains("Usage:"));
+        assert!(!env.socket().exists(), "invalid command started the daemon");
+    }
+    let o = env.pocket(&["run", "--bogus", "--", "echo", "--json"]);
+    assert!(String::from_utf8_lossy(&o.stderr).starts_with("error:"));
+    assert!(env.pocket(&["--json", "run", "--help"]).status.success());
     let cases: &[(&[&str], i32, &str, &str)] = &[
         (
             &["exec", "nope", "--", "true"],
