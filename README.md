@@ -136,14 +136,30 @@ When the daemon is stopped, `status` prints `pocketd is not running`. Your VMs k
 running, but open connections through the proxy close. The next command that needs
 the daemon, such as `pocket ls`, starts it automatically.
 
-## Update and remove
+## Update pocket
 
 After an update run `pocket daemon restart` (the install script does it itself). Running VMs go on;
 connections they have open at that moment are cut. `loginctl enable-linger` keeps VMs running after
 you log out; without it they are shut down cleanly.
 
-To remove pocket, delete your VMs with `pocket rm`, then the programs, `~/.local/share/pocket`,
-`~/.local/state/pocket`, `~/.cache/pocket` and `~/.config/pocket`.
+## Uninstall pocket
+
+Run `pocket uninstall` on the host to remove the programs installed by the install script.
+Save your work and run `pocket stop NAME` for each active VM first. The command stops
+the daemon and keeps your VM disks, credentials, and settings for a future install.
+
+To remove your data too, run `pocket uninstall --purge` **instead**. This deletes every
+VM, including running ones, and **permanently discards unapplied changes**. It also
+removes Pocket's stored credentials, configuration, images, logs, and caches. Your host
+projects and your agents' own login files stay in place.
+
+Both commands ask for confirmation. Use `--yes` to skip the prompt.
+
+For a source build, the command removes matching links in `~/.local/bin` and leaves
+the checkout and build files intact. If you added `target/release` to your `PATH`
+directly, remove that entry from your shell settings. For a system package, use your
+package manager to remove the programs. You can run `pocket uninstall --purge` first
+to delete your user data.
 
 ## Development
 

@@ -4,9 +4,8 @@
 # or from a file downloaded before:
 #   sh install.sh pocketvm-@VERSION@-x86_64-linux.tar.gz
 # Everything goes to PREFIX (~/.local): bin/pocket, bin/pocketd and lib/pocket.
-# Delete those three to remove it. Your VMs are in ~/.local/share/pocket and the settings in
-# ~/.config/pocket. Logs and cache are in ~/.local/state/pocket and ~/.cache/pocket.
-# These folders stay until you delete them, too.
+# Run pocket uninstall to keep VM disks and settings, or pocket uninstall --purge
+# to delete all VMs, stored credentials, settings, logs and caches too.
 set -eu
 
 URL=@URL@
