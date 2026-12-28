@@ -333,7 +333,12 @@ impl Daemon {
                     self.queue_approval(&live.name, ApprovalWhat::File { path });
                 }
             }
-            GuestEvent::SessionExited { .. } | GuestEvent::Metrics { .. } => {}
+            GuestEvent::SessionExited { name, status } => self.emit(Event::SessionExited {
+                pocket: live.name.clone(),
+                session: name,
+                status,
+            }),
+            GuestEvent::Metrics { .. } => {}
         }
     }
 

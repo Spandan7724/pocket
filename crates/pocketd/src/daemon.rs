@@ -1595,27 +1595,26 @@ impl Daemon {
         });
         // Also after a restore: the snapshot may be from before the port was opened or closed.
         self.send_host_port(&live).await;
-        let d = self.clone();
-        let pname = rec.info.name.clone();
-        let weak = Arc::downgrade(&live);
-        live.tasks.lock().unwrap().push(tokio::spawn(async move {
-            while let Some(e) = rx.recv().await {
-                if let GuestEvent::SessionExited { name, status } = e {
-                    d.emit(Event::SessionExited {
-                        pocket: pname.clone(),
-                        session: name,
-                        status,
-                    });
-                } else if let Some(l) = weak.upgrade() {
-                    d.guest_event(&l, e).await;
-                }
-            }
-        }));
         for (g, h) in fixed {
             if let Err(e) = self.forward_port(&live, g, Some(h), None, false).await {
                 tracing::warn!("{}: forward {g}:{h}: {}", rec.info.name, e.message);
             }
         }
+        // The host-port reply follows the guest's listener replay. Bind the queued
+        // forwards before publishing this VM, without waiting on a noisy guest.
+        for _ in 0..rx.len() {
+            if let Ok(e) = rx.try_recv() {
+                self.guest_event(&live, e).await;
+            }
+        }
+        let d = self.clone();
+        let weak = Arc::downgrade(&live);
+        live.tasks.lock().unwrap().push(tokio::spawn(async move {
+            while let Some(e) = rx.recv().await {
+                let Some(l) = weak.upgrade() else { break };
+                d.guest_event(&l, e).await;
+            }
+        }));
         self.live
             .lock()
             .unwrap()

@@ -63,6 +63,44 @@ fn http_get(port: u16, path: &str) -> String {
 }
 
 #[test]
+fn automatic_ports_are_ready_on_wake_and_daemon_restart() {
+    let Some(a) = kvm_or_skip() else { return };
+    let env = Env::new("portwake", a.system.parent().unwrap()).data_on_disk();
+    let n = "portwake";
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    env.ok(&["new", n, "-d", "--no-files", "--mem", "1G"]);
+    env.ok(&[
+        "run-in",
+        n,
+        "--name",
+        "web",
+        "--",
+        "python3",
+        "-m",
+        "http.server",
+        &port.to_string(),
+    ]);
+    until("initial automatic forward", || {
+        env.json(&["port", n])
+            .as_array()?
+            .iter()
+            .find(|p| p["guest"] == port && p["host"] == port)
+            .map(|_| ())
+    });
+    let check = || assert!(http_get(port, "/").contains("200 OK"));
+    check();
+    env.ok(&["hibernate", n]);
+    env.ok(&["exec", n, "--", "true"]);
+    check();
+    env.ok(&["daemon", "restart"]);
+    check();
+}
+
+#[test]
 fn ports_urls_notifications_approvals_and_project_config() {
     let Some(a) = kvm_or_skip() else { return };
     let mut env = Env::new("integr", a.system.parent().unwrap());

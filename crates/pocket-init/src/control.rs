@@ -1,5 +1,6 @@
 //! Control connections (port 1024) and data streams (port 1025).
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -17,6 +18,8 @@ use crate::{exec, log, netshim, process, session, shutdown, sys};
 type Conn = Arc<Mutex<File>>;
 
 static CONNS: Mutex<Vec<(u64, Conn)>> = Mutex::new(Vec::new());
+// Replay existing listeners before answering the new host's first request.
+static OPEN_PORTS: Mutex<BTreeMap<u16, GuestMsg>> = Mutex::new(BTreeMap::new());
 static BACKLOG: Mutex<std::collections::VecDeque<(std::time::Instant, GuestMsg)>> =
     Mutex::new(std::collections::VecDeque::new());
 static NEXT_CONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -55,6 +58,15 @@ pub fn broadcast(mut event: GuestEvent) {
         return;
     }
     let msg = GuestMsg::Event(event);
+    match &msg {
+        GuestMsg::Event(GuestEvent::PortOpened { port, .. }) => {
+            OPEN_PORTS.lock().unwrap().insert(*port, msg.clone());
+        }
+        GuestMsg::Event(GuestEvent::PortClosed { port, .. }) => {
+            OPEN_PORTS.lock().unwrap().remove(port);
+        }
+        _ => {}
+    }
     let conns = CONNS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut delivered = false;
     for (id, c) in conns {
@@ -111,17 +123,26 @@ pub fn serve_control(conn: File, ready: &ReadyInfo) {
         }
     }
     let id = NEXT_CONN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let queued = {
-        let mut conns = CONNS.lock().unwrap_or_else(|e| e.into_inner());
-        conns.push((id, w.clone()));
-        std::mem::take(&mut *BACKLOG.lock().unwrap_or_else(|e| e.into_inner()))
-    };
-    for (when, event) in queued {
-        if when.elapsed() < std::time::Duration::from_secs(30) {
-            let _ = write(&w, &event);
+    {
+        // Publish the writer while locked so live events cannot overtake the backlog
+        // or close a listener before the host sees its replayed open.
+        let f = w.lock().unwrap_or_else(|e| e.into_inner());
+        let queued = {
+            let mut conns = CONNS.lock().unwrap_or_else(|e| e.into_inner());
+            conns.push((id, w.clone()));
+            std::mem::take(&mut *BACKLOG.lock().unwrap_or_else(|e| e.into_inner()))
+        };
+        let ports = OPEN_PORTS.lock().unwrap().clone();
+        let recent = queued
+            .iter()
+            .filter(|(when, _)| when.elapsed() < std::time::Duration::from_secs(30))
+            .map(|(_, event)| event);
+        for msg in recent.chain(ports.values()) {
+            if send(&mut &*f, msg).is_err() {
+                break;
+            }
         }
     }
-    crate::ports::REANNOUNCE.store(true, Ordering::SeqCst);
     loop {
         let (rid, req) = match recv::<_, HostMsg>(&mut &conn) {
             Ok(Some(HostMsg::Request { id, req })) => (id, req),
@@ -374,7 +395,6 @@ fn handle(id: u64, req: HostReq) -> Result<Reply, GuestError> {
             let t3 = sys::boottime_ns();
             set_identity(&hostname, &machine_id)?;
             let t4 = sys::boottime_ns();
-            crate::ports::REANNOUNCE.store(true, Ordering::SeqCst);
             SEALED.store(false, Ordering::SeqCst);
             log!(
                 "restored: generation {generation}{} (rng {} clock {} kill {} identity {} µs)",
