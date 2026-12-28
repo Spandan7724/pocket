@@ -246,6 +246,10 @@ impl Client {
             .and_then(|s| Client::handshake(s).ok())
     }
 
+    pub fn peer_pid(&self) -> Result<i32> {
+        check_peer(&self.s, uid())
+    }
+
     /// Pid of the process listening on the daemon socket, if it is ours. Used to stop a
     /// pocketd whose RPC version we can't speak.
     pub fn listener_pid() -> Option<i32> {

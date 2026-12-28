@@ -54,7 +54,7 @@ const GROUPS: &[(&str, &[&str])] = &[
         "Images and templates",
         &["pull", "images", "templates", "save", "gc"],
     ),
-    ("pocket itself", &["doctor", "daemon", "bench"]),
+    ("pocket itself", &["doctor", "daemon", "bench", "uninstall"]),
 ];
 
 fn command(name: &str) -> Option<clap::Command> {

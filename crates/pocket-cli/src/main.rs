@@ -19,6 +19,7 @@ mod secrets;
 mod setup;
 mod ssh;
 mod term;
+mod uninstall;
 mod vm;
 mod vsock;
 mod web;
@@ -425,6 +426,15 @@ enum Cmd {
         /// Overwrite an existing pocket.toml.
         #[arg(long, short)]
         force: bool,
+    },
+    /// Remove the user installation, keeping VM disks and settings by default.
+    Uninstall {
+        /// Delete all VMs, unapplied work, stored credentials, settings, logs and caches.
+        #[arg(long)]
+        purge: bool,
+        /// Skip confirmation, including the warning about data loss with --purge.
+        #[arg(short, long)]
+        yes: bool,
     },
     /// Manage the daemon.
     Daemon {
@@ -948,6 +958,7 @@ fn run(cli: Cli) -> Result<u8> {
     };
     match cmd {
         Cmd::Help { all, command } => help::help(all, &command),
+        Cmd::Uninstall { purge, yes } => uninstall::run(purge, yes, j),
         Cmd::Ui => dashboard::run(),
         Cmd::Web { demo } => web::run(demo, j),
         Cmd::Doctor => {
@@ -2023,6 +2034,7 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
         Cmd::Config { cmd: None, args } => setup::config(c, &args, j),
         Cmd::Setup(args) => setup::setup(c, &args, j).map(|_| 0),
         Cmd::Doctor
+        | Cmd::Uninstall { .. }
         | Cmd::Daemon { .. }
         | Cmd::Init { .. }
         | Cmd::Help { .. }

@@ -671,3 +671,125 @@ fn stop_is_done_although_the_next_command_starts_pocketd_again() {
         }
     });
 }
+
+#[test]
+fn uninstall_keeps_disks_until_purge_and_never_removes_the_build() {
+    let Some(a) = assets() else { return };
+    let env = Env::new("uninstall", &a);
+    let bin = env.root.join("home/.local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let link = bin.join("pocket");
+    let exe = pocket_tests::cli::bin_dir().join("pocket");
+    std::os::unix::fs::symlink(&exe, &link).unwrap();
+    std::fs::write(bin.join("pocketd"), "unrelated").unwrap();
+    let vm = format!("uninstall-{}", std::process::id());
+    env.ok(&[
+        "new",
+        &vm,
+        "--no-files",
+        "--preset",
+        "base",
+        "--mem",
+        "1G",
+        "--disk",
+        "4G",
+        "-d",
+    ]);
+    assert!(!env.pocket(&["uninstall", "--purge"]).status.success());
+    assert!(!env.pocket(&["uninstall", "--yes"]).status.success());
+    let other = env.root.join("other");
+    std::fs::create_dir_all(other.join("pocket")).unwrap();
+    let mismatch = env
+        .cmd("pocket")
+        .env("XDG_DATA_HOME", &other)
+        .args(["uninstall", "--purge", "--yes"])
+        .output()
+        .unwrap();
+    assert!(!mismatch.status.success());
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("cannot verify pocketd"));
+    assert!(link.exists() && other.join("pocket").exists());
+    env.ok(&["exec", &vm, "--", "sh", "-c", "echo keep > ~/proof"]);
+    env.ok(&["stop", &vm]);
+    let out = env.json(&["uninstall", "--yes"]);
+    assert_eq!(out["uninstalled"], true);
+    assert_eq!(out["purged"], false);
+    assert!(!link.is_symlink() && !env.socket().exists());
+    assert!(env.config().exists());
+    std::os::unix::fs::symlink(&exe, &link).unwrap();
+    env.ok(&["start", &vm]);
+    assert_eq!(
+        env.ok(&["exec", &vm, "--", "sh", "-c", "cat ~/proof"])
+            .trim(),
+        "keep"
+    );
+    let outside = env.root.join("untouched");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("sentinel"), "keep").unwrap();
+    std::os::unix::fs::symlink(&outside, env.root.join("cache/pocket/elsewhere")).unwrap();
+    let result = env.json(&["uninstall", "--purge", "--yes"]);
+    assert_eq!(result["purged"], true);
+    assert!(!link.is_symlink() && exe.exists());
+    assert!(outside.join("sentinel").exists());
+    assert_eq!(
+        std::fs::read_to_string(bin.join("pocketd")).unwrap(),
+        "unrelated"
+    );
+    for dir in ["config", "data", "state", "cache", "run"] {
+        assert!(!env.root.join(dir).join("pocket").exists(), "{dir}");
+    }
+}
+
+#[test]
+fn uninstall_retries_keyring_failures_without_deleting_external_logins() {
+    let Some(a) = assets() else { return };
+    let env = Env::new("keyring-purge", &a);
+    let tool = env.root.join("secret-tool");
+    std::fs::write(
+        &tool,
+        r#"#!/bin/sh
+case "$1" in
+  store) cat > "$HOME/test-key" ;;
+  clear)
+    test "$*" = "clear service pocket store $XDG_DATA_HOME/pocket secret test" || exit 2
+    test -e "$HOME/unlocked" || exit 3
+    rm "$HOME/test-key" ;;
+  *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", env.root.display(), std::env::var("PATH").unwrap());
+    let env = env.set("PATH", &path).set("POCKET_SECRET_STORE", "keyring");
+    let external = env.root.join("home/.mu/auth.json");
+    std::fs::create_dir_all(external.parent().unwrap()).unwrap();
+    std::fs::write(&external, "{}").unwrap();
+    assert!(
+        env.pocket_stdin(
+            &[
+                "secrets",
+                "add",
+                "test",
+                "--host",
+                "api.example.com",
+                "--env",
+                "EXAMPLE",
+                "--provider",
+                "custom"
+            ],
+            "synthetic-test-value"
+        )
+        .status
+        .success()
+    );
+    env.ok(&["daemon", "stop"]);
+    let env = env.set("POCKET_SECRET_STORE", "file");
+    let purge = ["uninstall", "--purge", "--yes"];
+    assert!(!env.pocket(&purge).status.success());
+    assert!(env.root.join("home/test-key").exists());
+    assert_eq!(env.json(&["secrets", "ls"])[0]["name"], "test");
+    std::fs::write(env.root.join("home/unlocked"), "").unwrap();
+    env.ok(&purge);
+    assert!(!env.root.join("home/test-key").exists());
+    assert!(external.exists());
+}

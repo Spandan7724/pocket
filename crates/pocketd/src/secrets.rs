@@ -146,11 +146,15 @@ impl Vault {
     pub fn remove(&self, name: &str) -> R<()> {
         match &self.backend {
             Backend::Keyring { tag } => {
-                let _ = pocket_spawn::command("secret-tool")
+                let output = pocket_spawn::command("secret-tool")
                     .args(["clear", "service", "pocket", "store", tag, "secret", name])
                     .stdin(Stdio::null())
                     .output()
                     .map_err(|e| store_err("run secret-tool", e))?;
+                if !output.status.success() {
+                    return Err(store_err("secret-tool clear", output.status)
+                        .hint("unlock the desktop keyring and try again"));
+                }
                 Ok(())
             }
             Backend::File { dir } => {
@@ -695,8 +699,18 @@ impl crate::daemon::Daemon {
     }
 
     pub fn secret_remove(&self, name: &str) -> R<()> {
-        self.secret_info(name)?;
-        self.vault.remove(name)?;
+        let info = self.secret_info(name)?;
+        // The desktop keyring may have become available or disappeared since login.
+        let backend = match info.storage.as_str() {
+            "keyring" => Backend::Keyring {
+                tag: self.paths.data.to_string_lossy().into_owned(),
+            },
+            "file" => Backend::File {
+                dir: self.paths.data.clone(),
+            },
+            _ => return Err(store_err("unknown storage backend", info.storage)),
+        };
+        Vault::new(backend).remove(name)?;
         self.db(|s| s.delete_secret(name))?;
         self.refresh_live_secret(name, None, None);
         Ok(())
