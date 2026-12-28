@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use pocket_net::policy::{Pattern, Rule, forbidden_ip};
 use pocket_proto::guest::{ApprovalKind, GuestEvent, STREAM_PORT, StreamAck, StreamOpen};
-use pocket_proto::rpc::{ApprovalInfo, ApprovalWhat, Decision, ErrorCode, Event, PortInfo};
+use pocket_proto::rpc::{
+    ApprovalInfo, ApprovalWhat, Decision, ErrorCode, Event, PocketState, PortInfo,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -26,6 +28,15 @@ pub struct Forward {
 impl Drop for Forward {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+// Equal entries are independent grants, including the profile's own defaults.
+fn expire_grants(allowed: &mut Vec<Rule>, expired: &[Rule]) {
+    for rule in expired {
+        if let Some(i) = allowed.iter().rposition(|r| r == rule) {
+            allowed.swap_remove(i);
+        }
     }
 }
 
@@ -603,36 +614,61 @@ impl Daemon {
             }
             rules.push(rule);
         }
-        if let Some(live) = self.live(&rec.info.id) {
-            live.proxy
-                .policy
-                .write()
-                .unwrap()
-                .allow
-                .extend(rules.iter().cloned());
-            if once {
-                let (d, id, rules) = (self.clone(), rec.info.id.clone(), rules.clone());
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(120)).await;
-                    if let Some(l) = d.live(&id) {
-                        l.proxy
-                            .policy
-                            .write()
-                            .unwrap()
-                            .allow
-                            .retain(|r| !rules.contains(r));
-                    }
-                });
+        let lock = self.op_lock(&rec.info.id);
+        let _held = lock.lock().await;
+        let rec = self.again(&rec)?;
+        let live = self.live(&rec.info.id);
+        if once && (rec.info.state != PocketState::Running || live.is_none()) {
+            return Err(err(
+                ErrorCode::InvalidState,
+                format!(
+                    "temporary access requires a running VM; {} is {}",
+                    rec.info.name,
+                    rec.info.state.label()
+                ),
+            )
+            .hint("start or resume the VM and retry, or omit --once for persistent access"));
+        }
+        let mut meta = Daemon::meta(&rec);
+        for denied in &meta.deny {
+            if let Ok(deny) = Rule::parse(denied)
+                && let Some((host, _)) =
+                    hosts.iter().zip(&rules).find(|(_, rule)| deny.blocks(rule))
+            {
+                return Err(err(
+                    ErrorCode::InvalidState,
+                    format!(
+                        "cannot allow {host}: {denied} is denied for {}",
+                        rec.info.name
+                    ),
+                )
+                .hint(
+                    "deny rules take precedence; create a new VM without the conflicting deny rule",
+                ));
             }
         }
         if !once {
-            let mut meta = Daemon::meta(&rec);
             for h in hosts {
                 if !meta.allow.contains(h) {
                     meta.allow.push(h.clone());
                 }
             }
             self.save_meta(&rec.info.id, &meta)?;
+        }
+        if let Some(live) = live {
+            let mut policy = live.proxy.policy.write().unwrap();
+            policy.allow.extend(rules.iter().cloned());
+            if once {
+                // A later boot has its own policy, even when it has the same VM id.
+                let proxy = Arc::downgrade(&live.proxy);
+                let expired = rules.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(120)).await;
+                    if let Some(proxy) = proxy.upgrade() {
+                        expire_grants(&mut proxy.policy.write().unwrap().allow, &expired);
+                    }
+                });
+            }
         }
         let resolved: Vec<ApprovalInfo> = {
             let mut q = self.approvals.lock().unwrap();
@@ -672,6 +708,9 @@ impl Daemon {
         for h in hosts {
             rules.push(Rule::parse(h).map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?);
         }
+        let lock = self.op_lock(&rec.info.id);
+        let _held = lock.lock().await;
+        let rec = self.again(&rec)?;
         if let Some(live) = self.live(&rec.info.id) {
             let mut p = live.proxy.policy.write().unwrap();
             p.allow.retain(|r| !rules.contains(r));
@@ -891,6 +930,18 @@ mod tests {
             assert!(rewrite_local(url, &BTreeMap::new()).is_none());
         }
     }
+    #[test]
+    fn expiring_a_grant_keeps_identical_and_unrelated_grants() {
+        let site = Rule::parse("example.org").unwrap();
+        let other = Rule::parse("example.org:443").unwrap();
+        let mut allowed = vec![site.clone(), other.clone(), site.clone(), site.clone()];
+        for remaining in [2, 1, 0] {
+            expire_grants(&mut allowed, std::slice::from_ref(&site));
+            assert_eq!(allowed.iter().filter(|r| **r == site).count(), remaining);
+            assert!(allowed.contains(&other));
+        }
+    }
+
     #[test]
     fn ports_beyond_the_limit_wait_for_a_place() {
         let mut w = Waiting::default();

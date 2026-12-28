@@ -5,7 +5,7 @@ expression: "scenes::text(&buf)"
  pocket                                                      4 pockets · ○ 1 needs attention · 6.0G of 31G RAM reserved
 ╭ Pockets ─────────────────────────────╮╭ webapp-1 ─  1 Overview   2 Changes  [3 Network]  4 Ports  ───────────────────╮
 │▶ api-fix            ‖ paused         ││ ⚠ wants cdn.jsdelivr.net:443 — not in the dev profile                        │
-│▶ netlab             ● running    ⚠net││   o allow once  A allow for the VM  D deny                                   │
+│▶ netlab             ● running    ⚠net││   o allow 2 min  A allow for the VM  D deny                                  │
 │  scratch            ◌ hibernated     ││                                                                              │
 │▶ webapp-1           ● running    ○   ││ TIME     VERDICT    DESTINATION                        REQUEST            COD│
 │                                      ││ 05:06:31 ✓ allowed  github.com:443                     POST /o/r.git/git…  20│

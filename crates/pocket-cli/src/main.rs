@@ -334,7 +334,7 @@ enum Cmd {
         #[arg(value_name = "VM")]
         pocket: Option<String>,
     },
-    /// Answer a pending request (default: allow once).
+    /// Answer a pending request. By default, allow network access for two minutes or approve one other action.
     Approve {
         id: u64,
         /// Allow for the VM's lifetime (network requests).
@@ -350,8 +350,8 @@ enum Cmd {
         pocket: String,
         #[arg(required = true)]
         hosts: Vec<String>,
-        /// Only for the next two minutes.
-        #[arg(long)]
+        /// Only for the next two minutes. The VM must be running.
+        #[arg(long, conflicts_with = "project")]
         once: bool,
         /// Also add them to the project's pocket.toml.
         #[arg(long)]

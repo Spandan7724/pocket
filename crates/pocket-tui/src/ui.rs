@@ -589,10 +589,22 @@ fn net_tab(f: &mut Frame, app: &mut App, area: Rect) {
         ]));
     }
     if !pending.is_empty() {
+        let network = pending
+            .get(usize::from(app.detail_scroll))
+            .is_some_and(|request| {
+                matches!(
+                    request.what,
+                    pocket_proto::rpc::ApprovalWhat::Network { .. }
+                )
+            });
         lines.push(Line::from(vec![
             Span::raw("   "),
             Span::styled("o", t.key()),
-            Span::raw(" allow once  "),
+            Span::raw(if network {
+                " allow 2 min  "
+            } else {
+                " allow once  "
+            }),
             Span::styled("A", t.key()),
             Span::raw(" allow for the VM  "),
             Span::styled("D", t.key()),
@@ -973,10 +985,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("p / H", "pause–resume / hibernate"),
     ("s / x", "stop–start / remove (asks first)"),
     ("a / P", "apply / pull request (Changes tab)"),
-    (
-        "o A D",
-        "allow once · allow for the VM · deny (Network tab)",
-    ),
+    ("o A D", "network access for 2 min · for the VM · deny"),
     ("o", "open forwarded port (Ports tab)"),
     ("/", "filter"),
     ("r", "refresh"),

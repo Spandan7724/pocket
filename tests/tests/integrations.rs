@@ -229,6 +229,14 @@ fn ports_urls_notifications_approvals_and_project_config() {
     let code = sh("curl -sS -o /dev/null -w '%{http_code}' http://example.com/");
     assert_eq!(code.trim(), "200");
     env.ok(&["deny", &n, "foo.example.org"]);
+    for args in [
+        vec!["foo.example.org"],
+        vec!["--once", "FOO.example.org:443"],
+    ] {
+        let o = env.pocket(&[&["allow", n.as_str()][..], &args].concat());
+        assert_eq!(o.status.code(), Some(5));
+        assert!(String::from_utf8_lossy(&o.stderr).contains("denied"));
+    }
     assert_eq!(env.json(&["approvals", &n]), serde_json::json!([]));
     // Allow for the project: written into pocket.toml, which stays valid.
     env.ok(&["allow", "int-", "httpbin.org", "--project"]);
@@ -239,6 +247,10 @@ fn ports_urls_notifications_approvals_and_project_config() {
     );
     // allow survives a restart (pocket scope is persisted).
     env.ok(&["stop", &n]);
+    let o = env.pocket(&["allow", &n, "--once", "example.net"]);
+    assert_eq!(o.status.code(), Some(5));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("running VM"));
+    env.ok(&["allow", &n, "example.net"]);
     env.ok(&["start", &n]);
     assert_eq!(
         sh("curl -sS -o /dev/null -w '%{http_code}' http://example.com/").trim(),

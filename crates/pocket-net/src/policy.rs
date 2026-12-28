@@ -112,6 +112,24 @@ impl Rule {
         self.matches_host(host) && self.port.map_or([80, 443].contains(&port), |p| p == port)
     }
 
+    /// A deny takes precedence over an allow for this entire destination.
+    pub fn blocks(&self, grant: &Rule) -> bool {
+        if self.port.is_some() && self.port != grant.port {
+            return false;
+        }
+        match (&self.pattern, &grant.pattern) {
+            (Pattern::Any, _) => true,
+            (_, Pattern::Exact(host)) => self.matches_host(host),
+            (Pattern::Subdomains(base), Pattern::Subdomains(domain)) => {
+                base == domain || self.matches_host(domain)
+            }
+            (Pattern::Cidr(net, len), Pattern::Cidr(ip, bits)) => {
+                len <= bits && in_cidr(*ip, *net, *len)
+            }
+            _ => false,
+        }
+    }
+
     fn matches_host(&self, host: &str) -> bool {
         match (&self.pattern, host.parse::<IpAddr>()) {
             (Pattern::Any, _) => true,
@@ -631,6 +649,22 @@ mod tests {
         let off = Policy::profile("offline").unwrap();
         assert!(off.decide("api.anthropic.com", 443).is_err());
         assert!(Policy::profile("nope").is_none());
+    }
+
+    #[test]
+    fn deny_coverage_respects_names_networks_and_ports() {
+        let blocks = |deny: &str, allow: &str| {
+            Rule::parse(deny)
+                .unwrap()
+                .blocks(&Rule::parse(allow).unwrap())
+        };
+        assert!(blocks("*.Example.com", "a.example.com:443"));
+        assert!(blocks("*.example.com", "*.a.example.com"));
+        assert!(!blocks("*.example.com", "example.com"));
+        assert!(blocks("8.8.8.0/24", "8.8.8.8:53"));
+        assert!(!blocks("8.8.8.8", "8.8.8.0/24"));
+        assert!(blocks("*:443", "example.com:443"));
+        assert!(!blocks("*:443", "example.com:80"));
     }
 
     #[test]
