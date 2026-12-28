@@ -43,7 +43,7 @@ Node, git, compilers and the usual command-line tools.
 | `keep=True`, `name="web"` | It stays after the program; `Sandbox.connect("web")` finds it again, also when it was stopped, and so does `pocket attach web`. |
 | `net="offline"` | No network. `net="dev"` allows only common package sources, `allow=["example.com"]` adds sites. |
 | `env={"A": "b"}` | Environment of every command. |
-| `secrets=["openai_api_key"]` | Use the lowercase storage name from `pocket secrets ls`. The VM sees a stand-in; the real value is added outside, on requests to its provider. |
+| `secrets=["openai"]` | Use the name from `pocket secrets ls`. The default for `pocket login openai` is `openai`. The VM sees a stand-in; the real value is added outside, on requests to its provider. |
 | `on_progress=print` | Called with a line about what is being done. The first use of an image downloads it, which can take minutes. |
 
 Without `keep=True` the VM ends with your program in every case: also after an exception,
