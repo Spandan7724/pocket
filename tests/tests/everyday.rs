@@ -889,7 +889,7 @@ fn help_shows_eight_commands_and_all_of_them_on_request() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("pocket run"));
 
     let mut p = terminal(&env, &env.root.join("home"), &["ui"]);
-    p.wait_screen(|s| s.contains("No VMs yet"), T);
+    p.wait_screen(|s| s.contains("No pockets yet"), T);
     p.write(b"q");
     assert!(p.wait_exit(T).success());
 }
