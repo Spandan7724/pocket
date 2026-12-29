@@ -125,11 +125,15 @@ impl Pty {
 
     pub fn wait_bytes(&self, needle: &[u8], mark: usize, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
+        let mut from = mark;
         while Instant::now() < deadline {
+            // The reader waits for this lock: looking at everything again each time would slow
+            // down the output that a test waits for.
             let raw = self.raw.lock().unwrap();
-            if raw[mark..].windows(needle.len()).any(|w| w == needle) {
+            if raw[from..].windows(needle.len()).any(|w| w == needle) {
                 return true;
             }
+            from = from.max((raw.len() + 1).saturating_sub(needle.len()));
             drop(raw);
             std::thread::sleep(Duration::from_millis(5));
         }
