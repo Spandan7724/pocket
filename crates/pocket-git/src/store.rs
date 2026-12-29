@@ -373,18 +373,7 @@ impl Store {
     }
 
     pub fn blobs(&self) -> Result<Blobs, GitError> {
-        let mut child = self
-            .git()
-            .args(["cat-file", "--batch"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        Ok(Blobs {
-            stdin: child.stdin.take(),
-            stdout: BufReader::new(child.stdout.take().unwrap()),
-            child,
-        })
+        Blobs::of(self.git())
     }
 
     /// Merges two versions of a file by lines and stores the result.
@@ -772,6 +761,21 @@ pub struct Blobs {
 }
 
 impl Blobs {
+    /// `git`: a git command on the repository to read from.
+    pub(crate) fn of(mut git: Command) -> Result<Blobs, GitError> {
+        let mut child = git
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(Blobs {
+            stdin: child.stdin.take(),
+            stdout: BufReader::new(child.stdout.take().unwrap()),
+            child,
+        })
+    }
+
     /// Copies the blob into `out` and returns its size.
     pub fn copy(&mut self, oid: &str, out: &mut dyn Write) -> Result<u64, GitError> {
         self.copy_limited(oid, out, u64::MAX)

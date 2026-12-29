@@ -8,8 +8,9 @@ use std::process::Stdio;
 
 use crate::files::{Entry, Files, Kind, RelPath, git_dir_parts, parse_ls_tree, printable};
 use crate::rules::{Secret, secret_in};
+use crate::store::{Blobs, Store};
 use crate::write::link_escapes;
-use crate::{GitError, git, text};
+use crate::{Compare, GitError, git, text};
 
 /// HEAD moved from `old` (`None`: no commit yet) to `new`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -242,6 +243,76 @@ pub struct Plan {
     pub commits: Vec<(String, String)>,
     /// Every path the commits touch, as HEAD will have it.
     pub files: Vec<(RelPath, Option<Entry>)>,
+}
+
+impl Plan {
+    /// The paths that the commits hold in another version than `files`, whose contents are in
+    /// `store`. What git in `repo` is set to ignore is no difference.
+    pub fn unlike(
+        &self,
+        repo: &Path,
+        store: &Store,
+        files: &Files,
+    ) -> Result<BTreeSet<RelPath>, GitError> {
+        let mut out: BTreeSet<RelPath> = self
+            .files
+            .iter()
+            .filter(|(p, e)| files.get(p) != e.as_ref())
+            .map(|(p, _)| p.clone())
+            .collect();
+        let set = Compare::of(repo);
+        if out.is_empty() || !(set.ignores_modes() || set.commits_lf()) {
+            return Ok(out);
+        }
+        let before = match &self.moved.old {
+            Some(old) => tree(repo, old)?,
+            None => Files::new(),
+        };
+        let mut readers = None;
+        for (p, e) in &self.files {
+            let (Some(there), Some(here)) = (e, files.get(p)) else {
+                continue;
+            };
+            if there == here || [there.kind, here.kind].contains(&Kind::Symlink) {
+                continue;
+            }
+            // Such a git keeps the mode it has; a new file gets the plain one. Any other mode was
+            // put into the commit on purpose.
+            let kept = before.get(p).map_or(Kind::File, |b| b.kind);
+            let mode = there.kind == here.kind || (set.ignores_modes() && there.kind == kept);
+            if !mode {
+                continue;
+            }
+            let same = there.oid == here.oid
+                || (set.commits_lf() && {
+                    if readers.is_none() {
+                        readers = Some((store.blobs()?, Blobs::of(git(repo))?));
+                    }
+                    let (ours, theirs) = readers.as_mut().unwrap();
+                    match (ours.read(&here.oid), theirs.read(&there.oid)) {
+                        (Ok(a), Ok(b)) => !a.contains(&0) && lf(&a) == b,
+                        // Too large: it stays listed. The reader is no longer at an answer's start.
+                        _ => {
+                            readers = None;
+                            false
+                        }
+                    }
+                });
+            if same {
+                out.remove(p);
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn lf(text: &[u8]) -> Vec<u8> {
+    let next = text.iter().skip(1).map(Some).chain([None]);
+    text.iter()
+        .zip(next)
+        .filter(|(b, next)| !(**b == b'\r' && *next == Some(&b'\n')))
+        .map(|(b, _)| *b)
+        .collect()
 }
 
 /// Works out where HEAD goes for the VM's commits up to `theirs`. Creates objects only.
@@ -570,6 +641,50 @@ mod tests {
         assert_eq!(r.git(&["status", "--porcelain"]), "M a");
         assert_eq!(head(&r.0).unwrap(), base);
         assert!(!must_go_back(&r.0, &m).unwrap());
+    }
+
+    #[test]
+    fn what_git_is_set_to_ignore_is_no_difference() {
+        let r = Repo::new("ignored");
+        for f in ["a", "tool", "crlf", "real"] {
+            r.put(f, "1\n");
+        }
+        let base = r.commit("first");
+        r.git(&["checkout", "-q", "--detach"]);
+        for f in ["a", "tool", "crlf", "real", "new"] {
+            r.put(f, "1\n2\n");
+        }
+        r.git(&["add", "-A"]);
+        r.git(&["update-index", "--chmod=+x", "tool"]);
+        r.git(&["commit", "-qm", "vm"]);
+        let c = head(&r.0).unwrap();
+        r.git(&["checkout", "-q", "-f", "main"]);
+        let plan = plan(&r.0, &BTreeSet::new(), Some(&base), &c)
+            .unwrap()
+            .unwrap();
+
+        let store = Store::open(&r.0.join(".git/store")).unwrap();
+        let entry = |p: &str, kind, text: &str| {
+            let oid = store.put_blob(text.as_bytes()).unwrap();
+            (RelPath::new(p.as_bytes()).unwrap(), Entry { kind, oid })
+        };
+        let files = Files::from([
+            entry("a", Kind::Exec, "1\n2\n"),
+            entry("new", Kind::Exec, "1\n2\n"),
+            entry("tool", Kind::File, "1\n2\n"),
+            entry("crlf", Kind::File, "1\r\n2\r\n"),
+            entry("real", Kind::Exec, "1\r\n3\r\n"),
+        ]);
+        let unlike = || {
+            let l = plan.unlike(&r.0, &store, &files).unwrap();
+            l.iter().map(|p| p.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(unlike(), ["a", "crlf", "new", "real", "tool"]);
+        r.git(&["config", "core.filemode", "false"]);
+        assert_eq!(unlike(), ["crlf", "real", "tool"]);
+        r.git(&["config", "core.autocrlf", "true"]);
+        assert_eq!(unlike(), ["real", "tool"]);
+        assert_eq!(lf(b"a\r\n\r\r\nb\r"), b"a\n\r\nb\r");
     }
 
     #[test]

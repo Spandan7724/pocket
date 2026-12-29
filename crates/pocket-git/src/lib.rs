@@ -172,6 +172,42 @@ pub struct RepoInfo {
     /// Only where this repository has its own, see [`identity`].
     pub user_name: Option<String>,
     pub user_email: Option<String>,
+    pub compare: Compare,
+}
+
+/// Settings that decide which files git calls changed and what it commits of them. They never
+/// travel with a clone. `None`: git's default.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Compare {
+    pub file_mode: Option<String>,
+    pub autocrlf: Option<String>,
+    pub eol: Option<String>,
+}
+
+impl Compare {
+    pub fn of(repo: &Path) -> Compare {
+        let get = |args: &[&str]| {
+            text(repo, &[&["config"], args].concat())
+                .ok()
+                .map(|v| v.to_ascii_lowercase())
+        };
+        let flag = |key: &str| get(&["--type=bool", "--get", key]);
+        Compare {
+            file_mode: flag("core.fileMode"),
+            autocrlf: flag("core.autocrlf")
+                .or_else(|| get(&["--get", "core.autocrlf"]).filter(|v| v == "input")),
+            eol: get(&["--get", "core.eol"])
+                .filter(|v| matches!(v.as_str(), "lf" | "crlf" | "native")),
+        }
+    }
+
+    pub fn ignores_modes(&self) -> bool {
+        self.file_mode.as_deref() == Some("false")
+    }
+
+    pub fn commits_lf(&self) -> bool {
+        matches!(self.autocrlf.as_deref(), Some("true" | "input"))
+    }
 }
 
 /// The user's name and email outside any repository.
@@ -209,6 +245,7 @@ pub fn repo_info(path: &Path) -> Result<RepoInfo, GitError> {
         origin: opt(&["config", "--get", "remote.origin.url"]),
         user_name: own("user.name"),
         user_email: own("user.email"),
+        compare: Compare::of(&toplevel),
         toplevel,
     })
 }
@@ -633,6 +670,16 @@ mod tests {
         assert_eq!(info.branch.as_deref(), Some("main"));
         assert_eq!(info.origin.as_deref(), Some("git@github.com:o/r.git"));
         assert_eq!(info.head.as_ref().map(|h| h.len()), Some(40));
+        g(&["config", "core.filemode", "off"]);
+        g(&["config", "core.autocrlf", "Input"]);
+        g(&["config", "core.eol", "--odd"]);
+        let c = repo_info(&d).unwrap().compare;
+        assert!(c.ignores_modes() && c.commits_lf());
+        assert_eq!((c.autocrlf.as_deref(), c.eol), (Some("input"), None));
+        g(&["config", "core.filemode", "true"]);
+        g(&["config", "core.autocrlf", "false"]);
+        let c = Compare::of(&d);
+        assert!(!c.ignores_modes() && !c.commits_lf());
         let c = uncommitted(&info.toplevel, 1 << 20).unwrap();
         assert!(String::from_utf8_lossy(&c.patch).contains("+two"));
         assert_eq!(c.untracked.len(), 1);

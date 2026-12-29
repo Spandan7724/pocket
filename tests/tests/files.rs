@@ -566,6 +566,47 @@ fn host_edits_reach_a_running_vm() {
     }
 }
 
+/// Modes and line endings that git on the host is set to ignore are no changes in the VM either.
+#[test]
+fn what_git_ignores_on_the_host_stays_out_of_the_vms_commits() {
+    let Some(a) = kvm_or_skip() else { return };
+    let env = Env::new("ignored", a.system.parent().unwrap());
+    let x = || std::fs::Permissions::from_mode(0o755);
+    for (key, value) in [("core.filemode", "false"), ("core.autocrlf", "true")] {
+        let dir = env.root.join(key);
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]);
+        git(&dir, &["config", "user.name", "Sam"]);
+        git(&dir, &["config", "user.email", "sam@example.com"]);
+        git(&dir, &["config", key, value]);
+        for f in ["a.txt", "b.txt"] {
+            put(&dir, f, "1\r\n2\r\n");
+            if key == "core.filemode" {
+                std::fs::set_permissions(dir.join(f), x()).unwrap();
+            }
+        }
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "first"]);
+        assert_eq!(git(&dir, &["status", "--porcelain"]), "");
+
+        let vm = format!("{}-{}", key.replace('.', "-"), std::process::id());
+        new_vm(&env, &vm, &dir);
+        let sh = |script: &str| env.ok(&["exec", &vm, "--", "sh", "-ec", script]);
+        assert_eq!(sh("git status --porcelain"), "", "{key}");
+        sh("printf '3\\r\\n' >> a.txt; git commit -qam 'one line'");
+        let out = env.ok(&["apply", "--yes", "--commits", &vm]);
+        assert!(!out.contains("Only in the commits"), "{key}: {out}");
+        assert_eq!(
+            git(&dir, &["show", "--format=", "--numstat", "--summary"]),
+            "1\t0\ta.txt",
+            "{key}"
+        );
+        assert_eq!(read(&dir, "a.txt"), "1\r\n2\r\n3\r\n");
+        assert_eq!(git(&dir, &["status", "--porcelain"]), "", "{key}");
+        env.ok(&["rm", "-f", &vm]);
+    }
+}
+
 #[test]
 fn commits_come_along_when_asked() {
     let Some(a) = kvm_or_skip() else { return };

@@ -299,26 +299,31 @@ pub async fn sparse(folder: &Path) -> R<Vec<u8>> {
         .map_err(|e| err(ErrorCode::Workspace, e.to_string()))
 }
 
-/// The repository's own identity; without one, the one from `setup` holds, which the whole VM has.
+/// What a clone does not bring along: the repository's own identity (without one, the one from
+/// `setup` holds, which the whole VM has), and how it compares files. The files come with the
+/// host's modes and line endings, so git here has to judge them as git there does.
 async fn finish(live: &Live, info: &RepoInfo) -> R<()> {
-    let set = async |key, value: &Option<String>| match value {
-        Some(v) => run(
-            live,
-            &["git", "-C", &live.dir, "config", key, v],
-            None,
-            "git config",
-        )
-        .await
-        .map(drop),
-        // A template's repository can have the one of an earlier VM.
-        None => {
-            let script = "git -C \"$1\" config --local --unset-all \"$2\" || true";
-            let argv = ["/bin/sh", "-c", script, "sh", &live.dir, key];
-            run(live, &argv, None, "git config").await.map(drop)
-        }
-    };
-    set("user.name", &info.user_name).await?;
-    set("user.email", &info.user_email).await
+    let c = &info.compare;
+    let mut argv = vec![
+        "/bin/sh",
+        "-c",
+        // A template's repository can have the settings of an earlier VM.
+        "cd \"$1\" || exit; shift; while [ $# -gt 1 ]; do \
+         if [ -n \"$2\" ]; then git config \"$1\" \"$2\" || exit; \
+         else git config --local --unset-all \"$1\" || true; fi; shift 2; done",
+        "sh",
+        &live.dir,
+    ];
+    for (key, value) in [
+        ("user.name", &info.user_name),
+        ("user.email", &info.user_email),
+        ("core.fileMode", &c.file_mode),
+        ("core.autocrlf", &c.autocrlf),
+        ("core.eol", &c.eol),
+    ] {
+        argv.extend([key, value.as_deref().unwrap_or_default()]);
+    }
+    run(live, &argv, None, "git config").await.map(drop)
 }
 
 #[cfg(test)]

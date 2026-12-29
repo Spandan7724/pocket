@@ -611,11 +611,15 @@ fn conflict(p: &Project, r: &Review, c: &Conflict) -> R<FileConflict> {
 }
 
 /// What the commits hold in another version than the folder will have.
-fn only_committed(r: &Review, plan: &Plan) -> Vec<FileChange> {
+fn only_committed(p: &Project, r: &Review, plan: &Plan) -> R<Vec<FileChange>> {
     let asked = |p: &RelPath| r.conflicts().iter().any(|c| c.path == *p);
-    plan.files
+    let unlike = plan
+        .unlike(&p.folder, &p.store, &r.merged.files)
+        .map_err(ws)?;
+    Ok(plan
+        .files
         .iter()
-        .filter(|(p, e)| asked(p) || r.merged.files.get(p) != e.as_ref())
+        .filter(|(p, _)| asked(p) || unlike.contains(p))
         .map(|(p, e)| {
             change(&Changed {
                 path: p.clone(),
@@ -626,7 +630,7 @@ fn only_committed(r: &Review, plan: &Plan) -> Vec<FileChange> {
                     .and_then(|e| pocket_git::rules::runs_by_itself(p, e.kind)),
             })
         })
-        .collect()
+        .collect())
 }
 
 const MAX_DIFF: u64 = 4 << 20;
@@ -753,7 +757,8 @@ pub async fn review(d: &Arc<Daemon>, pocket: &str, want: ReviewOf) -> R<FolderRe
                 .collect(),
             only_committed: plan
                 .as_ref()
-                .map(|plan| only_committed(&r, plan))
+                .map(|plan| only_committed(&p, &r, plan))
+                .transpose()?
                 .unwrap_or_default(),
             notes,
             commits: plan.map(|p| p.commits).unwrap_or_default(),
