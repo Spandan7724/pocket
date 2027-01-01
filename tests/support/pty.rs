@@ -147,6 +147,14 @@ impl Pty {
         p.screen().rows(0, cols).collect()
     }
 
+    /// An empty screen does not say what emptied it.
+    fn last_output(&self) -> String {
+        let raw = self.raw.lock().unwrap();
+        raw[raw.len().saturating_sub(1500)..]
+            .escape_ascii()
+            .to_string()
+    }
+
     pub fn contents(&self) -> String {
         self.screen.lock().unwrap().screen().contents()
     }
@@ -160,8 +168,9 @@ impl Pty {
             }
             assert!(
                 Instant::now() < deadline,
-                "screen never matched:\n{}",
-                r.join("\n")
+                "screen never matched:\n{}\nlast output: {}",
+                r.join("\n"),
+                self.last_output()
             );
             std::thread::sleep(Duration::from_millis(10));
         }

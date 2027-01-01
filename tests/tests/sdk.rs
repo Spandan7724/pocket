@@ -222,7 +222,7 @@ fn a_kept_vm_stays_with_its_server_and_is_found_again() {
     let code = "\
 box = Sandbox(name='web', keep=True)
 box.write('index.html', 'hello')
-server = box.start('i=0; while :; do i=$((i+1)); echo $i; echo $i > count; sleep 0.1; done')
+server = box.start('i=0; while :; do i=$((i+1)); echo $i; echo $i > n; mv n count; sleep 0.1; done')
 box.start('exec python3 -m http.server 8000')
 box.port(8000)
 print(box.name, flush=True)

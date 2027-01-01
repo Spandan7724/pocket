@@ -677,10 +677,11 @@ pub fn attach_to(
                 "unexpected reply to AttachAuthorize",
             ));
         };
-        let mut s = Session::open(&vsock_uds, &name, token, ntx.clone(), notice_w)?;
+        // Before the first output: the terminal would change it, and echo what is typed.
         if guard.is_none() {
             guard = Some(RawGuard::enter().map_err(|e| CliError::io("set raw mode", e))?);
         }
+        let mut s = Session::open(&vsock_uds, &name, token, ntx.clone(), notice_w)?;
         let end = run(&mut s, client, pocket, &name, &nrx, notice_r);
         let shared = s.shared.clone();
         drop(s);
