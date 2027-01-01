@@ -645,6 +645,10 @@ fn vmms(env: &Env) -> Vec<i32> {
 }
 
 fn wake_and_kill_pocketd(env: &mut Env, at: &str) {
+    wake_and_kill_pocketd_after(env, at, Duration::from_millis(1500));
+}
+
+fn wake_and_kill_pocketd_after(env: &mut Env, at: &str, runs: Duration) {
     env.ok(&["hibernate", "web"]);
     env.ok(&["daemon", "stop"]);
     env.extra.push((at.into(), "20s".into()));
@@ -659,7 +663,7 @@ fn wake_and_kill_pocketd(env: &mut Env, at: &str) {
     wait("the VM's process", 30, || {
         env.log().matches("test: waits").count() > said
     });
-    std::thread::sleep(Duration::from_millis(1500));
+    std::thread::sleep(runs);
     kill(env.daemon_pid(), libc::SIGKILL);
     wakes.wait().unwrap();
     env.extra.retain(|(k, _)| k != at);
@@ -696,7 +700,8 @@ fn memory_a_vm_went_on_from_is_never_used_again() {
 
     // It ran, and ended before the next pocketd.
     let (before, _) = n(&env);
-    wake_and_kill_pocketd(&mut env, "POCKETD_TEST_WAKING");
+    // Each step is a `sync`: on a slow disk few fit into a second.
+    wake_and_kill_pocketd_after(&mut env, "POCKETD_TEST_WAKING", Duration::from_secs(6));
     for pid in vmms(&env) {
         kill(pid, libc::SIGKILL);
     }

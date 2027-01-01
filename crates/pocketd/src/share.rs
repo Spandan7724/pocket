@@ -139,6 +139,36 @@ fn cache_mode() -> &'static str {
     "auto"
 }
 
+/// Whether the virtiofsd behind `sock` answers. It listens before it enters its sandbox, and
+/// where that is not allowed it ends right after: a socket alone proves nothing, and a VMM that
+/// is given a dead one waits for it for a minute.
+async fn answers(sock: &Path) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // VHOST_USER_GET_FEATURES: request, flags (version 1), size of the payload.
+    let ask: Vec<u8> = [1u32, 1, 0].iter().flat_map(|n| n.to_le_bytes()).collect();
+    let answer = async {
+        let mut s = tokio::net::UnixStream::connect(sock).await?;
+        s.write_all(&ask).await?;
+        s.read_exact(&mut [0u8; 20]).await
+    };
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), answer).await,
+        Ok(Ok(_))
+    )
+}
+
+/// Until `sock` is there or `child` has ended.
+async fn listens(child: &mut tokio::process::Child, sock: &Path) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !sock.exists() && Instant::now() < deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    sock.exists()
+}
+
 /// Starts virtiofsd for share `i`; it exits when the VMM disconnects. `host_ids`: the VM's
 /// user has the host user's ids (V33).
 pub async fn start_virtiofsd(
@@ -172,7 +202,7 @@ pub async fn start_virtiofsd(
     }
     // An unprivileged user namespace confines virtiofsd to the shared directory; fall back to
     // no sandbox only where namespaces are unavailable.
-    for sandbox in ["namespace", "none"] {
+    let start = |sandbox: &str| {
         let _ = std::fs::remove_file(&sock);
         let mut c = tokio::process::Command::from(pocket_vmm::cgroup::helper(&bin));
         c.arg("--socket-path")
@@ -203,20 +233,31 @@ pub async fn start_virtiofsd(
                 .arg("--translate-gid")
                 .arg(format!("map:1000:{gid}:1"));
         }
-        let mut child = c.spawn().map_err(|e| {
+        c.spawn().map_err(|e| {
             err(
                 ErrorCode::HostSetup,
                 format!("start {}: {e}", bin.display()),
             )
-        })?;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !sock.exists() && Instant::now() < deadline {
-            if let Ok(Some(_)) = child.try_wait() {
-                break;
+        })
+    };
+    for sandbox in ["namespace", "none"] {
+        if sandbox == "namespace" {
+            // It serves one connection and ends, so the one that is asked is not the one used.
+            let mut child = start(sandbox)?;
+            let works = listens(&mut child, &sock).await && answers(&sock).await;
+            if !works
+                || tokio::time::timeout(Duration::from_secs(2), child.wait())
+                    .await
+                    .is_err()
+            {
+                let _ = child.kill().await;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            if !works {
+                continue;
+            }
         }
-        if sock.exists() {
+        let mut child = start(sandbox)?;
+        if listens(&mut child, &sock).await {
             if sandbox == "none" {
                 if let Err(e) = std::fs::write(&marker, []) {
                     let _ = child.kill().await;
@@ -260,4 +301,70 @@ pub async fn mount_all(guest: &GuestConn, shares: &[ShareDir]) -> R<()> {
         .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Listens like virtiofsd. With a sandbox it does `$1`: ends at once, or answers once.
+    const FAKE: &str = r#"#!/usr/bin/env python3
+import socket, sys, time
+a = sys.argv
+s = socket.socket(socket.AF_UNIX)
+s.bind(a[a.index("--socket-path") + 1])
+s.listen()
+if a[a.index("--sandbox") + 1] == "namespace":
+    if "BLOCKED":
+        time.sleep(0.05)
+        sys.exit(1)
+    c, _ = s.accept()
+    if c.recv(12):
+        c.sendall(bytes(20))
+        c.recv(1)
+        sys.exit(0)
+time.sleep(20)
+"#;
+
+    async fn started(tag: &str, blocked: &str) -> (bool, bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("pocket-share-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for sub in ["bin", "rt", "data"] {
+            std::fs::create_dir_all(d.join(sub)).unwrap();
+        }
+        let bin = d.join("bin/virtiofsd");
+        std::fs::write(&bin, FAKE.replace("BLOCKED", blocked)).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let paths = Paths {
+            data: d.clone(),
+            state: d.clone(),
+            cache: d.clone(),
+            runtime: d.clone(),
+            assets: d.clone(),
+        };
+        let share = ShareDir {
+            host: d.join("data"),
+            guest: "/mnt/data".into(),
+            read_only: false,
+        };
+        let rt = d.join("rt");
+        let (sock, task) = start_virtiofsd(&paths, &rt, 0, &share, true).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let out = (rt.join("unconfined-share").exists(), !task.is_finished());
+        // The one in use ends after its first connection, or with the test's 20 seconds.
+        drop(tokio::net::UnixStream::connect(&sock).await);
+        std::fs::remove_dir_all(&d).unwrap();
+        out
+    }
+
+    #[tokio::test]
+    async fn a_socket_of_a_virtiofsd_without_its_sandbox_is_not_used() {
+        assert_eq!(started("blocked", "yes").await, (true, true));
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_that_works_is_kept() {
+        assert_eq!(started("works", "").await, (false, true));
+    }
 }
