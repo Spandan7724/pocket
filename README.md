@@ -55,6 +55,7 @@ base image in `target/dist`. It uploads nothing.
 | `pocket setup` | Choose agents, logins, shell, extra tools, Docker and size. Once; `pocket config` changes it later |
 | `pocket` | A shell in this folder's VM |
 | `pocket run -- npm test` | One command in a VM that is deleted afterwards, with its exit code |
+| `pocket update` | The latest agents for new VMs; `pocket update VM` updates them inside one |
 | `pocket new` | One more VM with its own copy of the folder, for work side by side |
 | `pocket ls` | Your VMs |
 | `pocket logs -f` | Follow network requests from this folder's VM |
@@ -135,6 +136,21 @@ pocket daemon status
 When the daemon is stopped, `status` prints `pocketd is not running`. Your VMs keep
 running, but open connections through the proxy close. The next command that needs
 the daemon, such as `pocket ls`, starts it automatically.
+
+## Update the agents
+
+`pocket update` looks up the latest versions of the agents and languages you chose in `setup`, and
+makes new VMs start with them. VMs you already have keep theirs until you update them, too.
+
+```sh
+pocket update --check         # only show what is newer
+pocket update                 # for new VMs
+pocket update web-app         # the agents inside this VM; it is started if it is off
+pocket update --vms           # for new VMs, and inside every running VM
+```
+
+An agent you pinned, such as `mu@0.5.2` in `pocket config --agents`, stays at that version. Languages
+inside existing VMs are not changed. Restart agents that were open during an update.
 
 ## Update pocket
 

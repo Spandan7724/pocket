@@ -432,6 +432,12 @@ async fn handle(
             crate::setup::prepare(d, progress).await?;
             Response::Done
         }
+        Request::UpdateTools { check } => {
+            Response::ToolVersions(crate::updates::update(d, check, progress).await?)
+        }
+        Request::UpdateAgents { pocket } => {
+            Response::ToolVersions(crate::updates::update_vm(d, &pocket, progress).await?)
+        }
         Request::Resize {
             pocket,
             cpus,

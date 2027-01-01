@@ -48,6 +48,8 @@ impl Env {
             ("POCKET_SECRET_STORE".to_string(), "file".to_string()),
             ("POCKET_TEMPLATES".to_string(), "off".to_string()),
             ("POCKET_POOL_SIZE".to_string(), "0".to_string()),
+            // What they install comes from a cache, which may not have today's versions.
+            ("POCKETD_TEST_LATEST".to_string(), String::new()),
         ];
         if let Some(c) = std::env::var_os("POCKET_PRESET_CACHE") {
             extra.push((

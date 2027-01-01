@@ -44,6 +44,7 @@ mod sshagent;
 mod strays;
 mod templates;
 mod tools;
+mod updates;
 mod workspace;
 
 use std::os::fd::AsRawFd;

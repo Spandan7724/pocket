@@ -8,17 +8,24 @@ use pocket_proto::rpc::ErrorCode;
 
 use crate::daemon::{Daemon, R, err};
 use crate::presets::{self, Image, Layers, Recipe, Step};
+use crate::updates::{self, Known};
 
 /// Bump to rebuild every tools layer.
 const FORMAT: &str = "1";
 /// Name of tools images in file names and the images table.
 pub const NAME: &str = "tools";
+/// The version of what is not pinned; [`updates`] knows what it stands for.
+pub const LATEST: &str = "latest";
 
 struct Agent {
     name: &'static str,
     label: &'static str,
-    /// Runs as the VM user with `$VERSION` set (`latest` unless pinned).
+    /// Runs as the VM user with `$VERSION` set.
     install: &'static str,
+    /// Where its installer, too, finds the newest version.
+    source: &'static str,
+    /// The agent's own updater, in a VM that exists.
+    update: &'static str,
 }
 
 const AGENTS: &[Agent] = &[
@@ -26,6 +33,8 @@ const AGENTS: &[Agent] = &[
         name: "mu",
         label: "mu",
         install: "npm_i bun\nnpm_i --ignore-scripts \"@mu-agent/mu@$VERSION\"\nmu --version",
+        source: "https://registry.npmjs.org/@mu-agent%2fmu/latest",
+        update: "mu self update",
     },
     Agent {
         name: "claude",
@@ -33,21 +42,29 @@ const AGENTS: &[Agent] = &[
         install: "f=$(mktemp)\ncurl -fsSL --retry 5 -o \"$f\" https://claude.ai/install.sh\n\
                   for try in 1 2 3; do bash \"$f\" \"$VERSION\" && break; done\n\
                   rm \"$f\"\nclaude --version",
+        source: "https://downloads.claude.ai/claude-code-releases/latest",
+        update: "claude update",
     },
     Agent {
         name: "codex",
         label: "Codex",
         install: "npm_i \"@openai/codex@$VERSION\"\ncodex --version",
+        source: "https://registry.npmjs.org/@openai%2fcodex/latest",
+        update: "codex update",
     },
     Agent {
         name: "opencode",
         label: "OpenCode",
         install: include_str!("../../../guest/tools/opencode.sh"),
+        source: "https://registry.npmjs.org/@opencode%2fcli/latest",
+        update: "opencode upgrade",
     },
     Agent {
         name: "pi",
         label: "Pi",
         install: "npm_i --ignore-scripts \"@earendil-works/pi-coding-agent@$VERSION\"\npi --version",
+        source: "https://registry.npmjs.org/@earendil-works%2fpi-coding-agent/latest",
+        update: "pi update",
     },
 ];
 
@@ -60,6 +77,9 @@ const LANGUAGES: &[(&str, &str)] = &[
     ("bun", "Bun"),
     ("deno", "Deno"),
 ];
+
+/// What mise itself asks.
+const LANGUAGE_VERSIONS: &str = "https://mise-versions.jdx.dev";
 
 const LANGUAGE: &str = "set -eu
 for attempt in 1 2 3; do
@@ -85,7 +105,12 @@ pub fn languages() -> impl Iterator<Item = (&'static str, &'static str)> {
     LANGUAGES.iter().copied()
 }
 
-fn version_ok(v: &str) -> bool {
+/// Name, label and updater of each agent.
+pub fn updaters() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+    AGENTS.iter().map(|a| (a.name, a.label, a.update))
+}
+
+pub fn version_ok(v: &str) -> bool {
     !v.is_empty()
         && v.len() <= 64
         && v.bytes()
@@ -120,7 +145,38 @@ pub struct Choice {
     pub docker: bool,
 }
 
+/// An agent or language of a [`Choice`].
+pub struct Item<'a> {
+    pub name: &'static str,
+    pub label: &'static str,
+    pub version: &'a str,
+    pub source: String,
+}
+
 impl Choice {
+    pub fn items(&self) -> R<Vec<Item<'_>>> {
+        let agents = self.agents()?.into_iter().map(|(a, version)| Item {
+            name: a.name,
+            label: a.label,
+            version,
+            source: a.source.into(),
+        });
+        let languages = self.languages()?;
+        let languages = languages.into_iter().map(|(name, label, version)| Item {
+            name,
+            label,
+            version,
+            source: format!("{LANGUAGE_VERSIONS}/{name}"),
+        });
+        Ok(agents.chain(languages).collect())
+    }
+
+    /// Agents with a version the user chose.
+    pub fn pinned(&self) -> R<Vec<&'static str>> {
+        let all = self.agents()?.into_iter();
+        Ok(all.filter(|a| a.1 != LATEST).map(|a| a.0.name).collect())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.agents.is_empty() && self.languages.is_empty() && !self.docker
     }
@@ -133,7 +189,7 @@ impl Choice {
     fn languages(&self) -> R<Vec<(&'static str, &'static str, &str)>> {
         let mut out: Vec<(&'static str, &'static str, &str)> = vec![];
         for l in &self.languages {
-            let (name, version) = l.split_once('@').unwrap_or((l, "latest"));
+            let (name, version) = l.split_once('@').unwrap_or((l, LATEST));
             let (name, label) = LANGUAGES.iter().find(|x| x.0 == name).ok_or_else(|| {
                 err(ErrorCode::BadRequest, format!("unknown language {name:?}")).hint(format!(
                     "available: {}; others can be installed in a VM with `mise use -g NAME`",
@@ -157,7 +213,7 @@ impl Choice {
     fn agents(&self) -> R<Vec<(&'static Agent, &str)>> {
         let mut out: Vec<(&'static Agent, &str)> = vec![];
         for a in &self.agents {
-            let (name, version) = a.split_once('@').unwrap_or((a, "latest"));
+            let (name, version) = a.split_once('@').unwrap_or((a, LATEST));
             let agent = AGENTS.iter().find(|x| x.name == name).ok_or_else(|| {
                 err(ErrorCode::BadRequest, format!("unknown agent {name:?}")).hint(format!(
                     "available: {}",
@@ -181,7 +237,7 @@ impl Choice {
 
     /// The layer's key: its content on `base` for `account`. The shell is left out: it is
     /// set at every boot, so changing it needs no new layer.
-    fn key(&self, base: &str, account: &Account) -> R<String> {
+    fn key(&self, base: &str, account: &Account, known: &Known) -> R<String> {
         use sha2::Digest;
         let mut h = sha2::Sha256::new();
         for part in [
@@ -201,10 +257,15 @@ impl Choice {
             h.update(b"\0");
         }
         for (a, version) in self.agents()? {
+            let version = exact(known, a.name, version);
             h.update(format!("{}\0{version}\0{}\0", a.name, a.install).as_bytes());
         }
         for (l, _, version) in self.languages()? {
             h.update(format!("{l}\0{version}\0{LANGUAGE}\0").as_bytes());
+            // Installed as `latest`, which projects may ask mise for, so only the key has it.
+            if let Some(v) = known.get(l).filter(|_| version == LATEST) {
+                h.update(format!("{v}\0").as_bytes());
+            }
         }
         if self.docker {
             h.update(DOCKER.as_bytes());
@@ -213,15 +274,23 @@ impl Choice {
     }
 }
 
+/// `latest` itself where nothing is known, as in layers from before `pocket update`.
+fn exact<'a>(known: &'a Known, name: &str, version: &'a str) -> &'a str {
+    match known.get(name) {
+        Some(v) if version == LATEST => v,
+        _ => version,
+    }
+}
+
 /// The digest of the layer new VMs get, `None` when nothing was chosen (or the config
 /// cannot be read).
-pub fn current_digest() -> Option<String> {
+pub fn current_digest(known: &Known) -> Option<String> {
     let choice = crate::config::tools_choice().ok()?;
     if choice.is_empty() {
         return None;
     }
     let base = presets::current_digest(presets::BASE)?;
-    let key = choice.key(&base, &crate::account::host()?).ok()?;
+    let key = choice.key(&base, &crate::account::host()?, known).ok()?;
     Some(format!("sha256:{key}"))
 }
 
@@ -242,23 +311,88 @@ pub async fn ensure(
         tracing::warn!("no usable host account: VMs run without the chosen tools");
         return Ok(None);
     };
-    let agents = choice.agents()?;
-    let key = choice.key(&base.digest, &account)?;
-    let digest = format!("sha256:{key}");
-    if let Some(i) = presets::find_version(d, NAME, &digest)? {
+    let stored = |known: &Known| -> R<Option<Image>> {
+        let key = choice.key(&base.digest, &account, known)?;
+        presets::find_version(d, NAME, &format!("sha256:{key}"))
+    };
+    if let Some(i) = stored(&updates::known(d))? {
         return Ok(Some(i));
     }
     let _one = d.builds.turn(progress).await;
+    if let Some(i) = stored(&updates::known(d))? {
+        return Ok(Some(i));
+    }
+    d.builds.tell("looking up the latest versions");
+    progress("looking up the latest versions");
+    let known = updates::refreshed(d, &choice).await?;
+    make(d, base, &choice, account, &known, progress)
+        .await
+        .map(Some)
+}
+
+/// The layer with the versions in `found` for what is not pinned, for all new VMs from now on.
+pub async fn renew(
+    d: &Arc<Daemon>,
+    base: &Image,
+    choice: &Choice,
+    found: Known,
+    progress: &(dyn Fn(&str) + Send + Sync),
+) -> R<()> {
+    let account = crate::account::host().ok_or_else(|| {
+        err(
+            ErrorCode::HostSetup,
+            "VMs get no agents, for this account cannot be used in them",
+        )
+        .hint("run pocket as an ordinary user")
+    })?;
+    let _one = d.builds.turn(progress).await;
+    let mut known = updates::known(d);
+    known.extend(found);
+    make(d, base, choice, account, &known, progress)
+        .await
+        .map(drop)
+}
+
+/// Builds the layer if it is missing. `known` counts only once it is there. The caller has
+/// the turn to build.
+async fn make(
+    d: &Arc<Daemon>,
+    base: &Image,
+    choice: &Choice,
+    account: Account,
+    known: &Known,
+    progress: &(dyn Fn(&str) + Send + Sync),
+) -> R<Image> {
+    let key = choice.key(&base.digest, &account, known)?;
+    let image = match presets::find_version(d, NAME, &format!("sha256:{key}"))? {
+        Some(i) => i,
+        None => build(d, base, choice, account, known, &key, progress).await?,
+    };
+    updates::adopt(d, known)?;
+    Ok(image)
+}
+
+async fn build(
+    d: &Arc<Daemon>,
+    base: &Image,
+    choice: &Choice,
+    account: Account,
+    known: &Known,
+    key: &str,
+    progress: &(dyn Fn(&str) + Send + Sync),
+) -> R<Image> {
     let say = |s: &str| {
         d.builds.tell(s);
         progress(s)
     };
     let progress: &(dyn Fn(&str) + Send + Sync) = &say;
-    if let Some(i) = presets::find_version(d, NAME, &digest)? {
-        return Ok(Some(i));
-    }
+    let agents: Vec<(&Agent, &str)> = choice
+        .agents()?
+        .into_iter()
+        .map(|(a, version)| (a, exact(known, a.name, version)))
+        .collect();
     let installing = |label: &str, version: &str| match version {
-        "latest" => format!("installing {label}"),
+        LATEST => format!("installing {label}"),
         _ => format!("installing {label} {version}"),
     };
     let scripts: Vec<(String, String, &str)> = agents
@@ -332,10 +466,10 @@ pub async fn ensure(
         base: base.clone(),
         tools: None,
     };
-    let image = presets::build_into_store(
+    presets::build_into_store(
         d,
         NAME,
-        &key,
+        key,
         Recipe {
             layers: &layers,
             account: Some(account),
@@ -344,8 +478,7 @@ pub async fn ensure(
         },
         progress,
     )
-    .await?;
-    Ok(Some(image))
+    .await
 }
 
 #[cfg(test)]
@@ -372,7 +505,8 @@ mod tests {
 
     #[test]
     fn the_key_covers_what_changes_the_content() {
-        let k = |c: &Choice, base: &str, a: &Account| c.key(base, a).unwrap();
+        let none = Known::new();
+        let k = |c: &Choice, base: &str, a: &Account| c.key(base, a, &none).unwrap();
         let c = choice(&["mu", "pi"]);
         let first = k(&c, "b1", &sam());
         assert_eq!(first, k(&choice(&["pi", "mu", "mu"]), "b1", &sam()));
@@ -396,6 +530,33 @@ mod tests {
     }
 
     #[test]
+    fn a_new_version_of_what_is_not_pinned_makes_a_new_layer() {
+        let known = |v: &[(&str, &str)]| -> Known {
+            v.iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect()
+        };
+        let mut c = choice(&["mu", "pi@1.10.0"]);
+        c.languages = vec!["go".into(), "bun@1.4.0".into()];
+        let k = |v: &[(&str, &str)]| c.key("b", &sam(), &known(v)).unwrap();
+        let first = k(&[("mu", "0.5.5"), ("go", "1.27.4")]);
+        assert_ne!(first, k(&[]));
+        assert_ne!(first, k(&[("mu", "0.5.8"), ("go", "1.27.4")]));
+        assert_ne!(first, k(&[("mu", "0.5.5"), ("go", "1.27.5")]));
+        let more = [
+            ("mu", "0.5.5"),
+            ("go", "1.27.4"),
+            ("pi", "1.12.0"),
+            ("bun", "1.5.0"),
+            ("codex", "0.180.0"),
+        ];
+        assert_eq!(first, k(&more), "pinned or not chosen");
+        let pinned = choice(&["mu@0.5.5"]).key("b", &sam(), &known(&[]));
+        let same = choice(&["mu"]).key("b", &sam(), &known(&[("mu", "0.5.5")]));
+        assert_eq!(pinned.unwrap(), same.unwrap());
+    }
+
+    #[test]
     fn versions_cannot_carry_shell_or_npm_syntax() {
         for bad in [
             "nope",
@@ -405,7 +566,10 @@ mod tests {
             "mu@../x",
             "mu@npm:evil",
         ] {
-            assert!(choice(&[bad]).key("b", &sam()).is_err(), "{bad}");
+            assert!(
+                choice(&[bad]).key("b", &sam(), &Known::new()).is_err(),
+                "{bad}"
+            );
             let c = Choice {
                 agents: vec![],
                 languages: vec![bad.replace("mu", "go")],

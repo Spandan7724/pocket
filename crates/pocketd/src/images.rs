@@ -10,6 +10,7 @@ use pocket_store::{PocketRecord, TemplateRecord};
 
 use crate::daemon::{Daemon, R};
 use crate::presets;
+use crate::updates::Known;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Version {
@@ -172,13 +173,13 @@ fn current_pins(
     ))
 }
 
-fn is_current(v: &Version) -> bool {
+fn is_current(v: &Version, known: &Known) -> bool {
     let current = if v.preset == crate::tools::NAME {
         // A config that does not parse for a moment must not cost the layer.
         if crate::config::tools_choice().is_err() {
             return true;
         }
-        crate::tools::current_digest()
+        crate::tools::current_digest(known)
     } else {
         presets::current_digest(&v.preset)
     };
@@ -191,22 +192,23 @@ fn plan<'a>(
     versions: &'a [Version],
     pins: &BTreeMap<String, Vec<String>>,
     include_shared: bool,
+    known: &Known,
 ) -> Vec<&'a Version> {
     versions
         .iter()
-        .filter(|v| !is_current(v) && !pins.contains_key(&v.version))
+        .filter(|v| !is_current(v, known) && !pins.contains_key(&v.version))
         .filter(|v| include_shared || !v.shared)
         .collect()
 }
 
-fn info(v: &Version, pins: &BTreeMap<String, Vec<String>>) -> ImageInfo {
+fn info(v: &Version, pins: &BTreeMap<String, Vec<String>>, known: &Known) -> ImageInfo {
     ImageInfo {
         preset: v.preset.clone(),
         version: v.version.clone(),
         path: v.path.clone(),
         size_bytes: v.size_bytes,
         built_at: v.built_at,
-        current: is_current(v),
+        current: is_current(v, known),
         used_by: pins.get(&v.version).cloned().unwrap_or_default(),
         shared: v.shared,
     }
@@ -215,7 +217,8 @@ fn info(v: &Version, pins: &BTreeMap<String, Vec<String>>) -> ImageInfo {
 pub fn list(d: &Daemon) -> R<Vec<ImageInfo>> {
     let versions = scan(d)?;
     let pins = current_pins(d, &versions, &d.db(|s| s.templates())?)?;
-    Ok(versions.iter().map(|v| info(v, &pins)).collect())
+    let known = crate::updates::known(d);
+    Ok(versions.iter().map(|v| info(v, &pins, &known)).collect())
 }
 
 pub fn gc(d: &Daemon, dry_run: bool, include_shared: bool, only: Option<&[String]>) -> R<GcReport> {
@@ -231,7 +234,8 @@ pub fn gc(d: &Daemon, dry_run: bool, include_shared: bool, only: Option<&[String
     let mut gone = BTreeSet::new();
     // Until the files are gone: a lookup takes this lock before it checks for the file.
     let held = d.holds.lock();
-    for v in plan(&versions, &pins, include_shared)
+    let known = crate::updates::known(d);
+    for v in plan(&versions, &pins, include_shared, &known)
         .into_iter()
         .filter(|v| only.is_none_or(|o| o.contains(&v.version)))
         .filter(|v| !held.contains_key(&v.version))
@@ -255,7 +259,7 @@ pub fn gc(d: &Daemon, dry_run: bool, include_shared: bool, only: Option<&[String
         }
         gone.insert(v.version.clone());
         report.freed_bytes += v.size_bytes;
-        report.removed.push(info(v, &pins));
+        report.removed.push(info(v, &pins, &known));
     }
     drop(held);
     if !dry_run {
@@ -412,7 +416,7 @@ mod tests {
         assert_eq!(pins["4444444444444444"], vec!["VM off"]);
 
         let gone = |include_shared| {
-            plan(&versions, &pins, include_shared)
+            plan(&versions, &pins, include_shared, &Known::new())
                 .iter()
                 .map(|v| v.version.clone())
                 .collect::<Vec<_>>()
@@ -446,7 +450,7 @@ mod tests {
         })
         .to_string();
         let pins = pins(&[p], &[t], &versions, None);
-        let gone: Vec<_> = plan(&versions, &pins, true)
+        let gone: Vec<_> = plan(&versions, &pins, true, &Known::new())
             .iter()
             .map(|v| v.version.as_str())
             .collect();

@@ -49,6 +49,10 @@ const LARGE: &[(&str, Need)] = &[
         need(3000, 6100),
     ),
     (
+        "setup::update_brings_the_latest_agents_to_new_vms_and_into_old_ones",
+        need(900, 1400),
+    ),
+    (
         "files_more::a_secret_follows_the_include_list_into_and_out_of_new_vms",
         need(4300, 4600),
     ),

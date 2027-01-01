@@ -20,6 +20,7 @@ mod setup;
 mod ssh;
 mod term;
 mod uninstall;
+mod update;
 mod vm;
 mod vsock;
 mod web;
@@ -406,6 +407,11 @@ enum Cmd {
     /// Choose agents, logins, shell and size for new VMs. Asks in a terminal; a flag for each
     /// answer otherwise.
     Setup(setup::SettingsArgs),
+    /// Get the latest agents and languages for new VMs, or the latest agents inside a VM.
+    ///
+    /// Pinned agents (NAME@VERSION in `pocket config --agents`) stay as they are. In a VM, start
+    /// agents that are open again afterwards.
+    Update(update::UpdateArgs),
     /// Change the answers of `pocket setup`, or the size of one VM (`--vm`).
     #[command(args_conflicts_with_subcommands = true)]
     Config {
@@ -2033,6 +2039,7 @@ fn command(c: &mut Client, cmd: Cmd, j: bool) -> Result<u8> {
         } => config_pull(c, &pocket, yes, j),
         Cmd::Config { cmd: None, args } => setup::config(c, &args, j),
         Cmd::Setup(args) => setup::setup(c, &args, j).map(|_| 0),
+        Cmd::Update(args) => update::update(c, &args, j),
         Cmd::Doctor
         | Cmd::Uninstall { .. }
         | Cmd::Daemon { .. }

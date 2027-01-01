@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::guest::{ExitStatus, SessionInfo};
 
 /// Bump on every incompatible change to the types in this module.
-pub const RPC_VERSION: u32 = 14;
+pub const RPC_VERSION: u32 = 15;
 /// In `pocketd.lock` while a pocketd that was told to stop finishes writing files.
 pub const ENDING: &[u8] = b"ending\n";
 pub const MAX_RPC_FRAME: usize = 16 << 20;
@@ -317,6 +317,15 @@ pub enum Request {
     SaveSettings(Settings),
     /// Builds what new VMs start from, reporting progress.
     Prepare,
+    /// Looks up the newest versions of the chosen agents and languages and, unless `check`,
+    /// builds what new VMs start from with them, reporting progress.
+    UpdateTools {
+        check: bool,
+    },
+    /// Runs the updaters of the agents in a running VM, reporting progress.
+    UpdateAgents {
+        pocket: String,
+    },
     /// Size of one VM from its next full start on. `None` changes nothing; `reset` first goes
     /// back to the size in the settings.
     Resize {
@@ -602,6 +611,21 @@ pub enum Response {
     },
     Images(Vec<ImageInfo>),
     Gc(GcReport),
+    ToolVersions(Vec<ToolVersion>),
+}
+
+/// An agent or language before and after an update.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolVersion {
+    pub name: String,
+    pub label: String,
+    /// Unknown in images from before `pocket update`.
+    pub from: Option<String>,
+    pub to: Option<String>,
+    /// The user chose this version; updates leave it alone.
+    pub pinned: bool,
+    /// Why there is no newer version to tell of.
+    pub problem: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

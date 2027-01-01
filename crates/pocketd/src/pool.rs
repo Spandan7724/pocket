@@ -46,12 +46,13 @@ fn hot(d: &Daemon) -> Option<(Template, crate::presets::Layers)> {
     let mut all = d.db(|s| s.templates()).ok()?;
     all.retain(|t| t.kind == "base");
     all.sort_by_key(|t| std::cmp::Reverse(t.last_used_at));
+    let known = crate::updates::known(d);
     all.into_iter().find_map(|r| {
         let t = templates::find(d, &r.key)?;
         let base = crate::presets::resolve(d, &t.meta.preset).ok()?;
         let tools = t.meta.tools_digest.as_deref();
         if base.digest != t.meta.image_digest
-            || (tools.is_some() && tools != crate::tools::current_digest().as_deref())
+            || (tools.is_some() && tools != crate::tools::current_digest(&known).as_deref())
         {
             return None;
         }

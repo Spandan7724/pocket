@@ -320,6 +320,91 @@ fn every_agent_updates_itself_and_languages_are_there() {
     }
 }
 
+fn versions(v: &serde_json::Value, name: &str) -> (String, String) {
+    let all = v.as_array().unwrap();
+    let t = all.iter().find(|t| t["name"] == name);
+    let t = t.unwrap_or_else(|| panic!("no {name}: {v}"));
+    let of = |k: &str| t[k].as_str().unwrap_or_default().to_string();
+    (of("from"), of("to"))
+}
+
+/// mu 0.5.5 is the latest, then 0.5.8 comes out.
+#[test]
+fn update_brings_the_latest_agents_to_new_vms_and_into_old_ones() {
+    let Some(a) = kvm_or_skip() else { return };
+    let mut env =
+        untouched("newer", a.system.parent().unwrap()).set("POCKETD_TEST_LATEST", "mu=0.5.5");
+    let o = env.pocket(&["update"]);
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(
+        !o.status.success() && said.contains("pocket setup"),
+        "{said}"
+    );
+    let agents = ["--agents", "mu,pi@1.10.0", "--languages", "none"];
+    env.ok(&[&["setup", "--yes", "--shell", "bash"], &agents[..]].concat());
+    let (old, new) = (
+        &format!("old-{}", std::process::id()),
+        &format!("new-{}", std::process::id()),
+    );
+    env.ok(&["new", old, "--no-repo", "--detach"]);
+    let version = |env: &Env, vm: &str, agent: &str| {
+        let v = format!("{agent} --version");
+        inside(env, vm, &["bash", "-lc", &v])
+    };
+    assert!(version(&env, old, "mu").contains("0.5.5"));
+    let same = env.ok(&["update"]);
+    assert!(same.contains("0.5.5 (up to date)"), "{same}");
+
+    env.ok(&["daemon", "stop"]);
+    env = env.set("POCKETD_TEST_LATEST", "mu=0.5.8");
+    for _ in 0..2 {
+        let now = env.json(&["update", "--check"])["new_vms"].clone();
+        assert_eq!(versions(&now, "mu"), ("0.5.5".into(), "0.5.8".into()));
+        assert_eq!(versions(&now, "pi"), ("1.10.0".into(), "1.10.0".into()));
+    }
+    let said = env.ok(&["update"]);
+    assert!(said.contains("0.5.5 → 0.5.8"), "{said}");
+    assert!(said.contains("1.10.0 (pinned)"), "{said}");
+    env.ok(&["new", new, "--no-repo", "--detach"]);
+    assert!(version(&env, new, "mu").contains("0.5.8"));
+    assert!(version(&env, new, "pi").contains("1.10.0"));
+    assert!(version(&env, old, "mu").contains("0.5.5"));
+    env.ok(&["rm", new, "--force"]);
+
+    env.ok(&["stop", old]);
+    let said = env.ok(&["update", "--vms"]);
+    assert!(said.contains(&format!("left alone: {old}")), "{said}");
+    let done = env.json(&["update", old])["vms"][old.as_str()].clone();
+    let (from, to) = versions(&done, "mu");
+    assert!(from == "0.5.5" && !to.is_empty() && to != from, "{done}");
+    assert_eq!(done.as_array().unwrap().len(), 1, "pi is pinned: {done}");
+    assert!(version(&env, old, "mu").contains(&to));
+    assert!(version(&env, old, "pi").contains("1.10.0"));
+    let said = env.ok(&["update", "--vms"]);
+    assert!(said.contains(old.as_str()), "{said}");
+    assert!(said.contains(&format!("{to} (up to date)")), "{said}");
+}
+
+/// Asks the real addresses, as every one of them belongs to somebody else.
+#[test]
+fn the_latest_version_of_everything_can_be_looked_up() {
+    let Some(a) = kvm_or_skip() else { return };
+    let mut env = Env::new("lookup", a.system.parent().unwrap());
+    env.extra.retain(|(k, _)| k != "POCKETD_TEST_LATEST");
+    let agents = ["mu", "claude", "codex", "opencode", "pi"];
+    let languages = ["go", "rust", "java", "ruby", "bun", "deno"];
+    std::fs::write(
+        env.config(),
+        format!("[tools]\nagents = {agents:?}\nlanguages = {languages:?}\n"),
+    )
+    .unwrap();
+    let all = env.json(&["update", "--check"])["new_vms"].clone();
+    for name in agents.iter().chain(&languages) {
+        let (from, to) = versions(&all, name);
+        assert!(from.is_empty() && to.contains('.'), "{name}: {all}");
+    }
+}
+
 /// Neither a copied login nor `--copy-secret` gets into a template, of either kind.
 fn copies_stay_out_of_templates(snapshots: bool) {
     let Some(a) = kvm_or_skip() else { return };

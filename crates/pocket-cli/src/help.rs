@@ -23,7 +23,7 @@ const GROUPS: &[(&str, &[&str])] = &[
     (
         "Everyday",
         &[
-            "setup", "run", "new", "ls", "apply", "rm", "config", "ui", "web", "help",
+            "setup", "run", "new", "ls", "apply", "rm", "config", "update", "ui", "web", "help",
         ],
     ),
     ("Files", &["diff", "sync", "cp", "pr", "init"]),
