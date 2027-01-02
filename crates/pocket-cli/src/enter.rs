@@ -1,4 +1,4 @@
-//! `pocket` in a folder: into its VM, and out again (docs/v2/ARCHITECTURE.md §6).
+//! `pocket` in a folder: into its VM, and out again (docs/ARCHITECTURE.md §4).
 
 use std::path::Path;
 

@@ -1,4 +1,4 @@
-//! Project files between the host folder and a VM (docs/v2/ARCHITECTURE.md §3). The host keeps
+//! Project files between the host folder and a VM (docs/ARCHITECTURE.md §5). The host keeps
 //! one private store per folder; the VM has its own. Files go in as a pack made for that VM,
 //! and come back by a hardened fetch from the VM's store.
 
